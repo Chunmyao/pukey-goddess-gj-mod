@@ -811,6 +811,7 @@ local function build_snapshot()
     -- Scan active ChobiScript instances BEFORE mode selection so stale dialogue flags cannot mask search_mode/main_game.
     local debug_chobi_cmds = json.array()
     local has_active_dialogue_cmd = false
+    local has_wait_select_glass = false
     pcall(function()
         local seen_addr = {}
         local function add_cmd(inst)
@@ -826,7 +827,9 @@ local function build_snapshot()
             local ccls, tag_name = "", ""
             if is_valid(cur_cmd) then
                 ccls = safe_class_short(cur_cmd)
-                if ccls == "BCS_ChobiCommand_WaitNext"
+                if ccls == "BCS_ChobiCommand_WaitSelectGlass" then
+                    has_wait_select_glass = true
+                elseif ccls == "BCS_ChobiCommand_WaitNext"
                     or (ccls:find("Dialogue", 1, true)
                         and not ccls:find("Choice", 1, true)
                         and not ccls:find("Accept", 1, true))
@@ -888,6 +891,8 @@ local function build_snapshot()
         mode = top_kind
     elseif has_active_dialogue_cmd then
         mode = "dialogue"
+    elseif has_wait_select_glass and main_active then
+        mode = "select_glass"
     elseif search_active and (not search_in_event or not input_locked) and not main_active then
         mode = "search_mode"
     elseif main_active and not in_event then
