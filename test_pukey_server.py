@@ -219,6 +219,7 @@ def test_5_ui_widget_modes_and_back_actions() -> None:
         ("tips_list", ["上一页", "下一页", "返回"], True),
         ("trick_list", ["返回"], True),
         ("status_check", ["返回"], True),
+        ("hand_choice", ["答应", "拒绝"], False),
     ]
     for mode, labels, expect_back in cases:
         raw = {

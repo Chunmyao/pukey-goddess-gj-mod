@@ -291,7 +291,7 @@ local function collect_nav_buttons_from_widget(w, kind)
         local vis, ok_v = safe_call(btn, "IsVisible")
         if ok_v and vis == false then return end
         if not is_btn_enabled(btn) then return end
-        local label = read_nav_label(btn)
+        local label = (type(extra) == "table" and extra.force_label and extra.force_label ~= "") and extra.force_label or read_nav_label(btn)
         if label == "" then label = fallback_label or safe_class_short(btn) end
         seen_addr[addr] = true
         local entry = {
@@ -387,8 +387,47 @@ local function collect_nav_buttons_from_widget(w, kind)
             end
         end
     elseif kind == "hand_choice" then
-        push_btn(safe_get(w, "NavButtonLeft"), "左侧选项")
-        push_btn(safe_get(w, "NavButtonRight"), "右侧选项")
+        local function read_choice_label(tb_field, text_field, fallback, use_money_field, coin_field)
+            local lbl = ""
+            local tb = safe_get(w, tb_field)
+            if is_valid(tb) then
+                local tv, ok_t = safe_call(tb, "GetText")
+                lbl = ok_t and safe_text(tv) or safe_text(safe_get(tb, "Text"))
+            end
+            if lbl == "" then
+                lbl = safe_text(safe_get(w, text_field))
+            end
+            if lbl == "" then
+                lbl = fallback
+            end
+            if safe_get(w, use_money_field) == true then
+                local cost = math.floor(safe_get(w, coin_field) or 0)
+                if cost > 0 then
+                    lbl = lbl .. string.format(" (消耗 %d 金币)", cost)
+                end
+            end
+            return lbl
+        end
+        local left_lbl = read_choice_label("TextBox_Left", "Text_Left", "左侧选项", "UseMoney", "UseMoneyCount")
+        local right_lbl = read_choice_label("TextBox_Right", "Text_Right", "右侧选项", "UseMoneyRight", "UseMoneyCountRight")
+        push_btn(
+            safe_get(w, "NavButtonLeft"),
+            left_lbl,
+            "OnButtonClicked",
+            {
+                force_label = left_lbl,
+                parent_handler = "BndEvt__WB_Choise_NavButtonLeft_K2Node_ComponentBoundEvent_7_OnPressedEvent__DelegateSignature",
+            }
+        )
+        push_btn(
+            safe_get(w, "NavButtonRight"),
+            right_lbl,
+            "OnButtonClicked",
+            {
+                force_label = right_lbl,
+                parent_handler = "BndEvt__WB_Choise_NavButtonRight_K2Node_ComponentBoundEvent_6_OnPressedEvent__DelegateSignature",
+            }
+        )
     elseif kind == "comic_event" then
         local sb = safe_get(w, "SkipButton")
         if is_valid(sb) then
@@ -812,6 +851,7 @@ local function build_snapshot()
     local debug_chobi_cmds = json.array()
     local has_active_dialogue_cmd = false
     local has_wait_select_glass = false
+    local has_wait_choice = false
     pcall(function()
         local seen_addr = {}
         local function add_cmd(inst)
@@ -829,6 +869,8 @@ local function build_snapshot()
                 ccls = safe_class_short(cur_cmd)
                 if ccls == "BCS_ChobiCommand_WaitSelectGlass" then
                     has_wait_select_glass = true
+                elseif ccls == "BCS_ChobiCommand_WaitChoice" then
+                    has_wait_choice = true
                 elseif ccls == "BCS_ChobiCommand_WaitNext"
                     or (ccls:find("Dialogue", 1, true)
                         and not ccls:find("Choice", 1, true)
@@ -889,6 +931,12 @@ local function build_snapshot()
     }
     if top_kind and ui_modes[top_kind] then
         mode = top_kind
+    elseif top_kind == "hand_choice" then
+        if main_active and not in_event and not has_wait_choice then
+            mode = "board_reroll"
+        else
+            mode = "hand_choice"
+        end
     elseif has_active_dialogue_cmd then
         mode = "dialogue"
     elseif has_wait_select_glass and main_active then
@@ -1167,13 +1215,19 @@ local function execute_command(cmd)
         local want_left = (action == "board_accept")
         local w = bridge.active_ui_widget
         if is_valid(w) and bridge.active_ui_kind == "hand_choice" then
-            local btn = safe_get(w, want_left and "NavButtonLeft" or "NavButtonRight")
-            local _, ok_p = safe_call(btn, "OnButtonPressed")
-            local ok_c = false
-            if is_valid(btn) then
-                _, ok_c = safe_call(btn, "OnButtonClicked")
+            local handler = want_left
+                and "BndEvt__WB_Choise_NavButtonLeft_K2Node_ComponentBoundEvent_7_OnPressedEvent__DelegateSignature"
+                or "BndEvt__WB_Choise_NavButtonRight_K2Node_ComponentBoundEvent_6_OnPressedEvent__DelegateSignature"
+            _, ok = safe_call(w, handler)
+            if not ok then
+                local btn = safe_get(w, want_left and "NavButtonLeft" or "NavButtonRight")
+                local _, ok_p = safe_call(btn, "OnButtonPressed")
+                local ok_c = false
+                if is_valid(btn) then
+                    _, ok_c = safe_call(btn, "OnButtonClicked")
+                end
+                ok = ok_p or ok_c
             end
-            ok = ok_p or ok_c
             if not ok then err_msg = "NavButton click failed" end
         else
             -- Fallback: invoke Accept / Reroll on active PlayDrinkToBoard ability.

@@ -443,6 +443,7 @@ UI_MODES = {
     "game_menu",
     "title_menu",
     "comic_event",
+    "hand_choice",
     "menu",
 }
 
@@ -861,6 +862,11 @@ def _build_frame(
         dlg_text = str((raw.get("dialogue") or {}).get("text") or "").strip()
         if mode == "comic_event" and dlg_text:
             summary = f"[comic_event] {dlg_text[:60]} | 按钮数: {btn_cnt}"
+        elif mode == "hand_choice" and not str(ui_info.get("text") or "").strip():
+            btn_labels = " / ".join(
+                str(b.get("label") or "") for b in (ui_info.get("buttons") or []) if isinstance(b, dict)
+            )
+            summary = f"[hand_choice] 选择: {btn_labels}"
         else:
             summary = f"[{mode}] {ui_info.get('class_name', 'UI')} | 文本: {ui_info.get('text', '')[:60]} | 按钮数: {btn_cnt}"
     elif (raw.get("dialogue") or {}).get("visible"):
