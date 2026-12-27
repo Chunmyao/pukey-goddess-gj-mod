@@ -84,43 +84,8 @@ SEARCH_POINT_NAMES: dict[int, str] = {
     33: "ToiletPaintingDoorSide",
 }
 SEARCH_POINT_IDS: dict[str, int] = {name: pid for pid, name in SEARCH_POINT_NAMES.items()}
-
-# Anti-spoiler static localization & area hints for all 33 exploration hotspots.
-SEARCH_POINT_META: dict[int, tuple[str, str, str]] = {
-    1: ("酒吧入口", "酒吧大厅", "查看酒吧入口区域"),
-    2: ("里间门", "酒吧大厅", "调查通往里间的门"),
-    3: ("留声机", "酒吧大厅", "调查留声机"),
-    4: ("留声机旁的箱子", "酒吧大厅", "调查箱子"),
-    5: ("书堆", "酒吧大厅", "翻看书堆"),
-    6: ("墙面镜子", "酒吧大厅", "查看墙上的镜子"),
-    7: ("右侧挂画", "酒吧大厅", "查看右侧挂画"),
-    8: ("左侧挂画", "酒吧大厅", "查看左侧挂画"),
-    9: ("盔甲", "酒吧大厅", "调查盔甲"),
-    10: ("吧台酒架", "酒吧大厅", "调查吧台酒架"),
-    11: ("法姆的钱包", "法姆房间", "调查钱包"),
-    12: ("洗手间镜子", "洗手间", "查看洗手间镜子"),
-    13: ("高脚凳", "酒吧大厅", "调查高脚凳"),
-    14: ("通往洗手间的门", "酒吧大厅", "前往洗手间"),
-    15: ("返回吧台的门", "区域切换", "返回吧台"),
-    16: ("关键物品点 1", "探索点", "调查特殊物件"),
-    17: ("关键物品点 2", "探索点", "调查特殊物件"),
-    18: ("特殊调查点", "探索点", "调查特殊点位"),
-    19: ("洗手间挂画", "洗手间", "查看挂画"),
-    20: ("吧台桌旁的兔子", "酒吧大厅", "与兔子交谈"),
-    21: ("箱子旁的兔子", "酒吧大厅", "与兔子交谈"),
-    22: ("法姆房门侧的兔子", "酒吧大厅", "与兔子交谈"),
-    23: ("法姆桌下的兔子", "法姆房间", "与兔子交谈"),
-    24: ("洗手间的兔子", "洗手间", "与兔子交谈"),
-    25: ("宝箱旁的兔子", "探索点", "与兔子交谈"),
-    26: ("法姆房间内侧门", "法姆房间", "离开法姆房间"),
-    27: ("法姆房间的文件", "法姆房间", "查看文件"),
-    28: ("法姆房椅子上的兔子", "法姆房间", "与兔子交谈"),
-    29: ("法姆房间的便签", "法姆房间", "查看便签"),
-    30: ("盔甲凳子旁的兔子", "酒吧大厅", "与兔子交谈"),
-    31: ("吧台挂画", "酒吧大厅", "查看吧台挂画"),
-    32: ("法姆房挂画", "法姆房间", "查看挂画"),
-    33: ("洗手间门侧挂画", "洗手间", "查看挂画"),
-}
+FAM_ROOM_POINT_IDS = {11, 23, 26, 27, 28, 29, 32}
+TOILET_POINT_IDS = {12, 19, 24, 33}
 
 FORBIDDEN_KEYS = {
     "seed",
@@ -464,11 +429,12 @@ def _spot_name(point_id: int) -> str:
     return SEARCH_POINT_NAMES.get(point_id, f"Spot_{point_id}")
 
 
-def _spot_meta(point_id: int, inside_fam_room: bool = False) -> tuple[str, str, str]:
-    name_zh, area_zh, hint_zh = SEARCH_POINT_META.get(point_id, (_spot_name(point_id), "探索点", "调查该地点"))
-    if inside_fam_room:
-        area_zh = "法姆房间"
-    return name_zh, area_zh, hint_zh
+def _spot_area(point_id: int, inside_fam_room: bool = False) -> str:
+    if inside_fam_room or point_id in FAM_ROOM_POINT_IDS:
+        return "fam_room"
+    if point_id in TOILET_POINT_IDS:
+        return "toilet"
+    return "bar"
 
 
 UI_MODES = {
@@ -591,15 +557,11 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
             if isinstance(sp, dict) and isinstance(sp.get("point_id"), int) and sp.get("can_interact")
         ]
         if available_spots:
-            desc_parts = []
-            for sp in spots_raw:
-                if isinstance(sp, dict) and isinstance(sp.get("point_id"), int) and sp.get("can_interact"):
-                    pid = int(sp["point_id"])
-                    sname = _spot_name(pid)
-                    name_zh, _area_zh, hint_zh = _spot_meta(pid, bool(sp.get("inside_fam_room")))
-                    act_lbl = sp.get("label") or hint_zh
-                    desc_parts.append(f"{sname}[{name_zh}]({act_lbl})")
-            desc_items = ", ".join(desc_parts)
+            desc_items = ", ".join(
+                f"{_spot_name(int(sp['point_id']))}[{_spot_area(int(sp['point_id']), bool(sp.get('inside_fam_room')))}]({sp.get('label') or 'interact'})"
+                for sp in spots_raw
+                if isinstance(sp, dict) and isinstance(sp.get("point_id"), int) and sp.get("can_interact")
+            )
             actions.append(
                 {
                     "action": "search_interact",
@@ -807,15 +769,12 @@ def _build_frame(
         pid = int(sp["point_id"])
         sname = _spot_name(pid)
         inside_fam = bool(sp.get("inside_fam_room"))
-        name_zh, area_zh, hint_zh = _spot_meta(pid, inside_fam)
         search_spots_pub.append(
             {
                 "spot": sname,
-                "name_zh": name_zh,
-                "area": area_zh,
-                "hint": hint_zh,
+                "area": _spot_area(pid, inside_fam),
                 "point_id": pid,
-                "label": sp.get("label") or hint_zh,
+                "label": sp.get("label") or sname,
                 "interacted": bool(sp.get("interacted")),
                 "can_interact": bool(sp.get("can_interact")),
                 "inside_fam_room": inside_fam,
@@ -902,7 +861,7 @@ def _build_frame(
     actions: list[dict[str, Any]] = [] if spectator else _build_available_actions(raw, seat_id)
 
     if mode == "search_mode":
-        open_spots = [f"{s['spot']}({s['name_zh']})" for s in search_spots_pub if s["can_interact"]]
+        open_spots = [s["spot"] for s in search_spots_pub if s["can_interact"]]
         summary = (
             f"[search_mode] 剩余调查 {world['search']['remaining_searches']}/{world['search']['max_searches']} | "
             f"可去地点({len(open_spots)}): {', '.join(open_spots[:8]) or '无'}"

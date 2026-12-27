@@ -150,7 +150,7 @@ async def test_3_search_mode_hotspots_and_anti_spoiler() -> None:
                 assert f3["world"]["search"]["remaining_searches"] == 2
                 gramo = next(s for s in f3["world"]["search"]["spots"] if s["spot"] == "Gramophone")
                 assert gramo["interacted"] is True and gramo["can_interact"] is False
-                assert gramo["name_zh"] == "留声机"
+                assert gramo["area"] == "bar" and "name_zh" not in gramo
 
     print("[PASS] 3. 3D 探索房间 (search_mode) 地点抽象、防剧透与交互验证通过")
 
