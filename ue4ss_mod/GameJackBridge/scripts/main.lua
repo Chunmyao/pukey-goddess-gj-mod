@@ -350,7 +350,7 @@ local function collect_nav_buttons_from_widget(w, kind)
         push_btn(safe_get(w, "OkButton"), "确定", "Confirm", { use_widget_confirm = true })
     elseif kind == "choice_list" then
         foreach_tarray(safe_get(w, "ChoiceButtons"), function(i, b)
-            push_btn(b, "选项_" .. tostring(i))
+            push_btn(b, "选项_" .. tostring(i), "OnButtonClicked", { use_uinav_select = true, choice_index = i - 1 })
         end)
     elseif kind == "coin_flip" then
         push_btn(safe_get(w, "Button_24"), "停止硬币", "coin_flip_press")
@@ -368,6 +368,12 @@ local function collect_nav_buttons_from_widget(w, kind)
         end)
     elseif kind == "status_check" then
         push_btn(safe_get(w, "BackButton"), "返回")
+    elseif kind == "game_menu" then
+        push_btn(safe_get(w, "BackButton"), "返回", "OnButtonClicked", { use_uinav_select = true })
+        push_btn(safe_get(w, "TrickListButton"), "酒诡列表", "OnButtonClicked", { use_uinav_select = true })
+        push_btn(safe_get(w, "SettingButton"), "设置", "OnButtonClicked", { use_uinav_select = true })
+        push_btn(safe_get(w, "TitleButton"), "返回标题", "OnButtonClicked", { use_uinav_select = true })
+        push_btn(safe_get(w, "QuitButton"), "退出游戏", "OnButtonClicked", { use_uinav_select = true })
     elseif kind == "title_menu" then
         -- Only expose in-game actions; exclude external browser links (Discord/Twitter/Issue/StreamGuide).
         local has_save, ok_hs = safe_call(find_subsystem("BCS_PlayerProgressSubsystem"), "DoesSaveDataExist")
@@ -1171,6 +1177,22 @@ local function execute_command(cmd)
                 end
                 call_ok = ok_p or ok_c
             end
+        elseif entry.use_uinav_select and is_valid(bridge.active_ui_widget) then
+            _, call_ok = safe_call(bridge.active_ui_widget, "OnSelect", entry.widget)
+            if not call_ok and is_valid(entry.widget) then
+                local _, ok_c = safe_call(entry.widget, "OnButtonClicked")
+                local ok_p = false
+                if is_valid(entry.widget) then
+                    _, ok_p = safe_call(entry.widget, "OnButtonPressed")
+                end
+                call_ok = ok_c or ok_p
+            end
+            if not call_ok and entry.choice_index ~= nil and is_valid(bridge.active_ui_widget) then
+                local del = safe_get(bridge.active_ui_widget, "OnChoiceSelected")
+                if del ~= nil then
+                    _, call_ok = safe_call(del, "Broadcast", entry.choice_index)
+                end
+            end
         else
             local m = entry.click_method or "OnButtonClicked"
             if m == "settings_decide" and is_valid(bridge.active_ui_widget) then
@@ -1208,6 +1230,14 @@ local function execute_command(cmd)
                 _, ok = safe_call(w, "RequestClose")
             elseif bridge.active_ui_kind == "confirm_dialog" or bridge.active_ui_kind == "difficulty_select" then
                 _, ok = safe_call(w, "SubmitAnswer", false)
+            elseif bridge.active_ui_kind == "game_menu" then
+                local bb = safe_get(w, "BackButton")
+                if is_valid(bb) then
+                    _, ok = safe_call(w, "OnSelect", bb)
+                    if not ok then
+                        _, ok = safe_call(bb, "OnButtonClicked")
+                    end
+                end
             end
             if not ok then
                 _, ok = safe_call(w, "OnReturn")
