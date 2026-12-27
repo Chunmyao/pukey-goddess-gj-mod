@@ -365,20 +365,23 @@ class FileIPCBackend:
         self.cmd_tmp = ipc_dir / "cmd.tmp"
         self.cmd_path = ipc_dir / "cmd.json"
         self.ack_path = ipc_dir / "ack.json"
+        self._last_state: dict[str, Any] | None = None
 
     def read_state(self) -> dict[str, Any] | None:
         if not self.state_path.exists():
-            return None
+            return self._last_state
         for _ in range(3):
             try:
                 raw = self.state_path.read_text(encoding="utf-8")
                 if not raw.strip():
                     continue
                 data = json.loads(raw)
-                return data if isinstance(data, dict) else None
+                if isinstance(data, dict):
+                    self._last_state = data
+                    return data
             except (OSError, json.JSONDecodeError):
                 continue
-        return None
+        return self._last_state
 
     async def send_command(
         self,
@@ -488,6 +491,17 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
     buttons = ui.get("buttons") if (ui and isinstance(ui.get("buttons"), list)) else []
 
     if mode in UI_MODES:
+        if mode == "comic_event":
+            dlg = raw.get("dialogue") if isinstance(raw.get("dialogue"), dict) else {}
+            if dlg.get("visible") and (dlg.get("waiting_for_next") or str(dlg.get("text") or "").strip()):
+                actions.append(
+                    {
+                        "action": "dialogue_next",
+                        "label": "继续对话",
+                        "desc": "推进当前剧情对话到下一句",
+                        "params": {},
+                    }
+                )
         if buttons:
             indices = [int(b["index"]) for b in buttons if isinstance(b, dict) and isinstance(b.get("index"), int)]
             if indices:
@@ -844,7 +858,11 @@ def _build_frame(
     elif raw.get("ui") and not is_bartender:
         ui_info = raw["ui"]
         btn_cnt = len(ui_info.get("buttons") or [])
-        summary = f"[{mode}] {ui_info.get('class_name', 'UI')} | 文本: {ui_info.get('text', '')[:60]} | 按钮数: {btn_cnt}"
+        dlg_text = str((raw.get("dialogue") or {}).get("text") or "").strip()
+        if mode == "comic_event" and dlg_text:
+            summary = f"[comic_event] {dlg_text[:60]} | 按钮数: {btn_cnt}"
+        else:
+            summary = f"[{mode}] {ui_info.get('class_name', 'UI')} | 文本: {ui_info.get('text', '')[:60]} | 按钮数: {btn_cnt}"
     elif (raw.get("dialogue") or {}).get("visible"):
         summary = f"[dialogue] {(raw.get('dialogue') or {}).get('text', '')[:80]}"
     else:
@@ -924,6 +942,38 @@ class SeatSession:
     name: str
 
 
+def _state_fingerprint(raw: dict[str, Any] | None) -> str:
+    """Stable digest of semantic state fields (excludes seq & debug_*)."""
+    if not isinstance(raw, dict):
+        return ""
+    search_raw = raw.get("search") if isinstance(raw.get("search"), dict) else {}
+    spots_raw = search_raw.get("spots") if isinstance(search_raw.get("spots"), list) else []
+    spots_sig = [
+        (sp.get("point_id"), sp.get("label"), bool(sp.get("interacted")), bool(sp.get("can_interact")))
+        for sp in spots_raw
+        if isinstance(sp, dict)
+    ]
+    payload = {
+        "mode": raw.get("mode"),
+        "active_seat": raw.get("active_seat"),
+        "in_main_game": bool(raw.get("in_main_game")),
+        "available_phase": raw.get("available_phase"),
+        "round": raw.get("round"),
+        "turn": raw.get("turn"),
+        "coins": raw.get("coins"),
+        "player": raw.get("player"),
+        "bartender": raw.get("bartender"),
+        "glasses": raw.get("glasses"),
+        "hand": raw.get("hand"),
+        "discard_mode": bool(raw.get("discard_mode")),
+        "ui": raw.get("ui"),
+        "dialogue": raw.get("dialogue"),
+        "search_remaining": search_raw.get("remaining_searches"),
+        "search_spots": spots_sig,
+    }
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+
 class PukeyGameJackServer:
     def __init__(
         self,
@@ -939,6 +989,21 @@ class PukeyGameJackServer:
         self.frame_id = 0
         self.ack_cache: dict[str, dict[str, Any]] = {}
         self._action_lock = asyncio.Lock()
+        self._last_fp = ""
+
+    async def watch_ipc_loop(self, interval: float = 0.25) -> None:
+        """Broadcast a fresh semantic_frame whenever live game IPC state meaningfully changes."""
+        while True:
+            await asyncio.sleep(interval)
+            async with self._action_lock:
+                raw = self._current_raw()
+                fp = _state_fingerprint(raw)
+                if not fp or fp == self._last_fp:
+                    continue
+                self._last_fp = fp
+                if self.seats or self.spectators:
+                    self.frame_id += 1
+                    await self._broadcast_all()
 
     def _is_ready(self) -> bool:
         return len(self.seats) >= self.num_players
@@ -1296,7 +1361,16 @@ async def _serve(host: str, port: int, ipc_dir: Path, mock: bool, players: int, 
         mode_label,
     )
     async with websockets.serve(gj.handle_ws, host, port):
-        await asyncio.Future()
+        watcher = None if mock else asyncio.create_task(gj.watch_ipc_loop())
+        try:
+            await asyncio.Future()
+        finally:
+            if watcher is not None:
+                watcher.cancel()
+                try:
+                    await watcher
+                except asyncio.CancelledError:
+                    pass
 
 
 def main() -> None:

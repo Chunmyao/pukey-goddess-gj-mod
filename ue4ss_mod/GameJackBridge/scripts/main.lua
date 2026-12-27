@@ -147,9 +147,21 @@ end
 
 local function find_subsystem(short_name)
     local cached = bridge.cached_subsystems[short_name]
-    if is_valid(cached) then return cached end
+    if is_valid(cached) and not safe_full_name(cached):find("Default__", 1, true) then
+        return cached
+    end
+    local ok_all, list = pcall(FindAllOf, short_name)
+    if ok_all and type(list) == "table" then
+        for i = #list, 1, -1 do
+            local obj = list[i]
+            if is_valid(obj) and not safe_full_name(obj):find("Default__", 1, true) then
+                bridge.cached_subsystems[short_name] = obj
+                return obj
+            end
+        end
+    end
     local ok, obj = pcall(FindFirstOf, short_name)
-    if ok and is_valid(obj) then
+    if ok and is_valid(obj) and not safe_full_name(obj):find("Default__", 1, true) then
         bridge.cached_subsystems[short_name] = obj
         return obj
     end
@@ -756,6 +768,8 @@ local function build_snapshot()
 
         foreach_tarray(safe_get(search_sub, "InteractObjects"), function(_, obj)
             if not is_valid(obj) then return end
+            local hidden, ok_h = safe_call(obj, "IsActorHiddenInGame")
+            if ok_h and hidden == true then return end
             local pid_raw = safe_get(obj, "InteractPointID")
             local pid = (type(pid_raw) == "number") and math.floor(pid_raw) or 0
             if pid <= 0 then return end
@@ -794,6 +808,59 @@ local function build_snapshot()
         end)
     end
 
+    -- Scan active ChobiScript instances BEFORE mode selection so stale dialogue flags cannot mask search_mode/main_game.
+    local debug_chobi_cmds = json.array()
+    local has_active_dialogue_cmd = false
+    pcall(function()
+        local seen_addr = {}
+        local function add_cmd(inst)
+            if not is_valid(inst) or safe_full_name(inst):find("Default__", 1, true) then return end
+            local a = safe_addr(inst)
+            if not a or seen_addr[a] then return end
+            seen_addr[a] = true
+            local st, _ = safe_call(inst, "GetState")
+            local cur_cmd, ok_c = safe_call(inst, "GetCurrentCommand")
+            if not ok_c or not is_valid(cur_cmd) then
+                cur_cmd = safe_get(inst, "CurrentCommand")
+            end
+            local ccls, tag_name = "", ""
+            if is_valid(cur_cmd) then
+                ccls = safe_class_short(cur_cmd)
+                if ccls == "BCS_ChobiCommand_WaitNext"
+                    or (ccls:find("Dialogue", 1, true)
+                        and not ccls:find("Choice", 1, true)
+                        and not ccls:find("Accept", 1, true))
+                then
+                    has_active_dialogue_cmd = true
+                end
+                local tag_struct = safe_get(cur_cmd, "Tag")
+                if tag_struct ~= nil then
+                    tag_name = safe_text(safe_get(tag_struct, "TagName"))
+                end
+            end
+            debug_chobi_cmds[#debug_chobi_cmds + 1] = json.object({
+                state = tostring(st),
+                cmd_class = ccls,
+                tag = tag_name,
+            })
+        end
+        local script_sub = find_subsystem("CBS_ScriptSubsystem")
+        if is_valid(script_sub) then
+            foreach_tarray(safe_get(script_sub, "RunningInstances"), function(_, inst)
+                add_cmd(inst)
+            end)
+        end
+        local ok_all, all_inst = pcall(FindAllOf, "CBS_ScriptInstance")
+        if ok_all and type(all_inst) == "table" then
+            for _, inst in ipairs(all_inst) do
+                add_cmd(inst)
+            end
+        end
+    end)
+
+    local input_lock_sub = find_subsystem("BCS_InputLockSubsystem")
+    local input_locked = is_valid(input_lock_sub) and (select(1, safe_call(input_lock_sub, "IsInputLocked")) == true) or false
+
     -- Determine high-level semantic mode.
     local ui_modes = {
         boot_notice = true,
@@ -819,7 +886,9 @@ local function build_snapshot()
     }
     if top_kind and ui_modes[top_kind] then
         mode = top_kind
-    elseif search_active and not search_in_event then
+    elseif has_active_dialogue_cmd then
+        mode = "dialogue"
+    elseif search_active and (not search_in_event or not input_locked) and not main_active then
         mode = "search_mode"
     elseif main_active and not in_event then
         if discard_mode then
@@ -833,7 +902,7 @@ local function build_snapshot()
         else
             mode = "duel_waiting"
         end
-    elseif dialogue_visible and (dialogue_text ~= "" or dialogue_waiting) then
+    elseif dialogue_visible and dialogue_waiting and #debug_chobi_cmds == 0 then
         mode = "dialogue"
     else
         mode = "idle"
@@ -888,6 +957,28 @@ local function build_snapshot()
         end
     end)
 
+    local debug_input_guide = json.array()
+    pcall(function()
+        local glist = FindAllOf("WB_InteractInputButton_C")
+        if type(glist) == "table" then
+            for _, gw in ipairs(glist) do
+                if is_valid(gw) and not safe_full_name(gw):find("Default__", 1, true) then
+                    local vis_prop = safe_get(gw, "Visible") == true
+                    local tb = safe_get(gw, "TextBlock_55")
+                    local txt = ""
+                    if is_valid(tb) then
+                        local tv, ok_t = safe_call(tb, "GetText")
+                        txt = ok_t and safe_text(tv) or safe_text(safe_get(tb, "Text"))
+                    end
+                    debug_input_guide[#debug_input_guide + 1] = json.object({
+                        visible = vis_prop,
+                        text = txt,
+                    })
+                end
+            end
+        end
+    end)
+
     local coins = is_valid(prog_sub) and math.floor(safe_get(prog_sub, "CurrentCoins") or 0) or 0
     local wins = is_valid(prog_sub) and math.floor(safe_get(prog_sub, "CurrentLevelWinCount") or 0) or 0
     local in_challenge, ok_ch = safe_call(prog_sub, "IsInChallengeMode")
@@ -930,13 +1021,15 @@ local function build_snapshot()
         }),
         dialogue = json.object({
             visible = dialogue_visible,
-            waiting_for_next = dialogue_waiting,
+            waiting_for_next = has_active_dialogue_cmd or (#debug_chobi_cmds == 0 and dialogue_waiting),
             text = dialogue_text,
         }),
         ui = ui_info,
         selection_enabled = is_valid(sel_sub) and (select(1, safe_call(sel_sub, "IsSelectionEnabled")) == true) or false,
         debug_visible_widgets = debug_widgets,
         debug_selectable_actors = debug_actors,
+        debug_chobi_cmds = debug_chobi_cmds,
+        debug_input_guide = debug_input_guide,
     })
 end
 
@@ -1146,28 +1239,69 @@ local function execute_command(cmd)
 
     elseif action == "dialogue_next" then
         local dlg_sub = find_subsystem("BCS_DialogueSubsystem")
-        if is_valid(dlg_sub) then
-            local req_id, ok_r = safe_call(dlg_sub, "GetDialogueRequestId")
-            if ok_r and type(req_id) == "number" then
-                safe_call(dlg_sub, "RequestCompleteDialogueTextReveal", math.floor(req_id))
+        local waiting, ok_w = safe_call(dlg_sub, "IsWaitingForNext")
+        local req_id, ok_r = safe_call(dlg_sub, "GetDialogueRequestId")
+        if is_valid(dlg_sub) and not (ok_w and waiting == true) and ok_r and type(req_id) == "number" then
+            local _, ok_rev = safe_call(dlg_sub, "RequestCompleteDialogueTextReveal", math.floor(req_id))
+            ok = ok_rev
+        else
+            local candidates = {}
+            local seen_addr = {}
+            local function add_inst(inst)
+                if not is_valid(inst) then return end
+                if safe_full_name(inst):find("Default__", 1, true) then return end
+                local a = safe_addr(inst)
+                if not a or seen_addr[a] then return end
+                seen_addr[a] = true
+                candidates[#candidates + 1] = inst
             end
-            -- Try WaitNextInput / WaitDelayOrInput active tasks if any.
-            for _, task_cls in ipairs({ "BCS_AbilityTask_WaitNextInput", "BCS_AbilityTask_WaitDelayOrInput" }) do
-                local ok_t, tasks = pcall(FindAllOf, task_cls)
-                if ok_t and type(tasks) == "table" then
-                    for _, t in ipairs(tasks) do
-                        if is_valid(t) and not safe_full_name(t):find("Default__", 1, true) then
-                            local on_next = safe_get(t, "OnNext") or safe_get(t, "OnFinish")
-                            if on_next ~= nil then
-                                ok = true
-                            end
-                        end
-                    end
+
+            local script_sub = find_subsystem("CBS_ScriptSubsystem")
+            if is_valid(script_sub) then
+                foreach_tarray(safe_get(script_sub, "RunningInstances"), function(_, inst)
+                    add_inst(inst)
+                end)
+            end
+            local ok_all, all_inst = pcall(FindAllOf, "CBS_ScriptInstance")
+            if ok_all and type(all_inst) == "table" then
+                for _, inst in ipairs(all_inst) do
+                    add_inst(inst)
                 end
             end
-            if not ok then ok = true end
-        else
-            err_msg = "BCS_DialogueSubsystem not found"
+
+            local seen_cmds = {}
+            for _, inst in ipairs(candidates) do
+                if ok then break end
+                local cur_cmd, ok_c = safe_call(inst, "GetCurrentCommand")
+                if not ok_c or not is_valid(cur_cmd) then
+                    cur_cmd = safe_get(inst, "CurrentCommand")
+                end
+                if is_valid(cur_cmd) then
+                    local ccls = safe_class_short(cur_cmd)
+                    seen_cmds[#seen_cmds + 1] = ccls
+                    if ccls == "BCS_ChobiCommand_WaitNext"
+                        or (ccls:find("Dialogue", 1, true)
+                            and not ccls:find("Choice", 1, true)
+                            and not ccls:find("Accept", 1, true))
+                    then
+                        local vc = safe_get(cur_cmd, "VoiceComponent")
+                        if is_valid(vc) then
+                            safe_call(vc, "Stop")
+                        end
+                        local _, ok_fin = safe_call(cur_cmd, "FinishExecute")
+                        if ok_fin then
+                            ok = true
+                        end
+                    end
+                else
+                    seen_cmds[#seen_cmds + 1] = "<nil>"
+                end
+            end
+
+            if not ok then
+                err_msg = "No active dialogue command finished; seen=" .. table.concat(seen_cmds, ",")
+                log("dialogue_next miss: " .. err_msg)
+            end
         end
 
     elseif action == "bartender_select_glass" then
@@ -1216,6 +1350,54 @@ local function execute_command(cmd)
         if not is_valid(target) then
             write_ack(cmd_id, false, "illegal_action", "InteractObject not found for point_id=" .. tostring(pid))
             return
+        end
+        local player_pawn = safe_get(search_sub, "SearchModePlayer")
+        pcall(function()
+            if player_pawn ~= nil and player_pawn.Get ~= nil then
+                player_pawn = player_pawn:Get()
+            end
+        end)
+        if not is_valid(player_pawn) then
+            local ok_ps, ps_list = pcall(FindAllOf, "BP_Player_Search_C")
+            if ok_ps and type(ps_list) == "table" then
+                for i = #ps_list, 1, -1 do
+                    local p = ps_list[i]
+                    if is_valid(p) and not safe_full_name(p):find("Default__", 1, true) then
+                        player_pawn = p
+                        break
+                    end
+                end
+            end
+        end
+        if is_valid(player_pawn) then
+            local ploc, ok_pl = safe_call(player_pawn, "K2_GetActorLocation")
+            local prot, ok_pr = safe_call(player_pawn, "K2_GetActorRotation")
+            local tloc, ok_tl = safe_call(target, "K2_GetActorLocation")
+            if ok_pl and ok_tl and ploc ~= nil and tloc ~= nil then
+                local tx = ploc.X + (tloc.X - ploc.X) * 0.85
+                local ty = ploc.Y + (tloc.Y - ploc.Y) * 0.85
+                local tz = ploc.Z
+                local ok_yaw, yaw = pcall(function()
+                    return math.deg(math.atan(tloc.Y - ploc.Y, tloc.X - ploc.X))
+                end)
+                if not ok_yaw or type(yaw) ~= "number" then
+                    yaw = (ok_pr and prot ~= nil and type(prot.Yaw) == "number") and prot.Yaw or 0.0
+                end
+                local _, ok_tp = safe_call(
+                    player_pawn,
+                    "K2_TeleportTo",
+                    { X = tx, Y = ty, Z = tz },
+                    { Pitch = 0.0, Yaw = yaw, Roll = 0.0 }
+                )
+                log(string.format(
+                    "search_interact pid=%d cls=%s ploc=(%.1f,%.1f,%.1f) tloc=(%.1f,%.1f,%.1f) teleport_ok=%s",
+                    pid,
+                    safe_class_short(target),
+                    ploc.X, ploc.Y, ploc.Z,
+                    tloc.X, tloc.Y, tloc.Z,
+                    tostring(ok_tp)
+                ))
+            end
         end
         safe_call(target, "StartFocus")
         local _, ok_i = safe_call(target, "Interacted")

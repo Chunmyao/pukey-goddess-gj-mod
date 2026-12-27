@@ -237,7 +237,20 @@ def test_5_ui_widget_modes_and_back_actions() -> None:
         cn = next(a for a in acts if a["action"] == "click_nav")
         assert cn["params"]["button_index"] == {"type": "int", "min": 0, "max": len(labels) - 1}
         assert ("ui_back" in names) is expect_back, f"{mode}: ui_back mismatch (got {names})"
-    print(f"[PASS] 5. 全量 UI 控件模式与返回动作测试 ({len(cases)}/{len(cases)} 种界面通过)")
+    comic_raw = {
+        "mode": "comic_event",
+        "active_seat": "player_1",
+        "dialogue": {"visible": True, "waiting_for_next": True, "text": "测试对话"},
+        "ui": {
+            "kind": "comic_event",
+            "class_name": "WB_ComicEvent_C",
+            "text": "",
+            "buttons": [{"index": 0, "label": "跳过", "class_name": "WB_Common_SkipButton_C"}],
+        },
+    }
+    comic_acts = [a["action"] for a in _build_available_actions(comic_raw, "player_1")]
+    assert "dialogue_next" in comic_acts and "click_nav" in comic_acts, f"comic_event mismatch: {comic_acts}"
+    print(f"[PASS] 5. 全量 UI 控件模式与返回动作测试 ({len(cases) + 1}/{len(cases) + 1} 种界面通过)")
 
 
 async def main() -> None:
