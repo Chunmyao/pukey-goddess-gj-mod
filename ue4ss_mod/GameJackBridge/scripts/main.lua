@@ -1223,7 +1223,14 @@ local function execute_command(cmd)
                 end
             end
         elseif entry.use_uinav_select and is_valid(bridge.active_ui_widget) then
-            _, call_ok = safe_call(bridge.active_ui_widget, "OnSelect", entry.widget)
+            if is_valid(entry.widget) then
+                local _, ok_p = safe_call(entry.widget, "OnButtonPressed")
+                local ok_c = false
+                if is_valid(entry.widget) then
+                    _, ok_c = safe_call(entry.widget, "OnButtonClicked")
+                end
+                call_ok = ok_p or ok_c
+            end
             if not call_ok and is_valid(entry.widget) then
                 local nav_btn = safe_get(entry.widget, "NavButton")
                 if is_valid(nav_btn) then
@@ -1234,12 +1241,7 @@ local function execute_command(cmd)
                 end
             end
             if not call_ok and is_valid(entry.widget) then
-                local _, ok_c = safe_call(entry.widget, "OnButtonClicked")
-                local ok_p = false
-                if is_valid(entry.widget) then
-                    _, ok_p = safe_call(entry.widget, "OnButtonPressed")
-                end
-                call_ok = ok_c or ok_p
+                _, call_ok = safe_call(bridge.active_ui_widget, "OnSelect", entry.widget)
             end
         else
             local m = entry.click_method or "OnButtonClicked"
@@ -1281,9 +1283,23 @@ local function execute_command(cmd)
             elseif bridge.active_ui_kind == "game_menu" then
                 local bb = safe_get(w, "BackButton")
                 if is_valid(bb) then
-                    _, ok = safe_call(w, "OnSelect", bb)
-                    if not ok then
-                        _, ok = safe_call(bb, "OnButtonClicked")
+                    local _, ok_p = safe_call(bb, "OnButtonPressed")
+                    local ok_c = false
+                    if is_valid(bb) then
+                        _, ok_c = safe_call(bb, "OnButtonClicked")
+                    end
+                    ok = ok_p or ok_c
+                    if not ok and is_valid(bb) then
+                        local nav_btn = safe_get(bb, "NavButton")
+                        if is_valid(nav_btn) then
+                            local oc = safe_get(nav_btn, "OnClicked")
+                            if oc ~= nil then
+                                _, ok = safe_call(oc, "Broadcast")
+                            end
+                        end
+                    end
+                    if not ok and is_valid(bb) then
+                        _, ok = safe_call(w, "OnSelect", bb)
                     end
                 end
             end
