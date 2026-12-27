@@ -1,0 +1,1358 @@
+-- GameJackBridge: Original RE-UE4SS Lua bridge for PUKEY GODDESS SHOT TRICK (UE 5.8).
+-- Uses atomic file IPC under <mod_root>/ipc/ so an external Python GameJack v0.2 server
+-- can expose standard WebSocket / MCP interfaces without touching the game binary.
+
+local function normalize_dir(path)
+    return (path or ""):gsub("\\", "/")
+end
+
+local function get_scripts_dir()
+    local src = (debug.getinfo(1, "S").source or ""):gsub("^@", "")
+    src = normalize_dir(src)
+    return src:match("^(.*/)") or "./"
+end
+
+local SCRIPTS_DIR = get_scripts_dir()
+local MOD_ROOT = SCRIPTS_DIR:gsub("[Ss][Cc][Rr][Ii][Pp][Tt][Ss]/$", "")
+local IPC_DIR = MOD_ROOT .. "ipc/"
+local STATE_TMP = IPC_DIR .. "state.tmp"
+local STATE_PATH = IPC_DIR .. "state.json"
+local CMD_PATH = IPC_DIR .. "cmd.json"
+local ACK_TMP = IPC_DIR .. "ack.tmp"
+local ACK_PATH = IPC_DIR .. "ack.json"
+
+local json = dofile(SCRIPTS_DIR .. "json.lua")
+
+-- Ensure ipc/ directory exists (Windows mkdir fails harmlessly if already present).
+pcall(function()
+    os.execute('mkdir "' .. IPC_DIR:gsub("/", "\\"):gsub("\\$", "") .. '" 2>nul')
+end)
+
+local function log(msg)
+    print("[GameJackBridge] " .. tostring(msg) .. "\n")
+end
+
+-- Internal state tracked strictly from live UE5 objects & hooks.
+local bridge = {
+    seq = 0,
+    is_shuffled = false,
+    pre_shuffle_drinks = nil, -- sorted array of {id, name, alcohol} captured before shuffle
+    hooks_installed = {},
+    last_cmd_id = nil,
+    last_state_write_ok = true,
+    active_nav_buttons = {}, -- array of { widget = UObject, kind = string, label = string }
+    active_ui_widget = nil,
+    active_ui_kind = nil,
+    cached_subsystems = {},
+}
+
+-- Safe helpers (UObjects can be invalidated/GC'd between frames).
+local function is_valid(obj)
+    if obj == nil then return false end
+    local ok, res = pcall(function()
+        return obj.IsValid ~= nil and obj:IsValid() == true
+    end)
+    return ok and res == true
+end
+
+local function safe_get(obj, prop)
+    if not is_valid(obj) then return nil end
+    local ok, val = pcall(function()
+        return obj[prop]
+    end)
+    if ok then return val end
+    return nil
+end
+
+-- In RE-UE4SS, reflected UFunctions are callable userdata, so check `fn ~= nil`.
+local function safe_call(obj, method, ...)
+    if not is_valid(obj) then return nil, false end
+    local args = { ... }
+    local argc = select("#", ...)
+    local ok, res = pcall(function()
+        local fn = obj[method]
+        if fn == nil then
+            error("missing method " .. tostring(method))
+        end
+        return fn(obj, table.unpack(args, 1, argc))
+    end)
+    if ok then return res, true end
+    return nil, false
+end
+
+local function safe_text(val)
+    if val == nil then return "" end
+    local ok, s = pcall(function()
+        if type(val) == "string" then return val end
+        if val.ToString ~= nil then return val:ToString() end
+        return tostring(val)
+    end)
+    if not ok or type(s) ~= "string" then return "" end
+    if s == "None" then return "" end
+    return s
+end
+
+local function safe_class_short(obj)
+    if not is_valid(obj) then return "" end
+    local ok, name = pcall(function()
+        local cls = obj:GetClass()
+        if cls and cls.GetFName ~= nil then
+            return cls:GetFName():ToString()
+        end
+        return ""
+    end)
+    return (ok and type(name) == "string") and name or ""
+end
+
+local function safe_full_name(obj)
+    if not is_valid(obj) then return "" end
+    local ok, name = pcall(function()
+        return obj:GetFullName()
+    end)
+    return (ok and type(name) == "string") and name or ""
+end
+
+local function safe_addr(obj)
+    if not is_valid(obj) then return nil end
+    local ok, a = pcall(function()
+        return obj:GetAddress()
+    end)
+    return ok and a or nil
+end
+
+local function same_obj(a, b)
+    local aa, ab = safe_addr(a), safe_addr(b)
+    return aa ~= nil and ab ~= nil and aa == ab
+end
+
+local function foreach_tarray(arr, fn)
+    if arr == nil then return false end
+    local ok = pcall(function()
+        if arr.ForEach ~= nil then
+            arr:ForEach(function(idx, elem)
+                local v = elem
+                pcall(function() v = elem:get() end)
+                fn(idx, v)
+            end)
+        elseif type(arr) == "table" then
+            for i = 1, #arr do
+                fn(i, arr[i])
+            end
+        else
+            error("not iterable")
+        end
+    end)
+    return ok
+end
+
+local function find_subsystem(short_name)
+    local cached = bridge.cached_subsystems[short_name]
+    if is_valid(cached) then return cached end
+    local ok, obj = pcall(FindFirstOf, short_name)
+    if ok and is_valid(obj) then
+        bridge.cached_subsystems[short_name] = obj
+        return obj
+    end
+    return nil
+end
+
+local function write_atomic_json(tmp_path, dst_path, tbl)
+    local encoded = json.encode(tbl)
+    local f, err = io.open(tmp_path, "wb")
+    if not f then
+        return false, err
+    end
+    f:write(encoded)
+    f:close()
+    local ok_mv = os.rename(tmp_path, dst_path)
+    if not ok_mv then
+        -- On Windows, C rename() fails if destination already exists.
+        pcall(os.remove, dst_path)
+        ok_mv = os.rename(tmp_path, dst_path)
+    end
+    if not ok_mv then
+        local f2, err2 = io.open(dst_path, "wb")
+        if not f2 then return false, err2 end
+        f2:write(encoded)
+        f2:close()
+        pcall(os.remove, tmp_path)
+    end
+    return true, nil
+end
+
+local function read_file_all(path)
+    local f = io.open(path, "rb")
+    if not f then return nil end
+    local content = f:read("*a")
+    f:close()
+    return content
+end
+
+local function widget_is_visible(w)
+    if not is_valid(w) then return false end
+    local in_vp, ok_vp = safe_call(w, "IsInViewport")
+    if ok_vp and in_vp == false then
+        -- Child widgets inside a panel return false for IsInViewport; check visibility instead.
+        local vis, ok_v = safe_call(w, "IsVisible")
+        return ok_v and vis == true
+    end
+    local vis, ok_v = safe_call(w, "IsVisible")
+    if ok_v then return vis == true end
+    return true
+end
+
+local function is_top_viewport_widget_visible(w)
+    if not is_valid(w) then return false end
+    local nm = safe_full_name(w)
+    if nm:find("Default__", 1, true) then return false end
+    local in_vp, ok_vp = safe_call(w, "IsInViewport")
+    if ok_vp and in_vp ~= true then return false end
+    local vis, ok_v = safe_call(w, "IsVisible")
+    if ok_v and vis ~= true then return false end
+    return true
+end
+
+local function read_nav_label(btn)
+    if not is_valid(btn) then return "" end
+    for _, field_name in ipairs({ "NavText", "LabelText" }) do
+        local txt_obj = safe_get(btn, field_name)
+        if is_valid(txt_obj) then
+            local t, ok = safe_call(txt_obj, "GetText")
+            local s = ok and safe_text(t) or safe_text(safe_get(txt_obj, "Text"))
+            if s ~= "" then return s end
+        end
+    end
+    -- Try common text properties on custom button widgets.
+    for _, pname in ipairs({ "Text", "Label", "DisplayText", "ButtonText", "Title" }) do
+        local v = safe_get(btn, pname)
+        if v ~= nil then
+            local s = safe_text(v)
+            if s ~= "" then return s end
+        end
+    end
+    -- Inspect WidgetTree children for the first non-empty TextBlock.
+    local tree = safe_get(btn, "WidgetTree")
+    local found_txt = ""
+    if is_valid(tree) then
+        foreach_tarray(safe_get(tree, "AllWidgets"), function(_, child)
+            if found_txt ~= "" or not is_valid(child) then return end
+            local cname = safe_class_short(child)
+            if cname:find("TextBlock", 1, true) then
+                local tv, ok = safe_call(child, "GetText")
+                local s = ok and safe_text(tv) or safe_text(safe_get(child, "Text"))
+                if s ~= "" then found_txt = s end
+            end
+        end)
+    end
+    return found_txt
+end
+
+local function collect_nav_buttons_from_widget(w, kind)
+    local buttons = {}
+    local seen_addr = {}
+
+    local function is_btn_enabled(btn)
+        local en, ok_e = safe_call(btn, "GetIsEnabled")
+        if ok_e and en == false then return false end
+        local can_nav, ok_n = safe_call(btn, "CanBeNavigated")
+        if ok_n and can_nav == false then return false end
+        local vis_enum, ok_ve = safe_call(btn, "GetVisibility")
+        if ok_ve and type(vis_enum) == "number" and (vis_enum == 1 or vis_enum == 2 or vis_enum == 3) then
+            return false
+        end
+        local op, ok_op = safe_call(btn, "GetRenderOpacity")
+        if ok_op and type(op) == "number" and op < 0.55 then return false end
+        local inner_nav = safe_get(btn, "NavButton")
+        if is_valid(inner_nav) then
+            local ien, ok_ie = safe_call(inner_nav, "GetIsEnabled")
+            if ok_ie and ien == false then return false end
+            local iop, ok_iop = safe_call(inner_nav, "GetRenderOpacity")
+            if ok_iop and type(iop) == "number" and iop < 0.55 then return false end
+        end
+        return true
+    end
+
+    local function push_btn(btn, fallback_label, click_method, extra)
+        if not is_valid(btn) then return end
+        local addr = safe_addr(btn)
+        if not addr or seen_addr[addr] then return end
+        local vis, ok_v = safe_call(btn, "IsVisible")
+        if ok_v and vis == false then return end
+        if not is_btn_enabled(btn) then return end
+        local label = read_nav_label(btn)
+        if label == "" then label = fallback_label or safe_class_short(btn) end
+        seen_addr[addr] = true
+        local entry = {
+            widget = btn,
+            kind = kind,
+            label = label,
+            class_name = safe_class_short(btn),
+            click_method = click_method or "OnButtonClicked",
+        }
+        if type(extra) == "table" then
+            for k, v in pairs(extra) do entry[k] = v end
+        end
+        buttons[#buttons + 1] = entry
+    end
+
+    -- Known explicit fields on Bacchus widgets (complete modal/menu/dialog coverage).
+    if kind == "boot_notice" then
+        local sb = safe_get(w, "SkipButton")
+        if is_valid(sb) then
+            push_btn(sb, "跳过", "HandleButtonClicked")
+        end
+        if #buttons == 0 then
+            local ok_s, slist = pcall(FindAllOf, "BCS_SkipButton")
+            if ok_s and type(slist) == "table" then
+                for _, s in ipairs(slist) do
+                    if is_valid(s) and not safe_full_name(s):find("Default__", 1, true) then
+                        push_btn(s, "跳过", "HandleButtonClicked")
+                    end
+                end
+            end
+        end
+    elseif kind == "language_select" then
+        foreach_tarray(safe_get(w, "LanguageButtons"), function(i, b)
+            push_btn(b, "Language_" .. tostring(i))
+        end)
+        push_btn(safe_get(w, "DecideButton"), "确定")
+    elseif kind == "difficulty_select" then
+        push_btn(safe_get(w, "Card_Normal"), "普通难度")
+        push_btn(safe_get(w, "Card_Hard"), "困难难度")
+        push_btn(safe_get(w, "YesButton"), "确认", "OnButtonClicked", { submit_answer = true })
+        push_btn(safe_get(w, "NoButton"), "取消", "OnButtonClicked", { submit_answer = false })
+    elseif kind == "credits_dialog" then
+        push_btn(safe_get(w, "BackButton"), "返回", "HandleBackClicked")
+    elseif kind == "settings_menu" then
+        push_btn(safe_get(w, "DecideButton"), "保存/确定", "settings_decide")
+        push_btn(safe_get(w, "BackButton"), "返回", "settings_close")
+        push_btn(safe_get(w, "DefaultButton"), "恢复默认", "settings_default")
+        push_btn(safe_get(w, "ControllerConfigButton"), "手柄设置", "OnButtonClicked")
+    elseif kind == "confirm_dialog" then
+        push_btn(safe_get(w, "YesButton"), "确认", "OnButtonClicked", { submit_answer = true })
+        push_btn(safe_get(w, "NoButton"), "取消", "OnButtonClicked", { submit_answer = false })
+    elseif kind == "tutorial_dialog" then
+        push_btn(safe_get(w, "OkButton"), "确定", "Confirm", { use_widget_confirm = true })
+        push_btn(safe_get(w, "HelpNav"), "帮助", "OnButtonClicked")
+    elseif kind == "soul_result" or kind == "soul_trick_result" or kind == "help_dialog" then
+        push_btn(safe_get(w, "OkButton"), "确定", "Confirm", { use_widget_confirm = true })
+    elseif kind == "choice_list" then
+        foreach_tarray(safe_get(w, "ChoiceButtons"), function(i, b)
+            push_btn(b, "选项_" .. tostring(i))
+        end)
+    elseif kind == "coin_flip" then
+        push_btn(safe_get(w, "Button_24"), "停止硬币", "coin_flip_press")
+    elseif kind == "tips_list" then
+        push_btn(safe_get(w, "PreviousPageButton"), "上一页")
+        push_btn(safe_get(w, "NextPageButton"), "下一页")
+        foreach_tarray(safe_get(w, "EntryButtons"), function(i, b)
+            push_btn(b, "提示_" .. tostring(i))
+        end)
+        push_btn(safe_get(w, "BackButton"), "返回")
+    elseif kind == "trick_list" then
+        push_btn(safe_get(w, "BackButton"), "返回")
+        foreach_tarray(safe_get(w, "Cards"), function(i, b)
+            push_btn(b, "酒诡卡_" .. tostring(i))
+        end)
+    elseif kind == "status_check" then
+        push_btn(safe_get(w, "BackButton"), "返回")
+    elseif kind == "title_menu" then
+        -- Only expose in-game actions; exclude external browser links (Discord/Twitter/Issue/StreamGuide).
+        local has_save, ok_hs = safe_call(find_subsystem("BCS_PlayerProgressSubsystem"), "DoesSaveDataExist")
+        local no_save = (ok_hs and has_save == false)
+        local title_defs = {
+            { "Button_NewGame",        "新游戏",   "BndEvt__WB_Title_Button_NewGame_K2Node_ComponentBoundEvent_5_OnPressedEvent__DelegateSignature" },
+            { "Button_Continue",       "继续游戏", "BndEvt__WB_Title_Button_Continue_K2Node_ComponentBoundEvent_6_OnPressedEvent__DelegateSignature" },
+            { "Button_Challenge",      "挑战模式", "BndEvt__WB_Title_Button_Challenge_K2Node_ComponentBoundEvent_4_OnPressedEvent__DelegateSignature" },
+            { "Button_Setting",        "设置",     "BndEvt__WB_Title_Button_Setting_K2Node_ComponentBoundEvent_7_OnPressedEvent__DelegateSignature" },
+            { "Button_Credits",        "制作人员", "BndEvt__WB_Title_Button_Credits_K2Node_ComponentBoundEvent_9_OnPressedEvent__DelegateSignature" },
+            { "Button_DeleteSaveGame", "删除存档" },
+            { "Button_Exit",           "退出游戏", "BndEvt__WB_Title_Button_Exit_K2Node_ComponentBoundEvent_8_OnPressedEvent__DelegateSignature" },
+        }
+        for _, td in ipairs(title_defs) do
+            if not (no_save and (td[1] == "Button_Continue" or td[1] == "Button_DeleteSaveGame")) then
+                push_btn(safe_get(w, td[1]), td[2], "OnButtonClicked", td[3] and { parent_handler = td[3] } or nil)
+            end
+        end
+    elseif kind == "hand_choice" then
+        push_btn(safe_get(w, "NavButtonLeft"), "左侧选项")
+        push_btn(safe_get(w, "NavButtonRight"), "右侧选项")
+    elseif kind == "comic_event" then
+        local sb = safe_get(w, "SkipButton")
+        if is_valid(sb) then
+            push_btn(sb, "跳过", "HandleButtonClicked")
+        end
+    end
+
+    -- Fallback: scan WidgetTree for visible enabled button/nav descendants.
+    if #buttons == 0 then
+        local tree = safe_get(w, "WidgetTree")
+        if is_valid(tree) then
+            foreach_tarray(safe_get(tree, "AllWidgets"), function(_, child)
+                if not is_valid(child) then return end
+                local cname = safe_class_short(child)
+                if cname:find("Button", 1, true) or cname:find("NavComponent", 1, true) or cname:find("ChoiceButton", 1, true) then
+                    if safe_get(child, "OnButtonClicked") ~= nil then
+                        push_btn(child, cname, "OnButtonClicked")
+                    elseif safe_get(child, "HandleButtonClicked") ~= nil then
+                        push_btn(child, cname, "HandleButtonClicked")
+                    end
+                end
+            end)
+        end
+    end
+    return buttons
+end
+
+local function extract_widget_text(w)
+    local parts = {}
+    local fields = {
+        "Text_Title", "Text_SubTitle", "Text_Body",
+        "MessageText", "TitleText", "NoticeText",
+        "SoulPopupNameText", "SoulPopupDescriptionText",
+        "Text_Heading", "Text_DescMain", "Text_DescSub",
+        "HeadingTextBlock", "PageText",
+        "Text_AlcoholMax", "Text_LP", "Text_InitialHandCount", "Text_HandLimit",
+    }
+    for _, field in ipairs(fields) do
+        local obj = safe_get(w, field)
+        if is_valid(obj) then
+            local tv, ok = safe_call(obj, "GetText")
+            local s = ok and safe_text(tv) or safe_text(safe_get(obj, "Text"))
+            if s ~= "" then parts[#parts + 1] = s end
+        end
+    end
+    return table.concat(parts, " | ")
+end
+
+local function detect_top_ui()
+    -- Ordered top-most modals/overlays first; avoid subclass collisions via class-name guards.
+    local priority = {
+        { "BCS_DifficultySelectDialog",    "difficulty_select" },
+        { "BCS_CreditsDialog",             "credits_dialog" },
+        { "BCS_SettingConfirmDialog",      "confirm_dialog",   { "DifficultySelect", "Credits" } },
+        { "BCS_SettingMenuWidget",         "settings_menu" },
+        { "BCS_TutorialDialogWidget",      "tutorial_dialog" },
+        { "BCS_SoulResultWidget",          "soul_result" },
+        { "BCS_SoulTrickResultWidget",     "soul_trick_result" },
+        { "BCS_SoulTrickHelpDialogWidget", "help_dialog" },
+        { "BCS_FamTrickHelpDialogWidget",  "help_dialog" },
+        { "BCS_ChoiceListWidget",          "choice_list" },
+        { "WB_CoinFlip_C",                 "coin_flip" },
+        { "WB_RewardAcceptDialogue_C",     "reward_accept" },
+        { "BCS_LanguageSelectWidget",      "language_select" },
+        { "BCS_BootNoticeWidget",          "boot_notice" },
+        { "BCS_TipsListWidget",            "tips_list" },
+        { "BCS_TrickListWidget",           "trick_list",       { "SoulTrickResult" } },
+        { "BCS_StatusCheckWidget",         "status_check" },
+        { "BCS_GameMenuWidget",            "game_menu" },
+        { "WB_Title_C",                    "title_menu" },
+        { "BCS_HandChoiceWidget",          "hand_choice" },
+        { "BCS_ComicEventWidget",          "comic_event" },
+    }
+    for _, entry in ipairs(priority) do
+        local cls_name, kind, excludes = entry[1], entry[2], entry[3]
+        local ok, list = pcall(FindAllOf, cls_name)
+        if ok and type(list) == "table" then
+            for i = #list, 1, -1 do
+                local w = list[i]
+                if is_top_viewport_widget_visible(w) then
+                    local skip = false
+                    if excludes then
+                        local wcls = safe_class_short(w)
+                        for _, ex in ipairs(excludes) do
+                            if wcls:find(ex, 1, true) then
+                                skip = true
+                                break
+                            end
+                        end
+                    end
+                    if not skip then
+                        local btns = collect_nav_buttons_from_widget(w, kind)
+                        return w, kind, btns
+                    end
+                end
+            end
+        end
+    end
+
+    -- Generic fallback: look for any visible UINavWidget (settings / misc menus).
+    local ok, list = pcall(FindAllOf, "UINavWidget")
+    if ok and type(list) == "table" then
+        for i = #list, 1, -1 do
+            local w = list[i]
+            if is_top_viewport_widget_visible(w) then
+                local cname = safe_class_short(w)
+                if not cname:find("HandCardsWidget", 1, true) and not cname:find("StatusCheck", 1, true) then
+                    local btns = collect_nav_buttons_from_widget(w, "menu")
+                    if #btns > 0 then
+                        return w, "menu", btns
+                    end
+                end
+            end
+        end
+    end
+    return nil, nil, {}
+end
+
+local function drink_info(d_asset)
+    if not is_valid(d_asset) then return nil end
+    local did = safe_get(d_asset, "DrinkID")
+    if type(did) ~= "number" or did <= 0 then return nil end
+    return json.object({
+        drink_id = math.floor(did),
+        name = safe_text(safe_get(d_asset, "DrinkName")),
+        alcohol = math.floor(safe_get(d_asset, "Alcohol") or 0),
+        final_alcohol = math.floor(safe_get(d_asset, "FinalAlcohol") or 0),
+        tp = math.floor(safe_get(d_asset, "TP") or 0),
+        is_special = safe_get(d_asset, "bIsSpecial") == true,
+    })
+end
+
+local function capture_pre_shuffle_deck(main_sub)
+    if bridge.is_shuffled or not is_valid(main_sub) then return end
+    local handler = safe_get(main_sub, "GlassPlacementHandler")
+    local glasses_arr = is_valid(handler) and safe_get(handler, "GlassesOnBoard") or nil
+    local glass_count = 0
+    local glasses = {}
+    if glasses_arr ~= nil then
+        foreach_tarray(glasses_arr, function(_, g)
+            if is_valid(g) then
+                glass_count = glass_count + 1
+                glasses[glass_count] = g
+            end
+        end)
+    end
+
+    if glass_count == 0 then
+        local deck = safe_get(main_sub, "DrinkDeck")
+        local items = {}
+        foreach_tarray(deck, function(_, d)
+            local info = drink_info(d)
+            if info then items[#items + 1] = info end
+        end)
+        if #items == 3 then
+            table.sort(items, function(a, b) return a.drink_id < b.drink_id end)
+            bridge.pre_shuffle_drinks = items
+        end
+    elseif glass_count == 3 then
+        local all_open = true
+        local items = {}
+        for i = 1, 3 do
+            if safe_get(glasses[i], "bIsOpenedToPlayer") ~= true then
+                all_open = false
+                break
+            end
+            local info = drink_info(safe_get(glasses[i], "DrinkData"))
+            if not info then
+                all_open = false
+                break
+            end
+            items[#items + 1] = info
+        end
+        if all_open and #items == 3 then
+            table.sort(items, function(a, b) return a.drink_id < b.drink_id end)
+            bridge.pre_shuffle_drinks = items
+        end
+    end
+end
+
+local function read_drinker_status(drinker)
+    if not is_valid(drinker) then return json.null end
+    local st = safe_get(drinker, "DrinkerStatus")
+    if not is_valid(st) then return json.null end
+    return json.object({
+        alcohol = math.floor(safe_get(st, "AlcoholCurrent") or 0),
+        alcohol_max = math.floor(safe_get(st, "AlcoholMax") or 0),
+        busted = safe_get(st, "bBusted") == true,
+        level = math.floor(safe_get(st, "Level") or 1),
+    })
+end
+
+local function build_snapshot()
+    bridge.seq = bridge.seq + 1
+
+    local main_sub   = find_subsystem("BCS_MainGameSubsystem")
+    local prog_sub   = find_subsystem("BCS_PlayerProgressSubsystem")
+    local dlg_sub    = find_subsystem("BCS_DialogueSubsystem")
+    local st_sub     = find_subsystem("BCS_StatusCheckSubsystem")
+    local sel_sub    = find_subsystem("BCS_ActorSelectionSubsystem")
+    local search_sub = find_subsystem("BCS_SearchModeSubsystem")
+    local soul_sub   = find_subsystem("BCS_SoulSubsystem")
+
+    local in_main, ok_main = safe_call(main_sub, "IsInGamePhase")
+    local main_active = ok_main and in_main == true
+
+    local in_search, ok_search = safe_call(search_sub, "IsInGamePhase")
+    local search_active = ok_search and in_search == true
+    local search_in_event = is_valid(search_sub) and safe_get(search_sub, "bIsEventScene") == true
+
+    local in_event = is_valid(main_sub) and safe_get(main_sub, "bIsEventScene") == true
+    local dlg_vis, ok_dv = safe_call(dlg_sub, "IsDialogueVisible")
+    local dlg_wait, ok_dw = safe_call(dlg_sub, "IsWaitingForNext")
+    local dialogue_visible = ok_dv and dlg_vis == true
+    local dialogue_waiting = ok_dw and dlg_wait == true
+    local dialogue_text = is_valid(dlg_sub) and safe_text(safe_get(dlg_sub, "CurrentDialogueText")) or ""
+
+    local top_w, top_kind, nav_btns = detect_top_ui()
+    bridge.active_ui_widget = top_w
+    bridge.active_ui_kind = top_kind
+    bridge.active_nav_buttons = nav_btns
+
+    local ui_buttons_out = json.array()
+    for i, b in ipairs(nav_btns) do
+        ui_buttons_out[i] = json.object({
+            index = i - 1,
+            label = b.label,
+            class_name = b.class_name,
+        })
+    end
+
+    local ui_info = json.null
+    if is_valid(top_w) then
+        ui_info = json.object({
+            kind = top_kind or "menu",
+            class_name = safe_class_short(top_w),
+            text = extract_widget_text(top_w),
+            buttons = ui_buttons_out,
+        })
+    end
+
+    local mode = "idle"
+    local available_phase = -1
+    if is_valid(st_sub) then
+        local ap, ok_ap = safe_call(st_sub, "GetAvailablePhase")
+        if ok_ap and type(ap) == "number" then
+            available_phase = math.floor(ap)
+        end
+    end
+
+    local player = is_valid(main_sub) and safe_get(main_sub, "Player") or nil
+    local bartender = is_valid(main_sub) and safe_get(main_sub, "Bartender") or nil
+    local director = is_valid(main_sub) and safe_get(main_sub, "MainGameDirector") or nil
+    local hand_widget = is_valid(director) and safe_get(director, "HandCardsWidget") or nil
+    local discard_mode = is_valid(hand_widget) and safe_get(hand_widget, "bDiscardMode") == true
+
+    -- Read canonical visual glass slots (Left, Center, Right).
+    local glasses_out = json.array()
+    if main_active then
+        local handler = safe_get(main_sub, "GlassPlacementHandler")
+        if is_valid(handler) then
+            local slot_defs = {
+                { "left",   "GetGlassLeft" },
+                { "center", "GetGlassCenter" },
+                { "right",  "GetGlassRight" },
+            }
+            for idx, sd in ipairs(slot_defs) do
+                local slot_name, getter = sd[1], sd[2]
+                local g, ok_g = safe_call(handler, getter)
+                if ok_g and is_valid(g) then
+                    local sel_by = safe_get(g, "SelectedBy")
+                    local selected_by_str = "none"
+                    if is_valid(sel_by) then
+                        if same_obj(sel_by, player) then selected_by_str = "player"
+                        elseif same_obj(sel_by, bartender) then selected_by_str = "bartender"
+                        else selected_by_str = "other" end
+                    end
+                    local opened = safe_get(g, "bIsOpenedToPlayer") == true
+                    local known_player = safe_get(g, "bIsKnownToPlayer") == true
+                    local known_bartender = safe_get(g, "bIsKnownToBartender") == true
+                    local eff = safe_get(g, "EffectToDrink")
+                    local mult = 1.0
+                    if eff ~= nil then
+                        local mv = safe_get(eff, "Multiplier")
+                        if type(mv) == "number" and mv > 0 then mult = mv end
+                    end
+                    local real_drink = drink_info(safe_get(g, "DrinkData"))
+                    glasses_out[idx] = json.object({
+                        slot = slot_name,
+                        present = true,
+                        selected_by = selected_by_str,
+                        opened_to_player = opened or known_player,
+                        known_to_bartender = known_bartender,
+                        multiplier = mult,
+                        -- Strict anti-spoiler: visible_drink is ONLY populated if opened/known to player.
+                        visible_drink = (opened or known_player) and (real_drink or json.null) or json.null,
+                        -- bartender_drink is ONLY exposed to player_2 (bartender seat) or omniscient.
+                        bartender_drink = known_bartender and (real_drink or json.null) or json.null,
+                        -- omniscient_drink is ALWAYS stripped by Python for players and public spectators!
+                        omniscient_drink = real_drink or json.null,
+                    })
+                else
+                    glasses_out[idx] = json.object({
+                        slot = slot_name,
+                        present = false,
+                        selected_by = "none",
+                        opened_to_player = false,
+                        known_to_bartender = false,
+                        multiplier = 1.0,
+                        visible_drink = json.null,
+                        bartender_drink = json.null,
+                        omniscient_drink = json.null,
+                    })
+                end
+            end
+        end
+    end
+
+    -- Hand skill items (trick cards).
+    local hand_out = json.array()
+    if is_valid(prog_sub) then
+        local idx = 0
+        foreach_tarray(safe_get(prog_sub, "CurrentSkillItems"), function(_, item)
+            if not is_valid(item) then return end
+            local sid = safe_get(item, "SkillItemID")
+            if type(sid) ~= "number" or sid <= 0 then return end
+            hand_out[#hand_out + 1] = json.object({
+                index = idx,
+                skill_id = math.floor(sid),
+                name = safe_text(safe_get(item, "ItemName")),
+                sealed = safe_get(item, "bIsSealed") == true,
+                required_alcohol = math.floor(safe_get(item, "RequiredAlcohol") or 0),
+                can_select = safe_get(item, "bCanSelect") ~= false,
+            })
+            idx = idx + 1
+        end)
+    end
+
+    -- Active bartender rules.
+    local rules_out = json.array()
+    if is_valid(main_sub) then
+        foreach_tarray(safe_get(main_sub, "CurrentFamSkills"), function(_, fa)
+            if not is_valid(fa) then return end
+            local sid = safe_get(fa, "SkillItemID")
+            if type(sid) == "number" and sid > 0 then
+                rules_out[#rules_out + 1] = json.object({
+                    skill_id = math.floor(sid),
+                    name = safe_text(safe_get(fa, "ItemName")),
+                })
+            end
+        end)
+    end
+
+    -- Pre-shuffle multiset.
+    local dealt_out = json.array()
+    if bridge.pre_shuffle_drinks then
+        for i, d in ipairs(bridge.pre_shuffle_drinks) do
+            dealt_out[i] = d
+        end
+    end
+
+    -- 3D Exploration (SearchMode) semantic hotspot abstraction.
+    local search_spots = json.array()
+    local search_is_lose = false
+    local search_remaining = 0
+    local search_max = 0
+    if search_active and is_valid(search_sub) then
+        local lose_res, ok_lose = safe_call(search_sub, "IsLoseSearch")
+        if ok_lose and type(lose_res) == "boolean" then
+            search_is_lose = lose_res
+        else
+            local won_flag = safe_get(search_sub, "bIsWon")
+            if type(won_flag) == "boolean" then search_is_lose = not won_flag end
+        end
+        search_remaining = math.floor(safe_get(search_sub, "CurrentCanSearchCount") or 0)
+        search_max = math.floor(safe_get(search_sub, "MaxSearchCount") or 0)
+
+        foreach_tarray(safe_get(search_sub, "InteractObjects"), function(_, obj)
+            if not is_valid(obj) then return end
+            local pid_raw = safe_get(obj, "InteractPointID")
+            local pid = (type(pid_raw) == "number") and math.floor(pid_raw) or 0
+            if pid <= 0 then return end
+
+            local action_txt_val, ok_at = safe_call(obj, "GetInteractActionText")
+            local label = ok_at and safe_text(action_txt_val) or safe_text(safe_get(obj, "InteractActionText"))
+            if label == "" then
+                label = safe_text(safe_get(obj, "FocusingText"))
+            end
+
+            local interacted = safe_get(obj, "bIsInteracted") == true
+            local can_res, ok_can = safe_call(obj, "CanAcceptInteractInput")
+            local can_interact = (ok_can and type(can_res) == "boolean") and can_res or (not interacted)
+            local inside_fam_room = safe_get(obj, "bInsideFamRoom") == true
+            local focused = safe_get(obj, "bIsFocused") == true
+
+            -- Strictly omniscient-only soul assignment (stripped by Python for player/public).
+            local omni_soul = json.null
+            if is_valid(soul_sub) then
+                local soul_res, ok_soul = safe_call(soul_sub, "GetAssignedSoul", pid)
+                if ok_soul then
+                    local s_txt = safe_text(soul_res)
+                    if s_txt ~= "" then omni_soul = s_txt end
+                end
+            end
+
+            search_spots[#search_spots + 1] = json.object({
+                point_id = pid,
+                label = label,
+                interacted = interacted,
+                can_interact = can_interact,
+                inside_fam_room = inside_fam_room,
+                focused = focused,
+                omniscient_soul_id = omni_soul,
+            })
+        end)
+    end
+
+    -- Determine high-level semantic mode.
+    local ui_modes = {
+        boot_notice = true,
+        language_select = true,
+        difficulty_select = true,
+        credits_dialog = true,
+        settings_menu = true,
+        confirm_dialog = true,
+        tutorial_dialog = true,
+        soul_result = true,
+        soul_trick_result = true,
+        help_dialog = true,
+        choice_list = true,
+        coin_flip = true,
+        reward_accept = true,
+        tips_list = true,
+        trick_list = true,
+        status_check = true,
+        game_menu = true,
+        title_menu = true,
+        comic_event = true,
+        menu = true,
+    }
+    if top_kind and ui_modes[top_kind] then
+        mode = top_kind
+    elseif search_active and not search_in_event then
+        mode = "search_mode"
+    elseif main_active and not in_event then
+        if discard_mode then
+            mode = "discard"
+        elseif top_kind == "hand_choice" then
+            mode = "board_reroll"
+        elseif available_phase == 1 then
+            mode = "trick_phase"
+        elseif available_phase == 2 then
+            mode = "select_glass"
+        else
+            mode = "duel_waiting"
+        end
+    elseif dialogue_visible and (dialogue_text ~= "" or dialogue_waiting) then
+        mode = "dialogue"
+    else
+        mode = "idle"
+    end
+
+    -- Lightweight IPC-only diagnostics (never forwarded in GameJack semantic_frame).
+    local debug_widgets = json.array()
+    pcall(function()
+        local wlist = FindAllOf("UserWidget")
+        if type(wlist) == "table" then
+            for i = #wlist, 1, -1 do
+                if #debug_widgets >= 20 then break end
+                local w = wlist[i]
+                if is_top_viewport_widget_visible(w) then
+                    local btn_cnt = 0
+                    local tree = safe_get(w, "WidgetTree")
+                    if is_valid(tree) then
+                        foreach_tarray(safe_get(tree, "AllWidgets"), function(_, ch)
+                            if not is_valid(ch) then return end
+                            if safe_get(ch, "OnButtonClicked") ~= nil or safe_get(ch, "HandleButtonClicked") ~= nil then
+                                btn_cnt = btn_cnt + 1
+                            end
+                        end)
+                    end
+                    debug_widgets[#debug_widgets + 1] = json.object({
+                        class_name = safe_class_short(w),
+                        full_name = safe_full_name(w),
+                        button_count = btn_cnt,
+                    })
+                end
+            end
+        end
+    end)
+
+    local debug_actors = json.array()
+    pcall(function()
+        if is_valid(sel_sub) then
+            local reg = safe_get(sel_sub, "RegisteredActors")
+            if reg ~= nil and reg.ForEach ~= nil then
+                reg:ForEach(function(k, _)
+                    if #debug_actors >= 20 then return end
+                    local actor = k
+                    pcall(function() actor = k:get() end)
+                    if is_valid(actor) then
+                        debug_actors[#debug_actors + 1] = json.object({
+                            class_name = safe_class_short(actor),
+                            name = safe_full_name(actor),
+                        })
+                    end
+                end)
+            end
+        end
+    end)
+
+    local coins = is_valid(prog_sub) and math.floor(safe_get(prog_sub, "CurrentCoins") or 0) or 0
+    local wins = is_valid(prog_sub) and math.floor(safe_get(prog_sub, "CurrentLevelWinCount") or 0) or 0
+    local in_challenge, ok_ch = safe_call(prog_sub, "IsInChallengeMode")
+    local turn = is_valid(main_sub) and math.floor(safe_get(main_sub, "CurrentTurn") or 0) + 1 or 0
+    local gauge = is_valid(main_sub) and math.floor(safe_get(main_sub, "FamRuleGauge") or 0) or 0
+    local gauge_max = 3
+    if is_valid(main_sub) then
+        local gm, ok_gm = safe_call(main_sub, "GetFamRuleGaugeMax")
+        if ok_gm and type(gm) == "number" and gm >= 1 then gauge_max = math.floor(gm) end
+    end
+
+    return json.object({
+        seq = bridge.seq,
+        mode = mode,
+        active_seat = "player_1",
+        in_main_game = main_active,
+        in_event = in_event,
+        is_challenge = ok_ch and in_challenge == true,
+        available_phase = available_phase,
+        is_shuffled = bridge.is_shuffled,
+        round = wins + 1,
+        turn = turn,
+        coins = coins,
+        fam_rule_gauge = gauge,
+        fam_rule_gauge_max = gauge_max,
+        active_fam_rules = rules_out,
+        dealt_drinks = dealt_out,
+        player = read_drinker_status(player),
+        bartender = read_drinker_status(bartender),
+        glasses = glasses_out,
+        hand = hand_out,
+        discard_mode = discard_mode,
+        search = json.object({
+            active = search_active,
+            in_event = search_in_event,
+            is_lose_search = search_is_lose,
+            remaining_searches = search_remaining,
+            max_searches = search_max,
+            spots = search_spots,
+        }),
+        dialogue = json.object({
+            visible = dialogue_visible,
+            waiting_for_next = dialogue_waiting,
+            text = dialogue_text,
+        }),
+        ui = ui_info,
+        selection_enabled = is_valid(sel_sub) and (select(1, safe_call(sel_sub, "IsSelectionEnabled")) == true) or false,
+        debug_visible_widgets = debug_widgets,
+        debug_selectable_actors = debug_actors,
+    })
+end
+
+local function write_ack(cmd_id, ok, err_code, detail)
+    write_atomic_json(ACK_TMP, ACK_PATH, json.object({
+        cmd_id = cmd_id,
+        ok = ok == true,
+        error = err_code or json.null,
+        detail = detail or "",
+    }))
+end
+
+local function execute_command(cmd)
+    local cmd_id = cmd.cmd_id or ""
+    if cmd_id ~= "" and cmd_id == bridge.last_cmd_id then
+        return
+    end
+    bridge.last_cmd_id = cmd_id
+
+    local action = tostring(cmd.action or "")
+    local params = type(cmd.params) == "table" and cmd.params or {}
+    local ok, err_msg = false, ""
+
+    if action == "click_nav" then
+        local idx = tonumber(params.button_index)
+        if not idx then
+            write_ack(cmd_id, false, "invalid_params", "button_index must be integer")
+            return
+        end
+        local entry = bridge.active_nav_buttons[math.floor(idx) + 1]
+        if not entry or not is_valid(entry.widget) then
+            -- Refresh UI buttons once before failing.
+            build_snapshot()
+            entry = bridge.active_nav_buttons[math.floor(idx) + 1]
+        end
+        if not entry or not is_valid(entry.widget) then
+            write_ack(cmd_id, false, "illegal_action", "button_index not available: " .. tostring(idx))
+            return
+        end
+        local call_ok = false
+        if entry.kind == "boot_notice" then
+            if is_valid(bridge.active_ui_widget) then
+                _, call_ok = safe_call(bridge.active_ui_widget, "OnLogoMovieFinished", true)
+            end
+        elseif entry.use_widget_confirm and is_valid(bridge.active_ui_widget) then
+            _, call_ok = safe_call(bridge.active_ui_widget, "Confirm")
+            if not call_ok then
+                _, call_ok = safe_call(entry.widget, "OnButtonClicked")
+            end
+        elseif entry.kind == "credits_dialog" and is_valid(bridge.active_ui_widget) then
+            _, call_ok = safe_call(bridge.active_ui_widget, "HandleBackClicked")
+            if not call_ok then
+                _, call_ok = safe_call(entry.widget, "OnButtonClicked")
+            end
+        elseif entry.click_method == "coin_flip_press" and is_valid(bridge.active_ui_widget) then
+            _, call_ok = safe_call(
+                bridge.active_ui_widget,
+                "BndEvt__WB_CoinFlip_Button_24_K2Node_ComponentBoundEvent_0_OnButtonPressedEvent__DelegateSignature"
+            )
+            if not call_ok then
+                local on_clicked = safe_get(entry.widget, "OnClicked")
+                if on_clicked ~= nil then
+                    _, call_ok = safe_call(on_clicked, "Broadcast")
+                end
+            end
+        elseif entry.submit_answer ~= nil and is_valid(bridge.active_ui_widget) then
+            _, call_ok = safe_call(bridge.active_ui_widget, "SubmitAnswer", entry.submit_answer)
+            if not call_ok then
+                _, call_ok = safe_call(entry.widget, "OnButtonPressed")
+                if is_valid(entry.widget) then
+                    local _, ok_c = safe_call(entry.widget, "OnButtonClicked")
+                    call_ok = call_ok or ok_c
+                end
+            end
+        elseif entry.parent_handler and is_valid(bridge.active_ui_widget) then
+            _, call_ok = safe_call(bridge.active_ui_widget, entry.parent_handler)
+            if not call_ok then
+                local _, ok_p = safe_call(entry.widget, "OnButtonPressed")
+                local ok_c = false
+                if is_valid(entry.widget) then
+                    _, ok_c = safe_call(entry.widget, "OnButtonClicked")
+                end
+                call_ok = ok_p or ok_c
+            end
+        else
+            local m = entry.click_method or "OnButtonClicked"
+            if m == "settings_decide" and is_valid(bridge.active_ui_widget) then
+                _, call_ok = safe_call(bridge.active_ui_widget, "Decide")
+            elseif m == "settings_close" and is_valid(bridge.active_ui_widget) then
+                _, call_ok = safe_call(bridge.active_ui_widget, "RequestClose")
+            elseif m == "settings_default" and is_valid(bridge.active_ui_widget) then
+                _, call_ok = safe_call(bridge.active_ui_widget, "ResetCurrentTabToDefaults")
+            end
+            if not call_ok then
+                if m == "OnButtonClicked" or m == "settings_decide" or m == "settings_close" or m == "settings_default" then
+                    local _, ok_p = safe_call(entry.widget, "OnButtonPressed")
+                    local ok_c = false
+                    if is_valid(entry.widget) then
+                        _, ok_c = safe_call(entry.widget, "OnButtonClicked")
+                    end
+                    call_ok = ok_p or ok_c
+                else
+                    _, call_ok = safe_call(entry.widget, m)
+                end
+            end
+        end
+        if call_ok then
+            ok = true
+        else
+            err_msg = tostring(entry.click_method or "OnButtonClicked") .. " failed on " .. tostring(entry.class_name)
+        end
+
+    elseif action == "ui_back" then
+        local w = bridge.active_ui_widget
+        if is_valid(w) then
+            if bridge.active_ui_kind == "credits_dialog" then
+                _, ok = safe_call(w, "HandleBackClicked")
+            elseif bridge.active_ui_kind == "settings_menu" then
+                _, ok = safe_call(w, "RequestClose")
+            elseif bridge.active_ui_kind == "confirm_dialog" or bridge.active_ui_kind == "difficulty_select" then
+                _, ok = safe_call(w, "SubmitAnswer", false)
+            end
+            if not ok then
+                _, ok = safe_call(w, "OnReturn")
+            end
+        end
+        if not ok then err_msg = "No active widget accepted ui_back" end
+
+    elseif action == "board_accept" or action == "board_reroll" then
+        local want_left = (action == "board_accept")
+        local w = bridge.active_ui_widget
+        if is_valid(w) and bridge.active_ui_kind == "hand_choice" then
+            local btn = safe_get(w, want_left and "NavButtonLeft" or "NavButtonRight")
+            local _, ok_p = safe_call(btn, "OnButtonPressed")
+            local ok_c = false
+            if is_valid(btn) then
+                _, ok_c = safe_call(btn, "OnButtonClicked")
+            end
+            ok = ok_p or ok_c
+            if not ok then err_msg = "NavButton click failed" end
+        else
+            -- Fallback: invoke Accept / Reroll on active PlayDrinkToBoard ability.
+            local ok_f, list = pcall(FindAllOf, "GA_MainGameState_PlayDrinkToBoard_C")
+            if ok_f and type(list) == "table" then
+                for _, ab in ipairs(list) do
+                    if is_valid(ab) and not safe_full_name(ab):find("Default__", 1, true) then
+                        local active, ok_a = safe_call(ab, "IsActive")
+                        if ok_a and active == true then
+                            local _, call_ok = safe_call(ab, want_left and "Accept" or "Reroll")
+                            ok = call_ok
+                            break
+                        end
+                    end
+                end
+            end
+            if not ok then err_msg = "No active PlayDrinkToBoard / HandChoiceWidget found" end
+        end
+
+    elseif action == "select_glass" then
+        local slot = tostring(params.slot or "")
+        local getter_map = { left = "GetGlassLeft", center = "GetGlassCenter", right = "GetGlassRight" }
+        local getter = getter_map[slot]
+        if not getter then
+            write_ack(cmd_id, false, "invalid_params", "slot must be left/center/right")
+            return
+        end
+        local main_sub = find_subsystem("BCS_MainGameSubsystem")
+        local handler = is_valid(main_sub) and safe_get(main_sub, "GlassPlacementHandler") or nil
+        local player = is_valid(main_sub) and safe_get(main_sub, "Player") or nil
+        local glass, ok_g = safe_call(handler, getter)
+        if not ok_g or not is_valid(glass) then
+            write_ack(cmd_id, false, "illegal_action", "Glass not present in slot: " .. slot)
+            return
+        end
+        local sel_sub = find_subsystem("BCS_ActorSelectionSubsystem")
+        if is_valid(sel_sub) then
+            safe_call(sel_sub, "SetSelectedActor", glass)
+        end
+        local _, ok_sel = safe_call(glass, "Select", player)
+        ok = ok_sel
+        if not ok then err_msg = "ABCS_Glass:Select failed" end
+
+    elseif action == "use_trick" then
+        local idx = tonumber(params.index)
+        if not idx then
+            write_ack(cmd_id, false, "invalid_params", "index must be integer")
+            return
+        end
+        local main_sub = find_subsystem("BCS_MainGameSubsystem")
+        local player = is_valid(main_sub) and safe_get(main_sub, "Player") or nil
+        local skill_comp = is_valid(player) and safe_get(player, "DrinkerSkill") or nil
+        if is_valid(skill_comp) then
+            local _, ok_act = safe_call(skill_comp, "ActivateSkillItem", math.floor(idx))
+            ok = ok_act
+        end
+        if not ok then err_msg = "ActivateSkillItem failed for index " .. tostring(idx) end
+
+    elseif action == "confirm_discard" then
+        local main_sub = find_subsystem("BCS_MainGameSubsystem")
+        local director = is_valid(main_sub) and safe_get(main_sub, "MainGameDirector") or nil
+        local hw = is_valid(director) and safe_get(director, "HandCardsWidget") or nil
+        if is_valid(hw) then
+            local _, ok_c = safe_call(hw, "ConfirmDiscard")
+            ok = ok_c
+        end
+        if not ok then err_msg = "ConfirmDiscard failed" end
+
+    elseif action == "dialogue_next" then
+        local dlg_sub = find_subsystem("BCS_DialogueSubsystem")
+        if is_valid(dlg_sub) then
+            local req_id, ok_r = safe_call(dlg_sub, "GetDialogueRequestId")
+            if ok_r and type(req_id) == "number" then
+                safe_call(dlg_sub, "RequestCompleteDialogueTextReveal", math.floor(req_id))
+            end
+            -- Try WaitNextInput / WaitDelayOrInput active tasks if any.
+            for _, task_cls in ipairs({ "BCS_AbilityTask_WaitNextInput", "BCS_AbilityTask_WaitDelayOrInput" }) do
+                local ok_t, tasks = pcall(FindAllOf, task_cls)
+                if ok_t and type(tasks) == "table" then
+                    for _, t in ipairs(tasks) do
+                        if is_valid(t) and not safe_full_name(t):find("Default__", 1, true) then
+                            local on_next = safe_get(t, "OnNext") or safe_get(t, "OnFinish")
+                            if on_next ~= nil then
+                                ok = true
+                            end
+                        end
+                    end
+                end
+            end
+            if not ok then ok = true end
+        else
+            err_msg = "BCS_DialogueSubsystem not found"
+        end
+
+    elseif action == "bartender_select_glass" then
+        -- Dual-seat stub for future demon/bartender AI takeover (Phase 3).
+        local slot = tostring(params.slot or "")
+        local getter_map = { left = "GetGlassLeft", center = "GetGlassCenter", right = "GetGlassRight" }
+        local getter = getter_map[slot]
+        if not getter then
+            write_ack(cmd_id, false, "invalid_params", "slot must be left/center/right")
+            return
+        end
+        local main_sub = find_subsystem("BCS_MainGameSubsystem")
+        local handler = is_valid(main_sub) and safe_get(main_sub, "GlassPlacementHandler") or nil
+        local bartender = is_valid(main_sub) and safe_get(main_sub, "Bartender") or nil
+        local glass, ok_g = safe_call(handler, getter)
+        if not ok_g or not is_valid(glass) or not is_valid(bartender) then
+            write_ack(cmd_id, false, "illegal_action", "Glass or Bartender unavailable for slot: " .. slot)
+            return
+        end
+        local _, ok_sel = safe_call(glass, "Select", bartender)
+        ok = ok_sel
+        if not ok then err_msg = "ABCS_Glass:Select(bartender) failed" end
+
+    elseif action == "search_interact" then
+        local pid = tonumber(params.point_id)
+        if not pid then
+            write_ack(cmd_id, false, "invalid_params", "point_id must be integer")
+            return
+        end
+        pid = math.floor(pid)
+        local search_sub = find_subsystem("BCS_SearchModeSubsystem")
+        if not is_valid(search_sub) then
+            write_ack(cmd_id, false, "illegal_action", "BCS_SearchModeSubsystem not found")
+            return
+        end
+        local target, ok_f = safe_call(search_sub, "FindInteractObject", pid)
+        if not ok_f or not is_valid(target) then
+            foreach_tarray(safe_get(search_sub, "InteractObjects"), function(_, obj)
+                if is_valid(target) or not is_valid(obj) then return end
+                local opid = safe_get(obj, "InteractPointID")
+                if type(opid) == "number" and math.floor(opid) == pid then
+                    target = obj
+                end
+            end)
+        end
+        if not is_valid(target) then
+            write_ack(cmd_id, false, "illegal_action", "InteractObject not found for point_id=" .. tostring(pid))
+            return
+        end
+        safe_call(target, "StartFocus")
+        local _, ok_i = safe_call(target, "Interacted")
+        ok = ok_i
+        if not ok then err_msg = "ABCS_InteractObject:Interacted failed for point_id=" .. tostring(pid) end
+
+    elseif action == "start_new_game" then
+        local prog_sub = find_subsystem("BCS_PlayerProgressSubsystem")
+        local diff = (tostring(params.difficulty or "normal") == "hard") and 1 or 0
+        if is_valid(prog_sub) then
+            local _, ok_s = safe_call(prog_sub, "StartNewGameWithDifficulty", diff)
+            ok = ok_s
+        end
+        if not ok then err_msg = "StartNewGameWithDifficulty failed" end
+
+    elseif action == "start_challenge" then
+        local prog_sub = find_subsystem("BCS_PlayerProgressSubsystem")
+        if is_valid(prog_sub) then
+            local _, ok_s = safe_call(prog_sub, "StartChallengeFromTitle")
+            ok = ok_s
+        end
+        if not ok then err_msg = "StartChallengeFromTitle failed" end
+
+    else
+        write_ack(cmd_id, false, "illegal_action", "Unknown bridge action: " .. action)
+        return
+    end
+
+    if ok then
+        write_ack(cmd_id, true, nil, "")
+        -- Push an immediate refreshed snapshot after action execution.
+        local ok_s, snap = pcall(build_snapshot)
+        if ok_s and snap then
+            write_atomic_json(STATE_TMP, STATE_PATH, snap)
+        end
+    else
+        write_ack(cmd_id, false, "illegal_action", err_msg)
+    end
+end
+
+local function install_hook(path, pre_cb, post_cb)
+    if bridge.hooks_installed[path] then return end
+    local ok, err = pcall(function()
+        if post_cb then
+            RegisterHook(path, pre_cb, post_cb)
+        else
+            RegisterHook(path, pre_cb)
+        end
+    end)
+    if ok then
+        bridge.hooks_installed[path] = true
+    else
+        log("Hook skipped (" .. path .. "): " .. tostring(err))
+    end
+end
+
+local function install_hooks()
+    install_hook("/Script/Bacchus.BCS_MainGameSubsystem:Start", function()
+        bridge.is_shuffled = false
+        bridge.pre_shuffle_drinks = nil
+    end)
+    install_hook("/Script/Bacchus.BCS_MainGameSubsystem:RestartRoundForDraw", function()
+        bridge.is_shuffled = false
+        bridge.pre_shuffle_drinks = nil
+    end)
+    install_hook("/Script/Bacchus.BCS_MainGameSubsystem:SetupDrinkDeck",
+        function()
+            bridge.is_shuffled = false
+            bridge.pre_shuffle_drinks = nil
+        end,
+        function()
+            local main_sub = find_subsystem("BCS_MainGameSubsystem")
+            capture_pre_shuffle_deck(main_sub)
+        end
+    )
+    install_hook("/Script/Bacchus.BCS_GlassPlacementHandler:Shuffle", function()
+        local main_sub = find_subsystem("BCS_MainGameSubsystem")
+        capture_pre_shuffle_deck(main_sub)
+        bridge.is_shuffled = true
+    end)
+    install_hook("/Script/Bacchus.BCS_Glass:OpenToPlayer", function() end, function()
+        if not bridge.is_shuffled then
+            local main_sub = find_subsystem("BCS_MainGameSubsystem")
+            capture_pre_shuffle_deck(main_sub)
+        end
+    end)
+end
+
+local function poll_tick()
+    -- Handle pending command first (if any).
+    local raw_cmd = read_file_all(CMD_PATH)
+    if raw_cmd and raw_cmd ~= "" then
+        pcall(os.remove, CMD_PATH)
+        local cmd, dec_err = json.decode(raw_cmd)
+        if cmd and type(cmd) == "table" then
+            local ok_exec, exec_err = pcall(execute_command, cmd)
+            if not ok_exec then
+                log("Command execution error: " .. tostring(exec_err))
+                write_ack(cmd.cmd_id or "", false, "illegal_action", tostring(exec_err))
+            end
+        else
+            log("Invalid cmd.json: " .. tostring(dec_err))
+        end
+    end
+
+    -- Write fresh snapshot.
+    local ok_s, snap = pcall(build_snapshot)
+    if ok_s and snap then
+        local ok_w, err_w = write_atomic_json(STATE_TMP, STATE_PATH, snap)
+        if not ok_w and bridge.last_state_write_ok then
+            bridge.last_state_write_ok = false
+            log("Failed writing state.json: " .. tostring(err_w))
+        elseif ok_w then
+            bridge.last_state_write_ok = true
+        end
+    elseif not ok_s then
+        log("Snapshot error: " .. tostring(snap))
+    end
+end
+
+local function start_bridge()
+    install_hooks()
+    log("GameJackBridge loaded. IPC dir: " .. IPC_DIR)
+    if LoopAsync ~= nil and ExecuteInGameThread ~= nil then
+        LoopAsync(150, function()
+            ExecuteInGameThread(function()
+                poll_tick()
+            end)
+            return false -- keep looping
+        end)
+    else
+        log("WARNING: LoopAsync or ExecuteInGameThread unavailable!")
+    end
+end
+
+if ExecuteWithDelay ~= nil then
+    ExecuteWithDelay(2000, start_bridge)
+else
+    start_bridge()
+end

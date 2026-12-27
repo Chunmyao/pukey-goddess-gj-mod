@@ -1,0 +1,256 @@
+"""Offline conformance, 3D exploration & dual-seat isolation tests for pukey_gj_server.py.
+
+Run directly:
+    ../gamejack-protocol/.venv/Scripts/python.exe test_pukey_server.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import AsyncIterator
+
+import websockets
+
+ROOT = Path(__file__).resolve().parent
+GJ_ROOT = ROOT.parent / "gamejack-protocol"
+for p in (ROOT, GJ_ROOT):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+
+from conformance.check_server import run_checks
+from pukey_gj_server import MockStateBackend, PukeyGameJackServer, _build_available_actions
+
+
+@asynccontextmanager
+async def _run_mock_server(players: int = 1, scenario: str = "duel") -> AsyncIterator[str]:
+    gj = PukeyGameJackServer(MockStateBackend(players=players, scenario=scenario), players=players)
+    server = await websockets.serve(gj.handle_ws, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        yield f"ws://127.0.0.1:{port}"
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+async def test_1_single_player_anti_spoiler() -> None:
+    async with _run_mock_server(players=1, scenario="duel") as uri:
+        async with websockets.connect(uri, proxy=None) as ws_p:
+            await ws_p.send(json.dumps({"type": "join", "protocol": "0.2", "name": "TestAI"}))
+            joined = json.loads(await ws_p.recv())
+            assert joined["type"] == "joined" and joined.get("rules_summary")
+            frame_p = json.loads(await ws_p.recv())
+            glasses_p = frame_p["world"]["glasses"]
+            assert len(glasses_p) == 3
+            assert glasses_p[0]["known"] is True and glasses_p[0]["drink"]["drink_id"] == 10
+            assert glasses_p[1]["known"] is False and glasses_p[1]["drink"] is None
+            assert glasses_p[2]["known"] is False and glasses_p[2]["drink"] is None
+            raw_p = json.dumps(frame_p)
+            assert "god_view" not in frame_p
+            assert "omniscient_drink" not in raw_p and "bartender_drink" not in raw_p
+
+        async with websockets.connect(uri, proxy=None) as ws_pub:
+            await ws_pub.send(
+                json.dumps({"type": "spectate", "protocol": "0.2", "name": "Pub", "spectator_view": "public"})
+            )
+            ack = json.loads(await ws_pub.recv())
+            assert ack["type"] == "spectating" and ack["spectator_view"] == "public"
+            frame_pub = json.loads(await ws_pub.recv())
+            raw_pub = json.dumps(frame_pub)
+            assert "god_view" not in frame_pub
+            assert frame_pub["available_actions"] == []
+            assert frame_pub["world"]["glasses"][1]["drink"] is None
+            assert frame_pub["world"]["glasses"][2]["drink"] is None
+            assert "omniscient_drink" not in raw_pub and "bartender_drink" not in raw_pub
+
+        async with websockets.connect(uri, proxy=None) as ws_god:
+            await ws_god.send(
+                json.dumps({"type": "spectate", "protocol": "0.2", "name": "God", "spectator_view": "omniscient"})
+            )
+            ack = json.loads(await ws_god.recv())
+            assert ack["type"] == "spectating" and ack["spectator_view"] == "omniscient"
+            frame_god = json.loads(await ws_god.recv())
+            assert frame_god["available_actions"] == []
+            g_god = frame_god["god_view"]["glasses"]
+            assert [g["true_drink"]["drink_id"] for g in g_god] == [10, 20, 40]
+
+    print("[PASS] 1. 单人对决防剧透隔离（玩家/公开观战均不泄暗杯与恶魔视角，上帝视角可见全部 3 杯）")
+
+
+async def test_2_single_player_blackbox_conformance() -> None:
+    async with _run_mock_server(players=1, scenario="duel") as uri:
+        code = await run_checks(uri=uri, players=1, skip_spectate=False, timeout=5.0, check_v03=True)
+        assert code == 0, f"check_server.py (1P) failed with exit code {code}"
+    print("[PASS] 2. 单人黑盒合规体检 (check_server.py --players 1 --check-v03) 通过")
+
+
+async def test_3_search_mode_hotspots_and_anti_spoiler() -> None:
+    async with _run_mock_server(players=1, scenario="search") as uri:
+        async with websockets.connect(uri, proxy=None) as ws_p, websockets.connect(uri, proxy=None) as ws_god:
+            await ws_p.send(json.dumps({"type": "join", "protocol": "0.2", "name": "Explorer"}))
+            _ = json.loads(await ws_p.recv())
+            fp = json.loads(await ws_p.recv())
+
+            await ws_god.send(
+                json.dumps({"type": "spectate", "protocol": "0.2", "name": "God", "spectator_view": "omniscient"})
+            )
+            _ = json.loads(await ws_god.recv())
+            fg = json.loads(await ws_god.recv())
+
+            # Player frame must list spots by name WITHOUT leaking hidden soul IDs.
+            assert fp["world"]["mode"] == "search_mode"
+            assert fp["world"]["search"]["remaining_searches"] == 3
+            spots = [s["spot"] for s in fp["world"]["search"]["spots"]]
+            assert spots == ["Gramophone", "CounterShelf", "DoorToBar"]
+            raw_p = json.dumps(fp)
+            assert "Soul_Greed_01" not in raw_p and "Soul_Blessed" not in raw_p
+            assert "omniscient_soul_id" not in raw_p
+
+            # Omniscient spectator DOES see hidden soul assignments.
+            god_map = {s["spot"]: s["true_soul_id"] for s in fg["god_view"]["search_spots"]}
+            assert god_map["Gramophone"] == "Soul_Greed_01"
+            assert god_map["CounterShelf"] == "Soul_Blessed"
+            assert god_map["DoorToBar"] is None
+
+            # Verify search_interact translates spot name -> point_id and updates state.
+            tok = None
+            async with websockets.connect(uri, proxy=None) as ws_act:
+                await ws_act.send(json.dumps({"type": "join", "protocol": "0.2", "name": "Explorer2"}))
+                j2 = json.loads(await ws_act.recv())
+                tok = j2["seat_token"]
+                f2 = json.loads(await ws_act.recv())
+                act_names = [a["action"] for a in f2["available_actions"]]
+                assert act_names == ["search_interact"]
+                await ws_act.send(
+                    json.dumps(
+                        {
+                            "type": "semantic_action",
+                            "seat_token": tok,
+                            "action_id": "srch_001",
+                            "frame_id": f2["frame_id"],
+                            "action": "search_interact",
+                            "params": {"spot": "Gramophone"},
+                        }
+                    )
+                )
+                ack = json.loads(await ws_act.recv())
+                assert ack["ok"] is True, f"search_interact failed: {ack}"
+                f3 = json.loads(await ws_act.recv())
+                assert f3["world"]["search"]["remaining_searches"] == 2
+                gramo = next(s for s in f3["world"]["search"]["spots"] if s["spot"] == "Gramophone")
+                assert gramo["interacted"] is True and gramo["can_interact"] is False
+
+    print("[PASS] 3. 3D 探索房间 (search_mode) 地点抽象、防剧透与交互验证通过")
+
+
+async def test_4_dual_seat_isolation_and_conformance() -> None:
+    # Symmetric isolation test
+    async with _run_mock_server(players=2, scenario="duel") as uri:
+        async with websockets.connect(uri, proxy=None) as ws1, websockets.connect(uri, proxy=None) as ws2:
+            await ws1.send(json.dumps({"type": "join", "protocol": "0.2", "name": "Human"}))
+            j1 = json.loads(await ws1.recv())
+            assert j1["seat_id"] == "player_1"
+            w1 = json.loads(await ws1.recv())
+            assert w1["world"]["status"] == "waiting"
+
+            await ws2.send(json.dumps({"type": "join", "protocol": "0.2", "name": "Demon"}))
+            j2 = json.loads(await ws2.recv())
+            assert j2["seat_id"] == "player_2"
+
+            # Both seats receive the playing broadcast frame.
+            f1 = json.loads(await ws1.recv())
+            f2 = json.loads(await ws2.recv())
+            assert f1["world"]["status"] == "playing" and f2["world"]["status"] == "playing"
+
+            # player_1 sees left drink + own hand, NOT center/right.
+            assert f1["world"]["glasses"][0]["known"] is True and f1["world"]["glasses"][0]["drink"]["drink_id"] == 10
+            assert f1["world"]["glasses"][1]["known"] is False and f1["world"]["glasses"][1]["drink"] is None
+            assert f1["world"]["glasses"][2]["known"] is False and f1["world"]["glasses"][2]["drink"] is None
+            assert "hand" in f1["self"]["private"]
+            assert len(f1["available_actions"]) == 1 and f1["available_actions"][0]["action"] == "select_glass"
+
+            # player_2 (bartender) sees center drink ONLY, NOT left/right, NOT player_1's hand.
+            assert f2["world"]["glasses"][0]["known"] is False and f2["world"]["glasses"][0]["drink"] is None
+            assert f2["world"]["glasses"][1]["known"] is True and f2["world"]["glasses"][1]["drink"]["drink_id"] == 20
+            assert f2["world"]["glasses"][2]["known"] is False and f2["world"]["glasses"][2]["drink"] is None
+            assert f2["self"]["private"] == {}
+            assert "hand" not in f2["world"]["opponents"][0]
+            assert "private" not in f2["world"]["opponents"][0]
+            assert f2["available_actions"] == []
+
+            # player_2 acting out of turn -> not_your_turn
+            await ws2.send(
+                json.dumps(
+                    {
+                        "type": "semantic_action",
+                        "seat_token": j2["seat_token"],
+                        "action_id": "p2_early",
+                        "frame_id": f2["frame_id"],
+                        "action": "bartender_select_glass",
+                        "params": {"slot": "right"},
+                    }
+                )
+            )
+            ack_early = json.loads(await ws2.recv())
+            assert ack_early["ok"] is False and ack_early["error"] == "not_your_turn"
+
+    # Full black-box 2-player check (0 skipped!)
+    async with _run_mock_server(players=2, scenario="duel") as uri:
+        code = await run_checks(uri=uri, players=2, skip_spectate=False, timeout=5.0, check_v03=True)
+        assert code == 0, f"check_server.py (2P) failed with exit code {code}"
+
+    print("[PASS] 4. 双座位（人类+恶魔）双向视角隔离与黑盒合规体检 (8/8 零跳过) 通过")
+
+
+def test_5_ui_widget_modes_and_back_actions() -> None:
+    cases = [
+        ("title_menu", ["新游戏", "设置", "制作人员", "退出游戏"], False),
+        ("difficulty_select", ["普通难度", "困难难度", "确认", "取消"], True),
+        ("confirm_dialog", ["确认", "取消"], True),
+        ("tutorial_dialog", ["确定"], False),
+        ("soul_result", ["确定"], False),
+        ("credits_dialog", ["返回"], True),
+        ("settings_menu", ["保存/确定", "返回", "恢复默认"], True),
+        ("coin_flip", ["停止硬币"], False),
+        ("tips_list", ["上一页", "下一页", "返回"], True),
+        ("trick_list", ["返回"], True),
+        ("status_check", ["返回"], True),
+    ]
+    for mode, labels, expect_back in cases:
+        raw = {
+            "mode": mode,
+            "active_seat": "player_1",
+            "ui": {
+                "kind": mode,
+                "class_name": f"Mock_{mode}",
+                "text": "mock",
+                "buttons": [{"index": i, "label": lb, "class_name": "MockBtn"} for i, lb in enumerate(labels)],
+            },
+        }
+        acts = _build_available_actions(raw, "player_1")
+        names = [a["action"] for a in acts]
+        assert "click_nav" in names, f"{mode}: missing click_nav"
+        cn = next(a for a in acts if a["action"] == "click_nav")
+        assert cn["params"]["button_index"] == {"type": "int", "min": 0, "max": len(labels) - 1}
+        assert ("ui_back" in names) is expect_back, f"{mode}: ui_back mismatch (got {names})"
+    print(f"[PASS] 5. 全量 UI 控件模式与返回动作测试 ({len(cases)}/{len(cases)} 种界面通过)")
+
+
+async def main() -> None:
+    print("PUKEY GODDESS SHOT TRICK — GameJack v0.2 Offline Test Suite")
+    print("=" * 72)
+    await test_1_single_player_anti_spoiler()
+    await test_2_single_player_blackbox_conformance()
+    await test_3_search_mode_hotspots_and_anti_spoiler()
+    await test_4_dual_seat_isolation_and_conformance()
+    test_5_ui_widget_modes_and_back_actions()
+    print("=" * 72)
+    print("ALL 5/5 OFFLINE TEST SUITES PASSED!")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

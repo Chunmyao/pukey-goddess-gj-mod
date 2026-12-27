@@ -1,0 +1,1318 @@
+"""GameJack (GJ) v0.2 (+ v0.3-draft get_state) Server for PUKEY GODDESS SHOT TRICK.
+
+Supports:
+- Stage 1 (default `--players 1`): Human seat (`player_1`) covering menus, dialogue,
+  drinking duels, and 3D bar exploration hotspots (`search_mode`).
+- Stage 2 (`--players 2`, dual-seat ready): Human seat (`player_1`) + Demon/Bartender
+  seat (`player_2`) with strict symmetric view isolation and `not_your_turn` checks.
+
+Usage:
+    # Live game IPC mode (human player)
+    python pukey_gj_server.py --port 8767
+
+    # Offline mock mode (duel / search / 2-player)
+    python pukey_gj_server.py --mock --players 1 --scenario duel --port 8767
+    python pukey_gj_server.py --mock --players 1 --scenario search --port 8767
+    python pukey_gj_server.py --mock --players 2 --scenario duel --port 8767
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import secrets
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import websockets
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="[pukey-gj] %(asctime)s %(levelname)s %(message)s",
+    datefmt="%H:%M:%S",
+)
+logger = logging.getLogger("pukey.gj")
+
+DEFAULT_IPC_DIR = Path(
+    r"C:\Program Files\Steam\steamapps\common\PUKEY_GODDESS_SHOT_TRICK"
+    r"\PUKEY_GODDESS_SHOT_TRICK\Binaries\Win64\ue4ss\Mods\GameJackBridge\ipc"
+)
+
+PROTOCOL_VERSION = "0.2"
+SEAT_PLAYER = "player_1"
+SEAT_BARTENDER = "player_2"
+
+# Exact mapping from EBCS_SearchModeInteractPointID (dump/Bacchus_enums.hpp).
+SEARCH_POINT_NAMES: dict[int, str] = {
+    1: "BarEntrance",
+    2: "BackRoomDoor",
+    3: "Gramophone",
+    4: "GramophoneBox",
+    5: "BookPile",
+    6: "WallMirror",
+    7: "PaintingRight",
+    8: "PaintingLeft",
+    9: "Armor",
+    10: "CounterShelf",
+    11: "FamWallet",
+    12: "ToiletMirror",
+    13: "Stool",
+    14: "DoorToToilet",
+    15: "DoorToBar",
+    16: "KeyItemSpot00",
+    17: "KeyItemSpot01",
+    18: "SpecialPoint00",
+    19: "ToiletPainting",
+    20: "RabbitBarTable",
+    21: "RabbitBox",
+    22: "RabbitFamRoomSide",
+    23: "RabbitUnderFamTable",
+    24: "RabbitToilet",
+    25: "RabbitTreasureBox",
+    26: "FamRoomDoorInside",
+    27: "FamRoomDocuments",
+    28: "RabbitFamRoomChair",
+    29: "FamRoomMemo",
+    30: "RabbitArmorStool",
+    31: "BarPainting",
+    32: "FamRoomPainting",
+    33: "ToiletPaintingDoorSide",
+}
+SEARCH_POINT_IDS: dict[str, int] = {name: pid for pid, name in SEARCH_POINT_NAMES.items()}
+
+FORBIDDEN_KEYS = {
+    "seed",
+    "thought",
+    "omniscient_drink",
+    "omniscient_soul_id",
+    "bartender_drink",
+}
+
+RULES_SUMMARY_PLAYER = (
+    "《酒鬼女神的酒诡》(GameJack v0.2) 简明规则（人类玩家位）：\n"
+    "1. 每回合桌上有 3 杯酒，你与恶魔酒保轮流选杯喝酒；任一方酒精度达到或超过上限即吐/爆（Bust）。\n"
+    "2. 洗牌前可看到 3 杯酒的组合（无序），可选择锁定(board_accept)或花金币重随(board_reroll)。\n"
+    "3. 洗牌后未翻开的杯子对你隐藏，绝不剧透；可使用酒诡卡(use_trick)翻杯、回酒或干扰对手。\n"
+    "4. 结算时恶魔先喝、你后喝；双方同时 Bust 为平局重赛。\n"
+    "5. 3D 探索房间已抽象为地点列表，使用 search_interact(spot) 直接前往调查；菜单/对话用 click_nav 或 dialogue_next。"
+)
+
+RULES_SUMMARY_BARTENDER = (
+    "《酒鬼女神的酒诡》(GameJack v0.2) 简明规则（恶魔酒保位 player_2）：\n"
+    "1. 你是酒之恶魔 Femme Soule，目标是让玩家酒精度先达到或超过上限。\n"
+    "2. 严格视角隔离：你无法看到玩家手牌，也无法看到仅对玩家翻开的杯子。\n"
+    "3. 轮到你时使用 bartender_select_glass(slot) 选择尚未被拿走的酒杯。"
+)
+
+
+def _strip_forbidden_keys(obj: Any) -> Any:
+    """Recursively strip any forbidden/internal keys before sending player or public frames."""
+    if isinstance(obj, dict):
+        return {k: _strip_forbidden_keys(v) for k, v in obj.items() if k not in FORBIDDEN_KEYS}
+    if isinstance(obj, list):
+        return [_strip_forbidden_keys(item) for item in obj]
+    return obj
+
+
+def _is_v0_version(ver: Any) -> bool:
+    if ver is None:
+        return True
+    if not isinstance(ver, str):
+        return False
+    parts = ver.strip().split(".")
+    return len(parts) == 2 and parts[0] == "0" and parts[1].isdigit()
+
+
+class MockStateBackend:
+    """Deterministic offline mock supporting duel (1P/2P) and 3D exploration (search_mode)."""
+
+    def __init__(self, players: int = 1, scenario: str = "duel") -> None:
+        self.players = max(1, min(2, players))
+        self.scenario = scenario
+        self.seq = 1
+        self.active_seat = SEAT_PLAYER
+        self.mode = "search_mode" if scenario == "search" else "select_glass"
+        self.player_alc = 4
+        self.player_max = 15
+        self.bartender_alc = 6
+        self.bartender_max = 12
+        self.coins = 120
+        self.remaining_searches = 3
+        self.max_searches = 3
+        self.glasses = [
+            {
+                "slot": "left",
+                "present": True,
+                "selected_by": "none",
+                "opened_to_player": True,
+                "known_to_bartender": False,
+                "multiplier": 1.0,
+                "visible_drink": {
+                    "drink_id": 10,
+                    "name": "Hellmouth",
+                    "alcohol": 1,
+                    "final_alcohol": 1,
+                    "tp": 1,
+                    "is_special": False,
+                },
+                "bartender_drink": None,
+                "omniscient_drink": {
+                    "drink_id": 10,
+                    "name": "Hellmouth",
+                    "alcohol": 1,
+                    "final_alcohol": 1,
+                    "tp": 1,
+                    "is_special": False,
+                },
+            },
+            {
+                "slot": "center",
+                "present": True,
+                "selected_by": "none",
+                "opened_to_player": False,
+                "known_to_bartender": True,
+                "multiplier": 1.0,
+                "visible_drink": None,
+                "bartender_drink": {
+                    "drink_id": 20,
+                    "name": "Hellquila",
+                    "alcohol": 5,
+                    "final_alcohol": 5,
+                    "tp": 1,
+                    "is_special": False,
+                },
+                "omniscient_drink": {
+                    "drink_id": 20,
+                    "name": "Hellquila",
+                    "alcohol": 5,
+                    "final_alcohol": 5,
+                    "tp": 1,
+                    "is_special": False,
+                },
+            },
+            {
+                "slot": "right",
+                "present": True,
+                "selected_by": "none",
+                "opened_to_player": False,
+                "known_to_bartender": False,
+                "multiplier": 1.0,
+                "visible_drink": None,
+                "bartender_drink": None,
+                "omniscient_drink": {
+                    "drink_id": 40,
+                    "name": "Hellspirytus",
+                    "alcohol": 9,
+                    "final_alcohol": 9,
+                    "tp": 2,
+                    "is_special": False,
+                },
+            },
+        ]
+        self.search_spots = [
+            {
+                "point_id": 3,
+                "label": "调查留声机",
+                "interacted": False,
+                "can_interact": True,
+                "inside_fam_room": False,
+                "focused": False,
+                "omniscient_soul_id": "Soul_Greed_01",
+            },
+            {
+                "point_id": 10,
+                "label": "调查吧台酒架",
+                "interacted": False,
+                "can_interact": True,
+                "inside_fam_room": False,
+                "focused": False,
+                "omniscient_soul_id": "Soul_Blessed",
+            },
+            {
+                "point_id": 15,
+                "label": "返回吧台门",
+                "interacted": False,
+                "can_interact": True,
+                "inside_fam_room": False,
+                "focused": False,
+                "omniscient_soul_id": None,
+            },
+        ]
+
+    def read_state(self) -> dict[str, Any]:
+        in_search = self.scenario == "search"
+        return {
+            "seq": self.seq,
+            "mode": self.mode,
+            "active_seat": self.active_seat,
+            "in_main_game": not in_search,
+            "in_event": False,
+            "is_challenge": False,
+            "available_phase": 0 if in_search else 2,
+            "is_shuffled": not in_search,
+            "round": 1,
+            "turn": 2,
+            "coins": self.coins,
+            "fam_rule_gauge": 1,
+            "fam_rule_gauge_max": 3,
+            "active_fam_rules": [],
+            "dealt_drinks": []
+            if in_search
+            else [
+                {"drink_id": 10, "name": "Hellmouth", "alcohol": 1},
+                {"drink_id": 20, "name": "Hellquila", "alcohol": 5},
+                {"drink_id": 40, "name": "Hellspirytus", "alcohol": 9},
+            ],
+            "player": {
+                "alcohol": self.player_alc,
+                "alcohol_max": self.player_max,
+                "busted": False,
+                "level": 1,
+            },
+            "bartender": {
+                "alcohol": self.bartender_alc,
+                "alcohol_max": self.bartender_max,
+                "busted": False,
+                "level": 1,
+            },
+            "glasses": [] if in_search else [dict(g) for g in self.glasses],
+            "hand": [
+                {
+                    "index": 0,
+                    "skill_id": 1,
+                    "name": "Check",
+                    "sealed": False,
+                    "required_alcohol": 1,
+                    "can_select": True,
+                }
+            ],
+            "discard_mode": False,
+            "search": {
+                "active": in_search,
+                "in_event": False,
+                "is_lose_search": False,
+                "remaining_searches": self.remaining_searches,
+                "max_searches": self.max_searches,
+                "spots": [dict(sp) for sp in self.search_spots] if in_search else [],
+            },
+            "dialogue": {"visible": False, "waiting_for_next": False, "text": ""},
+            "ui": None,
+            "selection_enabled": True,
+        }
+
+    async def send_command(self, action: str, params: dict[str, Any]) -> tuple[bool, str | None, str]:
+        self.seq += 1
+        if action == "select_glass":
+            slot = params.get("slot")
+            for g in self.glasses:
+                if g["slot"] == slot and g["present"] and g["selected_by"] == "none":
+                    g["selected_by"] = "player"
+                    g["opened_to_player"] = True
+                    g["visible_drink"] = g["omniscient_drink"]
+                    self.player_alc += g["omniscient_drink"]["alcohol"]
+                    if self.players == 2:
+                        self.active_seat = SEAT_BARTENDER
+                        self.mode = "bartender_select_glass"
+                    return True, None, ""
+            return False, "illegal_action", f"slot {slot!r} unavailable"
+
+        if action == "bartender_select_glass":
+            slot = params.get("slot")
+            for g in self.glasses:
+                if g["slot"] == slot and g["present"] and g["selected_by"] == "none":
+                    g["selected_by"] = "bartender"
+                    g["known_to_bartender"] = True
+                    g["bartender_drink"] = g["omniscient_drink"]
+                    self.bartender_alc += g["omniscient_drink"]["alcohol"]
+                    self.active_seat = SEAT_PLAYER
+                    self.mode = "select_glass"
+                    return True, None, ""
+            return False, "illegal_action", f"slot {slot!r} unavailable"
+
+        if action == "search_interact":
+            pid = params.get("point_id")
+            for sp in self.search_spots:
+                if sp["point_id"] == pid and sp["can_interact"]:
+                    sp["interacted"] = True
+                    sp["can_interact"] = False
+                    if pid != 15 and self.remaining_searches > 0:
+                        self.remaining_searches -= 1
+                    return True, None, ""
+            return False, "illegal_action", f"spot point_id={pid!r} unavailable"
+
+        if action == "use_trick":
+            for g in self.glasses:
+                if not g["opened_to_player"]:
+                    g["opened_to_player"] = True
+                    g["visible_drink"] = g["omniscient_drink"]
+                    return True, None, ""
+            return True, None, ""
+
+        return True, None, ""
+
+
+class FileIPCBackend:
+    """Reads state.json and sends cmd.json / waits ack.json against the UE4SS Lua mod."""
+
+    def __init__(self, ipc_dir: Path) -> None:
+        self.ipc_dir = ipc_dir
+        self.state_path = ipc_dir / "state.json"
+        self.cmd_tmp = ipc_dir / "cmd.tmp"
+        self.cmd_path = ipc_dir / "cmd.json"
+        self.ack_path = ipc_dir / "ack.json"
+
+    def read_state(self) -> dict[str, Any] | None:
+        if not self.state_path.exists():
+            return None
+        for _ in range(3):
+            try:
+                raw = self.state_path.read_text(encoding="utf-8")
+                if not raw.strip():
+                    continue
+                data = json.loads(raw)
+                return data if isinstance(data, dict) else None
+            except (OSError, json.JSONDecodeError):
+                continue
+        return None
+
+    async def send_command(
+        self,
+        action: str,
+        params: dict[str, Any],
+        timeout: float = 5.0,
+    ) -> tuple[bool, str | None, str]:
+        self.ipc_dir.mkdir(parents=True, exist_ok=True)
+        cmd_id = f"cmd_{uuid.uuid4().hex[:12]}"
+        payload = {"cmd_id": cmd_id, "action": action, "params": params}
+
+        try:
+            self.cmd_tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(self.cmd_tmp, self.cmd_path)
+        except OSError as exc:
+            return False, "illegal_action", f"Failed to write IPC command: {exc}"
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while loop.time() < deadline:
+            await asyncio.sleep(0.05)
+            if not self.ack_path.exists():
+                continue
+            try:
+                raw = self.ack_path.read_text(encoding="utf-8")
+                ack = json.loads(raw)
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(ack, dict) and ack.get("cmd_id") == cmd_id:
+                ok = bool(ack.get("ok"))
+                err = ack.get("error")
+                detail = str(ack.get("detail") or "")
+                return ok, (str(err) if err else None), detail
+
+        return False, "illegal_action", f"Timed out waiting for Lua ack ({action})"
+
+
+def _spot_name(point_id: int) -> str:
+    return SEARCH_POINT_NAMES.get(point_id, f"Spot_{point_id}")
+
+
+UI_MODES = {
+    "boot_notice",
+    "language_select",
+    "difficulty_select",
+    "credits_dialog",
+    "settings_menu",
+    "confirm_dialog",
+    "tutorial_dialog",
+    "soul_result",
+    "soul_trick_result",
+    "help_dialog",
+    "choice_list",
+    "coin_flip",
+    "reward_accept",
+    "tips_list",
+    "trick_list",
+    "status_check",
+    "game_menu",
+    "title_menu",
+    "comic_event",
+    "menu",
+}
+
+BACKABLE_UI_MODES = {
+    "credits_dialog",
+    "settings_menu",
+    "confirm_dialog",
+    "difficulty_select",
+    "status_check",
+    "tips_list",
+    "trick_list",
+    "game_menu",
+}
+
+
+def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str, Any]]:
+    mode = str(raw.get("mode") or "idle")
+    active_seat = str(raw.get("active_seat") or SEAT_PLAYER)
+    if seat_id != active_seat:
+        return []
+
+    actions: list[dict[str, Any]] = []
+
+    # Bartender (demon) seat actions (Phase 3 ready).
+    if seat_id == SEAT_BARTENDER:
+        if mode == "bartender_select_glass":
+            glasses = raw.get("glasses") if isinstance(raw.get("glasses"), list) else []
+            slots = [
+                str(g["slot"])
+                for g in glasses
+                if isinstance(g, dict) and g.get("present") and g.get("selected_by") == "none"
+            ]
+            if slots:
+                actions.append(
+                    {
+                        "action": "bartender_select_glass",
+                        "label": "恶魔选杯",
+                        "desc": "以恶魔酒保身份从剩余未选杯子中选择一杯",
+                        "params": {"slot": {"type": "enum", "values": slots}},
+                    }
+                )
+        return actions
+
+    # Human player seat actions (`player_1`).
+    ui = raw.get("ui") if isinstance(raw.get("ui"), dict) else None
+    buttons = ui.get("buttons") if (ui and isinstance(ui.get("buttons"), list)) else []
+
+    if mode in UI_MODES:
+        if buttons:
+            indices = [int(b["index"]) for b in buttons if isinstance(b, dict) and isinstance(b.get("index"), int)]
+            if indices:
+                labels = ", ".join(
+                    f"{b.get('index')}={b.get('label', '')}" for b in buttons[:12] if isinstance(b, dict)
+                )
+                actions.append(
+                    {
+                        "action": "click_nav",
+                        "label": "点击菜单按钮",
+                        "desc": f"点击当前界面的按钮（可选：{labels}）",
+                        "params": {
+                            "button_index": {
+                                "type": "int",
+                                "min": min(indices),
+                                "max": max(indices),
+                            }
+                        },
+                    }
+                )
+        if mode in BACKABLE_UI_MODES:
+            actions.append(
+                {
+                    "action": "ui_back",
+                    "label": "返回/取消",
+                    "desc": "关闭或返回当前弹窗/子菜单",
+                    "params": {},
+                }
+            )
+        return actions
+
+    if mode == "search_mode":
+        search_raw = raw.get("search") if isinstance(raw.get("search"), dict) else {}
+        spots_raw = search_raw.get("spots") if isinstance(search_raw.get("spots"), list) else []
+        available_spots = [
+            _spot_name(int(sp["point_id"]))
+            for sp in spots_raw
+            if isinstance(sp, dict) and isinstance(sp.get("point_id"), int) and sp.get("can_interact")
+        ]
+        if available_spots:
+            desc_items = ", ".join(
+                f"{_spot_name(int(sp['point_id']))}({sp.get('label') or '调查'})"
+                for sp in spots_raw
+                if isinstance(sp, dict) and isinstance(sp.get("point_id"), int) and sp.get("can_interact")
+            )
+            actions.append(
+                {
+                    "action": "search_interact",
+                    "label": "前往调查地点",
+                    "desc": f"无需手动走位，直接前往并调查目标地点（可选：{desc_items}）",
+                    "params": {
+                        "spot": {"type": "enum", "values": available_spots}
+                    },
+                }
+            )
+        return actions
+
+    if mode == "board_reroll":
+        actions.append(
+            {
+                "action": "board_accept",
+                "label": "锁定本轮三杯酒",
+                "desc": "接受当前发出的 3 杯酒并进入洗牌",
+                "params": {},
+            }
+        )
+        actions.append(
+            {
+                "action": "board_reroll",
+                "label": "重随换杯 (Change)",
+                "desc": "放弃当前 3 杯酒并重新发 3 杯（首换免费）",
+                "params": {},
+            }
+        )
+        return actions
+
+    if mode == "trick_phase":
+        hand = raw.get("hand") if isinstance(raw.get("hand"), list) else []
+        usable = [
+            int(c["index"])
+            for c in hand
+            if isinstance(c, dict) and not c.get("sealed") and c.get("can_select", True)
+        ]
+        if usable:
+            actions.append(
+                {
+                    "action": "use_trick",
+                    "label": "使用酒诡卡",
+                    "desc": "打出手中指定下标的可用酒诡卡",
+                    "params": {
+                        "index": {
+                            "type": "int",
+                            "min": min(usable),
+                            "max": max(usable),
+                        }
+                    },
+                }
+            )
+        glasses = raw.get("glasses") if isinstance(raw.get("glasses"), list) else []
+        selectable_slots = [
+            str(g["slot"])
+            for g in glasses
+            if isinstance(g, dict) and g.get("present") and g.get("selected_by") == "none"
+        ]
+        if selectable_slots:
+            actions.append(
+                {
+                    "action": "select_glass",
+                    "label": "直接选杯",
+                    "desc": "跳过出卡或直接选择桌上的酒杯",
+                    "params": {"slot": {"type": "enum", "values": selectable_slots}},
+                }
+            )
+        return actions
+
+    if mode == "select_glass":
+        glasses = raw.get("glasses") if isinstance(raw.get("glasses"), list) else []
+        selectable_slots = [
+            str(g["slot"])
+            for g in glasses
+            if isinstance(g, dict) and g.get("present") and g.get("selected_by") == "none"
+        ]
+        if selectable_slots:
+            actions.append(
+                {
+                    "action": "select_glass",
+                    "label": "选择酒杯",
+                    "desc": "从桌面上尚未被选中的杯子中选择一杯",
+                    "params": {"slot": {"type": "enum", "values": selectable_slots}},
+                }
+            )
+        return actions
+
+    if mode == "discard":
+        actions.append(
+            {
+                "action": "confirm_discard",
+                "label": "确认弃牌",
+                "desc": "确认当前选中的溢出弃牌",
+                "params": {},
+            }
+        )
+        return actions
+
+    if mode == "dialogue":
+        actions.append(
+            {
+                "action": "dialogue_next",
+                "label": "推进对话",
+                "desc": "快进或继续当前剧情对话",
+                "params": {},
+            }
+        )
+        return actions
+
+    return actions
+
+
+def _build_frame(
+    raw: dict[str, Any] | None,
+    frame_id: int,
+    *,
+    seat_id: str = SEAT_PLAYER,
+    ready: bool = True,
+    spectator: bool = False,
+    spectator_view: str = "public",
+    events: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    omniscient = spectator and spectator_view == "omniscient"
+    is_bartender = (not spectator) and seat_id == SEAT_BARTENDER
+
+    if raw is None or not ready:
+        status_text = (
+            "等待其他座位加入..." if (raw is not None and not ready) else "等待游戏桥接数据 (ipc/state.json 尚未生成)..."
+        )
+        frame: dict[str, Any] = {
+            "type": "semantic_frame",
+            "protocol": PROTOCOL_VERSION,
+            "frame_id": frame_id,
+            "summary_text": status_text,
+            "self": {"id": "spectator" if spectator else seat_id, "private": {}, "public": {}},
+            "world": {"status": "waiting", "mode": "waiting_players" if not ready else "disconnected"},
+            "events": events or [{"urgency": "normal", "trust": "system", "text": status_text}],
+            "available_actions": [],
+        }
+        if spectator:
+            frame["spectator"] = True
+            frame["spectator_view"] = spectator_view
+        return frame
+
+    mode = str(raw.get("mode") or "idle")
+    active_seat = str(raw.get("active_seat") or SEAT_PLAYER)
+    in_main = bool(raw.get("in_main_game"))
+    player_raw = raw.get("player") if isinstance(raw.get("player"), dict) else {}
+    bartender_raw = raw.get("bartender") if isinstance(raw.get("bartender"), dict) else {}
+    glasses_raw = raw.get("glasses") if isinstance(raw.get("glasses"), list) else []
+    hand_raw = raw.get("hand") if isinstance(raw.get("hand"), list) else []
+    search_raw = raw.get("search") if isinstance(raw.get("search"), dict) else {}
+    spots_raw = search_raw.get("spots") if isinstance(search_raw.get("spots"), list) else []
+
+    # Strict seat-isolated glass visibility.
+    glasses_view: list[dict[str, Any]] = []
+    god_glasses: list[dict[str, Any]] = []
+    for g in glasses_raw:
+        if not isinstance(g, dict):
+            continue
+        opened_p = bool(g.get("opened_to_player"))
+        known_b = bool(g.get("known_to_bartender"))
+        if is_bartender:
+            visible_flag = known_b
+            visible_drink = g.get("bartender_drink") if known_b else None
+        else:
+            visible_flag = opened_p
+            visible_drink = g.get("visible_drink") if opened_p else None
+
+        glasses_view.append(
+            {
+                "slot": g.get("slot"),
+                "present": bool(g.get("present")),
+                "selected_by": g.get("selected_by", "none"),
+                "known": visible_flag,
+                "opened_to_player": opened_p if not is_bartender else None,
+                "multiplier": g.get("multiplier", 1.0),
+                "drink": visible_drink,
+            }
+        )
+        if omniscient:
+            god_glasses.append(
+                {
+                    "slot": g.get("slot"),
+                    "present": bool(g.get("present")),
+                    "opened_to_player": opened_p,
+                    "known_to_bartender": known_b,
+                    "true_drink": g.get("omniscient_drink"),
+                }
+            )
+
+    # 3D exploration hotspots (strip omniscient_soul_id for player/public).
+    search_spots_pub: list[dict[str, Any]] = []
+    god_search_spots: list[dict[str, Any]] = []
+    for sp in spots_raw:
+        if not isinstance(sp, dict) or not isinstance(sp.get("point_id"), int):
+            continue
+        pid = int(sp["point_id"])
+        sname = _spot_name(pid)
+        search_spots_pub.append(
+            {
+                "spot": sname,
+                "point_id": pid,
+                "label": sp.get("label") or sname,
+                "interacted": bool(sp.get("interacted")),
+                "can_interact": bool(sp.get("can_interact")),
+                "inside_fam_room": bool(sp.get("inside_fam_room")),
+                "focused": bool(sp.get("focused")),
+            }
+        )
+        if omniscient:
+            god_search_spots.append(
+                {
+                    "spot": sname,
+                    "point_id": pid,
+                    "true_soul_id": sp.get("omniscient_soul_id"),
+                }
+            )
+
+    if is_bartender:
+        self_public: dict[str, Any] = {
+            "alcohol": bartender_raw.get("alcohol", 0),
+            "alcohol_max": bartender_raw.get("alcohol_max", 0),
+            "busted": bool(bartender_raw.get("busted")),
+            "level": bartender_raw.get("level", 1),
+        }
+        self_private: dict[str, Any] = {}
+        opponents = [
+            {
+                "id": SEAT_PLAYER,
+                "name": "Player",
+                "alcohol": player_raw.get("alcohol", 0),
+                "alcohol_max": player_raw.get("alcohol_max", 0),
+                "busted": bool(player_raw.get("busted")),
+                "hand_count": len(hand_raw),
+            }
+        ]
+    else:
+        self_public = {
+            "alcohol": player_raw.get("alcohol", 0),
+            "alcohol_max": player_raw.get("alcohol_max", 0),
+            "busted": bool(player_raw.get("busted")),
+            "level": player_raw.get("level", 1),
+            "hand_count": len(hand_raw),
+        }
+        self_private = {} if (spectator and not omniscient) else {"hand": hand_raw}
+        opponents = [
+            {
+                "id": SEAT_BARTENDER,
+                "name": "Femme Soule",
+                "alcohol": bartender_raw.get("alcohol", 0),
+                "alcohol_max": bartender_raw.get("alcohol_max", 0),
+                "busted": bool(bartender_raw.get("busted")),
+            }
+        ]
+
+    world: dict[str, Any] = {
+        "status": "playing",
+        "mode": mode,
+        "active_seat": active_seat,
+        "in_main_game": in_main,
+        "is_challenge": bool(raw.get("is_challenge")),
+        "is_shuffled": bool(raw.get("is_shuffled")),
+        "round": raw.get("round", 1),
+        "turn": raw.get("turn", 0),
+        "coins": raw.get("coins", 0),
+        "fam_rule_gauge": raw.get("fam_rule_gauge", 0),
+        "fam_rule_gauge_max": raw.get("fam_rule_gauge_max", 3),
+        "active_fam_rules": raw.get("active_fam_rules") or [],
+        "dealt_drinks": raw.get("dealt_drinks") or [],
+        "glasses": glasses_view,
+        "opponents": opponents,
+        "search": {
+            "active": bool(search_raw.get("active")),
+            "is_lose_search": bool(search_raw.get("is_lose_search")),
+            "remaining_searches": int(search_raw.get("remaining_searches") or 0),
+            "max_searches": int(search_raw.get("max_searches") or 0),
+            "spots": search_spots_pub,
+        },
+        "dialogue": raw.get("dialogue") or {"visible": False, "waiting_for_next": False, "text": ""},
+        "ui": raw.get("ui") if not is_bartender else None,
+    }
+
+    actions: list[dict[str, Any]] = [] if spectator else _build_available_actions(raw, seat_id)
+
+    if mode == "search_mode":
+        open_spots = [s["spot"] for s in search_spots_pub if s["can_interact"]]
+        summary = (
+            f"[search_mode] 剩余调查 {world['search']['remaining_searches']}/{world['search']['max_searches']} | "
+            f"可去地点: {', '.join(open_spots) or '无'}"
+        )
+    elif in_main:
+        g_desc = " ".join(
+            f"{g['slot']}:"
+            + (
+                f"{(g['drink'] or {}).get('name', '?')}({(g['drink'] or {}).get('alcohol', '?')})"
+                if g["known"] and g.get("drink")
+                else ("已选" if g["selected_by"] != "none" else "未知")
+            )
+            for g in glasses_view
+            if g["present"]
+        )
+        summary = (
+            f"[{mode}] R{world['round']} T{world['turn']} active={active_seat} | "
+            f"你 {self_public['alcohol']}/{self_public['alcohol_max']} | "
+            f"对手 {opponents[0]['alcohol']}/{opponents[0]['alcohol_max']} | 杯: {g_desc}"
+        )
+    elif raw.get("ui") and not is_bartender:
+        ui_info = raw["ui"]
+        btn_cnt = len(ui_info.get("buttons") or [])
+        summary = f"[{mode}] {ui_info.get('class_name', 'UI')} | 文本: {ui_info.get('text', '')[:60]} | 按钮数: {btn_cnt}"
+    elif (raw.get("dialogue") or {}).get("visible"):
+        summary = f"[dialogue] {(raw.get('dialogue') or {}).get('text', '')[:80]}"
+    else:
+        summary = f"[{mode}] 等待可交互画面..."
+
+    frame = {
+        "type": "semantic_frame",
+        "protocol": PROTOCOL_VERSION,
+        "frame_id": frame_id,
+        "summary_text": summary,
+        "self": {
+            "id": "spectator" if spectator else seat_id,
+            "private": self_private,
+            "public": self_public,
+        },
+        "world": world,
+        "events": events or [{"urgency": "normal", "trust": "system", "text": summary}],
+        "available_actions": actions,
+    }
+    if spectator:
+        frame["spectator"] = True
+        frame["spectator_view"] = spectator_view
+        if omniscient:
+            frame["god_view"] = {
+                "glasses": god_glasses,
+                "search_spots": god_search_spots,
+            }
+        else:
+            frame = _strip_forbidden_keys(frame)
+    else:
+        frame = _strip_forbidden_keys(frame)
+    return frame
+
+
+def _validate_action_params(
+    action_spec: dict[str, Any],
+    params: dict[str, Any],
+) -> tuple[bool, str]:
+    schema = action_spec.get("params") or {}
+    if not isinstance(params, dict):
+        return False, "params must be an object"
+    for pname, spec in schema.items():
+        if not isinstance(spec, dict):
+            continue
+        optional = bool(spec.get("optional", False))
+        if pname not in params:
+            if not optional:
+                return False, f"missing required param '{pname}'"
+            continue
+        val = params[pname]
+        ptype = spec.get("type")
+        if ptype == "int":
+            if not isinstance(val, int) or isinstance(val, bool):
+                return False, f"param '{pname}' must be int"
+            if "min" in spec and val < spec["min"]:
+                return False, f"param '{pname}' below min {spec['min']}"
+            if "max" in spec and val > spec["max"]:
+                return False, f"param '{pname}' above max {spec['max']}"
+        elif ptype == "enum":
+            allowed = spec.get("values") or []
+            if val not in allowed:
+                return False, f"param '{pname}'={val!r} not in {allowed}"
+        elif ptype == "string":
+            if not isinstance(val, str):
+                return False, f"param '{pname}' must be string"
+        elif ptype == "bool":
+            if not isinstance(val, bool):
+                return False, f"param '{pname}' must be bool"
+    return True, ""
+
+
+@dataclass
+class SeatSession:
+    seat_id: str
+    seat_token: str
+    ws: Any
+    name: str
+
+
+class PukeyGameJackServer:
+    def __init__(
+        self,
+        backend: FileIPCBackend | MockStateBackend,
+        players: int = 1,
+    ) -> None:
+        self.backend = backend
+        self.num_players = max(1, min(2, players))
+        self.seat_order = [SEAT_PLAYER] if self.num_players == 1 else [SEAT_PLAYER, SEAT_BARTENDER]
+        self.seats: dict[str, SeatSession] = {}
+        self.token_to_seat: dict[str, str] = {}
+        self.spectators: dict[Any, str] = {}
+        self.frame_id = 0
+        self.ack_cache: dict[str, dict[str, Any]] = {}
+        self._action_lock = asyncio.Lock()
+
+    def _is_ready(self) -> bool:
+        return len(self.seats) >= self.num_players
+
+    def _current_raw(self) -> dict[str, Any] | None:
+        return self.backend.read_state()
+
+    def _frame_for_seat(self, seat_id: str, events: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        return _build_frame(
+            self._current_raw(),
+            self.frame_id,
+            seat_id=seat_id,
+            ready=self._is_ready(),
+            spectator=False,
+            events=events,
+        )
+
+    async def _broadcast_all(self, events: list[dict[str, Any]] | None = None) -> None:
+        raw = self._current_raw()
+        ready = self._is_ready()
+        for sid, sess in list(self.seats.items()):
+            if sess.ws is None:
+                continue
+            try:
+                await sess.ws.send(
+                    json.dumps(
+                        _build_frame(raw, self.frame_id, seat_id=sid, ready=ready, spectator=False, events=events),
+                        ensure_ascii=False,
+                    )
+                )
+            except Exception:
+                pass
+        for ws, view in list(self.spectators.items()):
+            try:
+                await ws.send(
+                    json.dumps(
+                        _build_frame(
+                            raw,
+                            self.frame_id,
+                            ready=ready,
+                            spectator=True,
+                            spectator_view=view,
+                            events=events,
+                        ),
+                        ensure_ascii=False,
+                    )
+                )
+            except Exception:
+                self.spectators.pop(ws, None)
+
+    async def handle_ws(self, ws: Any) -> None:
+        is_spectator = False
+        spec_view = "public"
+        assigned_seat: SeatSession | None = None
+
+        try:
+            first_raw = await ws.recv()
+            first = json.loads(first_raw)
+        except Exception:
+            return
+
+        if not isinstance(first, dict):
+            await ws.send(json.dumps({"type": "error", "error": "invalid_handshake"}))
+            return
+
+        mtype = first.get("type")
+        proto = first.get("protocol")
+        if not _is_v0_version(proto):
+            await ws.send(
+                json.dumps(
+                    {"type": "error", "error": "unsupported_protocol", "detail": f"Unsupported protocol: {proto!r}"}
+                )
+            )
+            return
+
+        if mtype == "spectate":
+            is_spectator = True
+            req_view = first.get("spectator_view")
+            spec_view = req_view if req_view in ("public", "omniscient") else "public"
+            self.spectators[ws] = spec_view
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "spectating",
+                        "protocol": PROTOCOL_VERSION,
+                        "spectator_view": spec_view,
+                    }
+                )
+            )
+            await ws.send(
+                json.dumps(
+                    _build_frame(
+                        self._current_raw(),
+                        self.frame_id,
+                        ready=self._is_ready(),
+                        spectator=True,
+                        spectator_view=spec_view,
+                    ),
+                    ensure_ascii=False,
+                )
+            )
+        elif mtype == "join":
+            req_tok = first.get("seat_token")
+            name = str(first.get("name") or "Agent")[:64]
+
+            if req_tok and req_tok in self.token_to_seat:
+                sid = self.token_to_seat[req_tok]
+                existing = self.seats[sid]
+                old_ws = existing.ws
+                existing.ws = ws
+                existing.name = name
+                assigned_seat = existing
+                if old_ws is not None and old_ws is not ws:
+                    try:
+                        await old_ws.close(code=4001, reason="reconnected")
+                    except Exception:
+                        pass
+                rules = RULES_SUMMARY_BARTENDER if sid == SEAT_BARTENDER else RULES_SUMMARY_PLAYER
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "joined",
+                            "protocol": PROTOCOL_VERSION,
+                            "seat_id": sid,
+                            "seat_token": existing.seat_token,
+                            "rules_summary": rules,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                await ws.send(json.dumps(self._frame_for_seat(sid), ensure_ascii=False))
+            else:
+                next_sid = next((s for s in self.seat_order if s not in self.seats), None)
+                if next_sid is None:
+                    if self.num_players == 1:
+                        # Single-player convenience: reclaim player_1 on fresh join.
+                        old = self.seats[SEAT_PLAYER]
+                        old_ws = old.ws
+                        self.token_to_seat.pop(old.seat_token, None)
+                        next_sid = SEAT_PLAYER
+                        if old_ws is not None and old_ws is not ws:
+                            try:
+                                await old_ws.close(code=4002, reason="reclaimed")
+                            except Exception:
+                                pass
+                    else:
+                        await ws.send(json.dumps({"type": "error", "error": "room_full"}))
+                        return
+
+                tok = f"tok_{secrets.token_hex(12)}"
+                sess = SeatSession(seat_id=next_sid, seat_token=tok, ws=ws, name=name)
+                self.seats[next_sid] = sess
+                self.token_to_seat[tok] = next_sid
+                assigned_seat = sess
+
+                rules = RULES_SUMMARY_BARTENDER if next_sid == SEAT_BARTENDER else RULES_SUMMARY_PLAYER
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "joined",
+                            "protocol": PROTOCOL_VERSION,
+                            "seat_id": next_sid,
+                            "seat_token": tok,
+                            "rules_summary": rules,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                if self._is_ready() and self.num_players > 1:
+                    await self._broadcast_all()
+                else:
+                    await ws.send(json.dumps(self._frame_for_seat(next_sid), ensure_ascii=False))
+        else:
+            await ws.send(json.dumps({"type": "error", "error": "invalid_handshake"}))
+            return
+
+        try:
+            async for raw_msg in ws:
+                try:
+                    msg = json.loads(raw_msg)
+                except json.JSONDecodeError:
+                    await ws.send(json.dumps({"type": "error", "error": "invalid_json"}))
+                    continue
+
+                if not isinstance(msg, dict):
+                    await ws.send(json.dumps({"type": "error", "error": "invalid_message"}))
+                    continue
+
+                t = msg.get("type")
+                if is_spectator:
+                    await ws.send(json.dumps({"type": "error", "error": "spectator_read_only"}))
+                    continue
+
+                assert assigned_seat is not None
+                if t == "get_state":
+                    if msg.get("seat_token") != assigned_seat.seat_token:
+                        await ws.send(json.dumps({"type": "error", "error": "seat_invalid"}))
+                        continue
+                    await ws.send(json.dumps(self._frame_for_seat(assigned_seat.seat_id), ensure_ascii=False))
+                    continue
+
+                if t != "semantic_action":
+                    await ws.send(json.dumps({"type": "error", "error": "unknown_message"}))
+                    continue
+
+                async with self._action_lock:
+                    aid = str(msg.get("action_id") or "")
+                    if aid and aid in self.ack_cache:
+                        dup = dict(self.ack_cache[aid])
+                        dup["duplicate"] = True
+                        await ws.send(json.dumps(dup, ensure_ascii=False))
+                        continue
+
+                    if msg.get("seat_token") != assigned_seat.seat_token:
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "action_ack",
+                                    "action_id": aid,
+                                    "ok": False,
+                                    "error": "seat_invalid",
+                                    "detail": "Invalid seat_token",
+                                }
+                            )
+                        )
+                        continue
+
+                    if msg.get("frame_id") != self.frame_id:
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "action_ack",
+                                    "action_id": aid,
+                                    "ok": False,
+                                    "error": "stale_frame",
+                                    "detail": f"Expected frame_id {self.frame_id}, got {msg.get('frame_id')}",
+                                }
+                            )
+                        )
+                        continue
+
+                    raw_state = self._current_raw() or {}
+                    active_seat = str(raw_state.get("active_seat") or SEAT_PLAYER)
+                    if not self._is_ready() or assigned_seat.seat_id != active_seat:
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "action_ack",
+                                    "action_id": aid,
+                                    "ok": False,
+                                    "error": "not_your_turn",
+                                    "detail": f"Active seat is {active_seat}",
+                                }
+                            )
+                        )
+                        continue
+
+                    avail = _build_available_actions(raw_state, assigned_seat.seat_id)
+                    act_name = msg.get("action")
+                    act_params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+                    spec = next((a for a in avail if a["action"] == act_name), None)
+                    if spec is None:
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "action_ack",
+                                    "action_id": aid,
+                                    "ok": False,
+                                    "error": "illegal_action",
+                                    "detail": f"Action {act_name!r} not in current available_actions",
+                                }
+                            )
+                        )
+                        continue
+
+                    valid_p, p_err = _validate_action_params(spec, act_params)
+                    if not valid_p:
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "action_ack",
+                                    "action_id": aid,
+                                    "ok": False,
+                                    "error": "invalid_params",
+                                    "detail": p_err,
+                                }
+                            )
+                        )
+                        continue
+
+                    # Translate high-level semantic params to Lua bridge IPC params.
+                    ipc_action = str(act_name)
+                    ipc_params = dict(act_params)
+                    if ipc_action == "search_interact":
+                        spot = str(act_params.get("spot") or "")
+                        pid = SEARCH_POINT_IDS.get(spot)
+                        if pid is None and spot.startswith("Spot_") and spot[5:].isdigit():
+                            pid = int(spot[5:])
+                        if pid is None:
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "action_ack",
+                                        "action_id": aid,
+                                        "ok": False,
+                                        "error": "invalid_params",
+                                        "detail": f"Unknown spot name {spot!r}",
+                                    }
+                                )
+                            )
+                            continue
+                        ipc_params = {"point_id": pid}
+
+                    ok, err_code, detail = await self.backend.send_command(ipc_action, ipc_params)
+                    if not ok:
+                        ack = {
+                            "type": "action_ack",
+                            "action_id": aid,
+                            "ok": False,
+                            "error": err_code or "illegal_action",
+                            "detail": detail,
+                        }
+                        if aid:
+                            self.ack_cache[aid] = ack
+                        await ws.send(json.dumps(ack, ensure_ascii=False))
+                        continue
+
+                    ack = {"type": "action_ack", "action_id": aid, "ok": True}
+                    if aid:
+                        self.ack_cache[aid] = ack
+                    await ws.send(json.dumps(ack, ensure_ascii=False))
+
+                    self.frame_id += 1
+                    await self._broadcast_all()
+        except websockets.ConnectionClosed:
+            pass
+        finally:
+            if is_spectator:
+                self.spectators.pop(ws, None)
+            elif assigned_seat is not None and assigned_seat.ws is ws:
+                assigned_seat.ws = None
+
+
+async def _serve(host: str, port: int, ipc_dir: Path, mock: bool, players: int, scenario: str) -> None:
+    backend: FileIPCBackend | MockStateBackend = (
+        MockStateBackend(players=players, scenario=scenario) if mock else FileIPCBackend(ipc_dir)
+    )
+    gj = PukeyGameJackServer(backend, players=players)
+    mode_label = f"MOCK({scenario})" if mock else f"IPC({ipc_dir})"
+    logger.info(
+        "Starting GameJack v0.2 server for PUKEY GODDESS SHOT TRICK on ws://%s:%d [players=%d, %s]",
+        host,
+        port,
+        players,
+        mode_label,
+    )
+    async with websockets.serve(gj.handle_ws, host, port):
+        await asyncio.Future()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="GameJack v0.2 Server for PUKEY GODDESS SHOT TRICK")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8767, help="Bind port (default: 8767)")
+    parser.add_argument("--ipc-dir", type=Path, default=DEFAULT_IPC_DIR, help="Path to GameJackBridge/ipc/")
+    parser.add_argument("--players", type=int, choices=[1, 2], default=1, help="Seat count (1=human, 2=human+demon)")
+    parser.add_argument("--mock", action="store_true", help="Run with offline mock state")
+    parser.add_argument("--scenario", choices=["duel", "search"], default="duel", help="Mock scenario")
+    args = parser.parse_args()
+    try:
+        asyncio.run(_serve(args.host, args.port, args.ipc_dir, args.mock, args.players, args.scenario))
+    except KeyboardInterrupt:
+        logger.info("Shutting down.")
+
+
+if __name__ == "__main__":
+    main()
