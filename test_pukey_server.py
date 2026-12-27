@@ -13,16 +13,23 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator
 
-import websockets
-
 ROOT = Path(__file__).resolve().parent
 GJ_ROOT = ROOT.parent / "gamejack-protocol"
-for p in (ROOT, GJ_ROOT):
-    if str(p) not in sys.path:
+VENV_SITE = GJ_ROOT / ".venv" / "Lib" / "site-packages"
+for p in (ROOT, GJ_ROOT, VENV_SITE):
+    if p.exists() and str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
+import websockets
+
 from conformance.check_server import run_checks
-from pukey_gj_server import MockStateBackend, PukeyGameJackServer, _build_available_actions
+from pukey_gj_server import (
+    MockStateBackend,
+    PukeyGameJackServer,
+    _build_available_actions,
+    _build_frame,
+    _diff_state_events,
+)
 
 
 @asynccontextmanager
@@ -143,6 +150,7 @@ async def test_3_search_mode_hotspots_and_anti_spoiler() -> None:
                 assert f3["world"]["search"]["remaining_searches"] == 2
                 gramo = next(s for s in f3["world"]["search"]["spots"] if s["spot"] == "Gramophone")
                 assert gramo["interacted"] is True and gramo["can_interact"] is False
+                assert gramo["name_zh"] == "留声机"
 
     print("[PASS] 3. 3D 探索房间 (search_mode) 地点抽象、防剧透与交互验证通过")
 
@@ -264,6 +272,103 @@ def test_5_ui_widget_modes_and_back_actions() -> None:
     print(f"[PASS] 5. 全量 UI 控件模式与返回动作测试 ({len(cases) + 2}/{len(cases) + 2} 种界面通过)")
 
 
+async def test_6_waiting_race_diff_events_and_stale_dialogue() -> None:
+    # 1) duel_waiting / idle exposes `wait` action.
+    for m in ("duel_waiting", "idle"):
+        acts = _build_available_actions({"mode": m, "active_seat": "player_1"}, "player_1")
+        assert [a["action"] for a in acts] == ["wait"], f"{m} should expose wait, got {acts}"
+
+    # 2) Stale dialogue text/visible is cleared outside dialogue/comic_event.
+    stale_frame = _build_frame(
+        {
+            "mode": "select_glass",
+            "active_seat": "player_1",
+            "in_main_game": True,
+            "dialogue": {"visible": True, "waiting_for_next": False, "text": "残留旧台词"},
+        },
+        frame_id=10,
+    )
+    assert stale_frame["world"]["dialogue"] == {"visible": False, "waiting_for_next": False, "text": ""}
+
+    # 3) Diff events cover coins, alcohol_max change, and exact-max bust.
+    prev = {
+        "mode": "select_glass",
+        "round": 1,
+        "coins": 116,
+        "player": {"alcohol": 1, "alcohol_max": 15, "busted": False},
+        "bartender": {"alcohol": 1, "alcohol_max": 13, "busted": False},
+    }
+    curr = {
+        "mode": "search_mode",
+        "round": 1,
+        "coins": 132,
+        "player": {"alcohol": 2, "alcohol_max": 15, "busted": False},
+        "bartender": {"alcohol": 6, "alcohol_max": 6, "busted": True},
+        "search": {"remaining_searches": 1, "max_searches": 1},
+    }
+    ev_texts = "\n".join(e["text"] for e in _diff_state_events(prev, curr, "player_1"))
+    assert "116 → 132（+16）" in ev_texts, ev_texts
+    assert "上限变化：13 → 6" in ev_texts, ev_texts
+    assert "触发 Bust（6/6）（达到上限即爆）" in ev_texts, ev_texts
+    assert "进入酒吧探索模式" in ev_texts, ev_texts
+
+    # 4) dialogue_next race absorption & wait action over live WS.
+    backend = MockStateBackend(players=1, scenario="duel")
+    backend.mode = "dialogue"
+    gj = PukeyGameJackServer(backend, players=1)
+    server = await websockets.serve(gj.handle_ws, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        async with websockets.connect(f"ws://127.0.0.1:{port}", proxy=None) as ws:
+            await ws.send(json.dumps({"type": "join", "protocol": "0.2", "name": "RaceTester"}))
+            joined = json.loads(await ws.recv())
+            tok = joined["seat_token"]
+            f0 = json.loads(await ws.recv())
+            assert f0["world"]["mode"] == "dialogue"
+
+            # Backend advances to duel_waiting BEFORE dialogue_next arrives.
+            backend.mode = "duel_waiting"
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "semantic_action",
+                        "seat_token": tok,
+                        "action_id": "race_dlg_1",
+                        "frame_id": f0["frame_id"],
+                        "action": "dialogue_next",
+                        "params": {},
+                    }
+                )
+            )
+            ack1 = json.loads(await ws.recv())
+            assert ack1["ok"] is True, f"dialogue_next race should be absorbed: {ack1}"
+            f1 = json.loads(await ws.recv())
+            assert f1["world"]["mode"] == "duel_waiting"
+            assert [a["action"] for a in f1["available_actions"]] == ["wait"]
+
+            # Calling `wait` succeeds and returns refreshed frame.
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "semantic_action",
+                        "seat_token": tok,
+                        "action_id": "wait_1",
+                        "frame_id": f1["frame_id"],
+                        "action": "wait",
+                        "params": {},
+                    }
+                )
+            )
+            ack2 = json.loads(await ws.recv())
+            assert ack2["ok"] is True, f"wait action failed: {ack2}"
+            _f2 = json.loads(await ws.recv())
+    finally:
+        server.close()
+        await server.wait_closed()
+
+    print("[PASS] 6. 第三轮回归：duel_waiting wait 动作、对话残留清理、差分事件与 dialogue_next 竞态吸收通过")
+
+
 async def main() -> None:
     print("PUKEY GODDESS SHOT TRICK — GameJack v0.2 Offline Test Suite")
     print("=" * 72)
@@ -272,8 +377,9 @@ async def main() -> None:
     await test_3_search_mode_hotspots_and_anti_spoiler()
     await test_4_dual_seat_isolation_and_conformance()
     test_5_ui_widget_modes_and_back_actions()
+    await test_6_waiting_race_diff_events_and_stale_dialogue()
     print("=" * 72)
-    print("ALL 5/5 OFFLINE TEST SUITES PASSED!")
+    print("ALL 6/6 OFFLINE TEST SUITES PASSED!")
 
 
 if __name__ == "__main__":

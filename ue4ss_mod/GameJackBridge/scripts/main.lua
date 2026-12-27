@@ -1073,9 +1073,9 @@ local function build_snapshot()
             spots = search_spots,
         }),
         dialogue = json.object({
-            visible = dialogue_visible,
-            waiting_for_next = has_active_dialogue_cmd or (#debug_chobi_cmds == 0 and dialogue_waiting),
-            text = dialogue_text,
+            visible = (mode == "dialogue" or mode == "comic_event" or has_active_dialogue_cmd) and dialogue_visible,
+            waiting_for_next = (mode == "dialogue" or mode == "comic_event" or has_active_dialogue_cmd) and (has_active_dialogue_cmd or (#debug_chobi_cmds == 0 and dialogue_waiting)),
+            text = ((mode == "dialogue" or mode == "comic_event" or has_active_dialogue_cmd) and dialogue_visible) and dialogue_text or "",
         }),
         ui = ui_info,
         selection_enabled = is_valid(sel_sub) and (select(1, safe_call(sel_sub, "IsSelectionEnabled")) == true) or false,
@@ -1445,10 +1445,20 @@ local function execute_command(cmd)
             end
 
             if not ok then
-                err_msg = "No active dialogue command finished; seen=" .. table.concat(seen_cmds, ",")
-                log("dialogue_next miss: " .. err_msg)
+                -- Race guard: if dialogue already advanced/closed on its own before command arrived, treat as idempotent success.
+                local still_wait, ok_sw = safe_call(dlg_sub, "IsWaitingForNext")
+                if not (ok_sw and still_wait == true) then
+                    ok = true
+                    log("dialogue_next race absorbed (already advanced); seen=" .. table.concat(seen_cmds, ","))
+                else
+                    err_msg = "No active dialogue command finished; seen=" .. table.concat(seen_cmds, ",")
+                    log("dialogue_next miss: " .. err_msg)
+                end
             end
         end
+
+    elseif action == "wait" then
+        ok = true
 
     elseif action == "bartender_select_glass" then
         -- Dual-seat stub for future demon/bartender AI takeover (Phase 3).

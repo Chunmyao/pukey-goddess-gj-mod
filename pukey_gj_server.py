@@ -85,6 +85,43 @@ SEARCH_POINT_NAMES: dict[int, str] = {
 }
 SEARCH_POINT_IDS: dict[str, int] = {name: pid for pid, name in SEARCH_POINT_NAMES.items()}
 
+# Anti-spoiler static localization & area hints for all 33 exploration hotspots.
+SEARCH_POINT_META: dict[int, tuple[str, str, str]] = {
+    1: ("酒吧入口", "酒吧大厅", "查看酒吧入口区域"),
+    2: ("里间门", "酒吧大厅", "调查通往里间的门"),
+    3: ("留声机", "酒吧大厅", "调查留声机"),
+    4: ("留声机旁的箱子", "酒吧大厅", "调查箱子"),
+    5: ("书堆", "酒吧大厅", "翻看书堆"),
+    6: ("墙面镜子", "酒吧大厅", "查看墙上的镜子"),
+    7: ("右侧挂画", "酒吧大厅", "查看右侧挂画"),
+    8: ("左侧挂画", "酒吧大厅", "查看左侧挂画"),
+    9: ("盔甲", "酒吧大厅", "调查盔甲"),
+    10: ("吧台酒架", "酒吧大厅", "调查吧台酒架"),
+    11: ("法姆的钱包", "法姆房间", "调查钱包"),
+    12: ("洗手间镜子", "洗手间", "查看洗手间镜子"),
+    13: ("高脚凳", "酒吧大厅", "调查高脚凳"),
+    14: ("通往洗手间的门", "酒吧大厅", "前往洗手间"),
+    15: ("返回吧台的门", "区域切换", "返回吧台"),
+    16: ("关键物品点 1", "探索点", "调查特殊物件"),
+    17: ("关键物品点 2", "探索点", "调查特殊物件"),
+    18: ("特殊调查点", "探索点", "调查特殊点位"),
+    19: ("洗手间挂画", "洗手间", "查看挂画"),
+    20: ("吧台桌旁的兔子", "酒吧大厅", "与兔子交谈"),
+    21: ("箱子旁的兔子", "酒吧大厅", "与兔子交谈"),
+    22: ("法姆房门侧的兔子", "酒吧大厅", "与兔子交谈"),
+    23: ("法姆桌下的兔子", "法姆房间", "与兔子交谈"),
+    24: ("洗手间的兔子", "洗手间", "与兔子交谈"),
+    25: ("宝箱旁的兔子", "探索点", "与兔子交谈"),
+    26: ("法姆房间内侧门", "法姆房间", "离开法姆房间"),
+    27: ("法姆房间的文件", "法姆房间", "查看文件"),
+    28: ("法姆房椅子上的兔子", "法姆房间", "与兔子交谈"),
+    29: ("法姆房间的便签", "法姆房间", "查看便签"),
+    30: ("盔甲凳子旁的兔子", "酒吧大厅", "与兔子交谈"),
+    31: ("吧台挂画", "酒吧大厅", "查看吧台挂画"),
+    32: ("法姆房挂画", "法姆房间", "查看挂画"),
+    33: ("洗手间门侧挂画", "洗手间", "查看挂画"),
+}
+
 FORBIDDEN_KEYS = {
     "seed",
     "thought",
@@ -427,6 +464,13 @@ def _spot_name(point_id: int) -> str:
     return SEARCH_POINT_NAMES.get(point_id, f"Spot_{point_id}")
 
 
+def _spot_meta(point_id: int, inside_fam_room: bool = False) -> tuple[str, str, str]:
+    name_zh, area_zh, hint_zh = SEARCH_POINT_META.get(point_id, (_spot_name(point_id), "探索点", "调查该地点"))
+    if inside_fam_room:
+        area_zh = "法姆房间"
+    return name_zh, area_zh, hint_zh
+
+
 UI_MODES = {
     "boot_notice",
     "language_select",
@@ -547,11 +591,15 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
             if isinstance(sp, dict) and isinstance(sp.get("point_id"), int) and sp.get("can_interact")
         ]
         if available_spots:
-            desc_items = ", ".join(
-                f"{_spot_name(int(sp['point_id']))}({sp.get('label') or '调查'})"
-                for sp in spots_raw
-                if isinstance(sp, dict) and isinstance(sp.get("point_id"), int) and sp.get("can_interact")
-            )
+            desc_parts = []
+            for sp in spots_raw:
+                if isinstance(sp, dict) and isinstance(sp.get("point_id"), int) and sp.get("can_interact"):
+                    pid = int(sp["point_id"])
+                    sname = _spot_name(pid)
+                    name_zh, _area_zh, hint_zh = _spot_meta(pid, bool(sp.get("inside_fam_room")))
+                    act_lbl = sp.get("label") or hint_zh
+                    desc_parts.append(f"{sname}[{name_zh}]({act_lbl})")
+            desc_items = ", ".join(desc_parts)
             actions.append(
                 {
                     "action": "search_interact",
@@ -657,6 +705,17 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
         )
         return actions
 
+    if mode in ("duel_waiting", "idle"):
+        actions.append(
+            {
+                "action": "wait",
+                "label": "等待动画/结算",
+                "desc": "当前正在播放动画或对手行动，阻塞等待至下一个可交互状态",
+                "params": {},
+            }
+        )
+        return actions
+
     return actions
 
 
@@ -747,14 +806,19 @@ def _build_frame(
             continue
         pid = int(sp["point_id"])
         sname = _spot_name(pid)
+        inside_fam = bool(sp.get("inside_fam_room"))
+        name_zh, area_zh, hint_zh = _spot_meta(pid, inside_fam)
         search_spots_pub.append(
             {
                 "spot": sname,
+                "name_zh": name_zh,
+                "area": area_zh,
+                "hint": hint_zh,
                 "point_id": pid,
-                "label": sp.get("label") or sname,
+                "label": sp.get("label") or hint_zh,
                 "interacted": bool(sp.get("interacted")),
                 "can_interact": bool(sp.get("can_interact")),
-                "inside_fam_room": bool(sp.get("inside_fam_room")),
+                "inside_fam_room": inside_fam,
                 "focused": bool(sp.get("focused")),
             }
         )
@@ -827,17 +891,22 @@ def _build_frame(
             "max_searches": int(search_raw.get("max_searches") or 0),
             "spots": search_spots_pub,
         },
-        "dialogue": raw.get("dialogue") or {"visible": False, "waiting_for_next": False, "text": ""},
+        "dialogue": (
+            raw.get("dialogue")
+            if (mode in ("dialogue", "comic_event") and isinstance(raw.get("dialogue"), dict))
+            else {"visible": False, "waiting_for_next": False, "text": ""}
+        ),
         "ui": raw.get("ui") if not is_bartender else None,
     }
 
     actions: list[dict[str, Any]] = [] if spectator else _build_available_actions(raw, seat_id)
 
     if mode == "search_mode":
-        open_spots = [s["spot"] for s in search_spots_pub if s["can_interact"]]
+        open_spots = [f"{s['spot']}({s['name_zh']})" for s in search_spots_pub if s["can_interact"]]
         summary = (
             f"[search_mode] 剩余调查 {world['search']['remaining_searches']}/{world['search']['max_searches']} | "
-            f"可去地点: {', '.join(open_spots) or '无'}"
+            f"可去地点({len(open_spots)}): {', '.join(open_spots[:8]) or '无'}"
+            + (f" 等{len(open_spots)}处" if len(open_spots) > 8 else "")
         )
     elif in_main:
         g_desc = " ".join(
@@ -972,11 +1041,88 @@ def _state_fingerprint(raw: dict[str, Any] | None) -> str:
         "hand": raw.get("hand"),
         "discard_mode": bool(raw.get("discard_mode")),
         "ui": raw.get("ui"),
-        "dialogue": raw.get("dialogue"),
+        "dialogue": raw.get("dialogue") if raw.get("mode") in ("dialogue", "comic_event") else None,
         "search_remaining": search_raw.get("remaining_searches"),
         "search_spots": spots_sig,
     }
     return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+
+def _diff_state_events(
+    prev_raw: dict[str, Any] | None,
+    curr_raw: dict[str, Any] | None,
+    seat_id: str = SEAT_PLAYER,
+) -> list[dict[str, Any]]:
+    """Generate explicit semantic events for coins, alcohol, max-limit, bust, and phase transitions."""
+    if not isinstance(prev_raw, dict) or not isinstance(curr_raw, dict):
+        return []
+    out: list[dict[str, Any]] = []
+    is_bartender = seat_id == SEAT_BARTENDER
+
+    p_prev = prev_raw.get("player") if isinstance(prev_raw.get("player"), dict) else {}
+    p_curr = curr_raw.get("player") if isinstance(curr_raw.get("player"), dict) else {}
+    b_prev = prev_raw.get("bartender") if isinstance(prev_raw.get("bartender"), dict) else {}
+    b_curr = curr_raw.get("bartender") if isinstance(curr_raw.get("bartender"), dict) else {}
+
+    self_label = "对手 Player" if is_bartender else "你"
+    opp_label = "你 (Femme Soule)" if is_bartender else "对手 Femme Soule"
+    for label, prev_d, curr_d in ((self_label, p_prev, p_curr), (opp_label, b_prev, b_curr)):
+        a0, a1 = prev_d.get("alcohol"), curr_d.get("alcohol")
+        m0, m1 = prev_d.get("alcohol_max"), curr_d.get("alcohol_max")
+        if isinstance(m0, int) and isinstance(m1, int) and m0 > 0 and m1 > 0 and m0 != m1:
+            out.append(
+                {
+                    "urgency": "normal",
+                    "trust": "system",
+                    "text": f"{label} 酒精度上限变化：{m0} → {m1}",
+                }
+            )
+        if isinstance(a0, int) and isinstance(a1, int) and a0 != a1:
+            max_txt = f"/{m1}" if isinstance(m1, int) and m1 > 0 else ""
+            out.append(
+                {
+                    "urgency": "normal",
+                    "trust": "system",
+                    "text": f"{label} 酒精度变化：{a0} → {a1}{max_txt}（{a1 - a0:+d}）",
+                }
+            )
+        prev_busted = bool(prev_d.get("busted"))
+        curr_busted = bool(curr_d.get("busted"))
+        if not prev_busted and curr_busted:
+            eq_hint = "（达到上限即爆）" if (isinstance(a1, int) and isinstance(m1, int) and a1 == m1) else ""
+            out.append(
+                {
+                    "urgency": "interrupt",
+                    "trust": "system",
+                    "text": f"{label} 触发 Bust（{a1}/{m1}）{eq_hint}！",
+                }
+            )
+
+    c0, c1 = prev_raw.get("coins"), curr_raw.get("coins")
+    if isinstance(c0, int) and isinstance(c1, int) and c0 != c1:
+        out.append(
+            {
+                "urgency": "normal",
+                "trust": "system",
+                "text": f"金币变化：{c0} → {c1}（{c1 - c0:+d}）",
+            }
+        )
+
+    r0, r1 = prev_raw.get("round"), curr_raw.get("round")
+    if isinstance(r0, int) and isinstance(r1, int) and r1 > r0:
+        out.append({"urgency": "normal", "trust": "system", "text": f"进入第 {r1} 局"})
+
+    m_prev, m_curr = str(prev_raw.get("mode") or ""), str(curr_raw.get("mode") or "")
+    if m_prev != "search_mode" and m_curr == "search_mode":
+        srch = curr_raw.get("search") if isinstance(curr_raw.get("search"), dict) else {}
+        out.append(
+            {
+                "urgency": "normal",
+                "trust": "system",
+                "text": f"进入酒吧探索模式（剩余调查 {srch.get('remaining_searches', 0)}/{srch.get('max_searches', 0)}）",
+            }
+        )
+    return out
 
 
 class PukeyGameJackServer:
@@ -995,6 +1141,8 @@ class PukeyGameJackServer:
         self.ack_cache: dict[str, dict[str, Any]] = {}
         self._action_lock = asyncio.Lock()
         self._last_fp = ""
+        self._prev_raw: dict[str, Any] | None = None
+        self._last_broadcast_mode = ""
 
     async def watch_ipc_loop(self, interval: float = 0.25) -> None:
         """Broadcast a fresh semantic_frame whenever live game IPC state meaningfully changes."""
@@ -1017,8 +1165,14 @@ class PukeyGameJackServer:
         return self.backend.read_state()
 
     def _frame_for_seat(self, seat_id: str, events: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        raw = self._current_raw()
+        if isinstance(raw, dict):
+            if self._prev_raw is None:
+                self._prev_raw = raw
+            self._last_broadcast_mode = str(raw.get("mode") or "")
+            self._last_fp = _state_fingerprint(raw)
         return _build_frame(
-            self._current_raw(),
+            raw,
             self.frame_id,
             seat_id=seat_id,
             ready=self._is_ready(),
@@ -1028,19 +1182,33 @@ class PukeyGameJackServer:
 
     async def _broadcast_all(self, events: list[dict[str, Any]] | None = None) -> None:
         raw = self._current_raw()
+        prev_raw = self._prev_raw
         ready = self._is_ready()
         for sid, sess in list(self.seats.items()):
             if sess.ws is None:
                 continue
+            seat_events = _diff_state_events(prev_raw, raw, sid)
+            if events:
+                seat_events = list(events) + seat_events
             try:
                 await sess.ws.send(
                     json.dumps(
-                        _build_frame(raw, self.frame_id, seat_id=sid, ready=ready, spectator=False, events=events),
+                        _build_frame(
+                            raw,
+                            self.frame_id,
+                            seat_id=sid,
+                            ready=ready,
+                            spectator=False,
+                            events=seat_events or None,
+                        ),
                         ensure_ascii=False,
                     )
                 )
             except Exception:
                 pass
+        spec_events = _diff_state_events(prev_raw, raw, SEAT_PLAYER)
+        if events:
+            spec_events = list(events) + spec_events
         for ws, view in list(self.spectators.items()):
             try:
                 await ws.send(
@@ -1051,13 +1219,17 @@ class PukeyGameJackServer:
                             ready=ready,
                             spectator=True,
                             spectator_view=view,
-                            events=events,
+                            events=spec_events or None,
                         ),
                         ensure_ascii=False,
                     )
                 )
             except Exception:
                 self.spectators.pop(ws, None)
+        if isinstance(raw, dict):
+            self._prev_raw = raw
+            self._last_broadcast_mode = str(raw.get("mode") or "")
+            self._last_fp = _state_fingerprint(raw)
 
     async def handle_ws(self, ws: Any) -> None:
         is_spectator = False
@@ -1271,6 +1443,21 @@ class PukeyGameJackServer:
                     act_params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
                     spec = next((a for a in avail if a["action"] == act_name), None)
                     if spec is None:
+                        curr_mode = str(raw_state.get("mode") or "")
+                        if (
+                            act_name == "dialogue_next"
+                            and self._last_broadcast_mode in ("dialogue", "comic_event")
+                            and curr_mode not in ("dialogue", "comic_event")
+                        ):
+                            ack = {"type": "action_ack", "action_id": aid, "ok": True}
+                            if aid:
+                                self.ack_cache[aid] = ack
+                            await ws.send(json.dumps(ack, ensure_ascii=False))
+                            self.frame_id += 1
+                            await self._broadcast_all(
+                                events=[{"urgency": "normal", "trust": "system", "text": f"对话已自动推进至 {curr_mode}"}]
+                            )
+                            continue
                         await ws.send(
                             json.dumps(
                                 {
@@ -1302,6 +1489,29 @@ class PukeyGameJackServer:
                     # Translate high-level semantic params to Lua bridge IPC params.
                     ipc_action = str(act_name)
                     ipc_params = dict(act_params)
+                    if ipc_action == "wait":
+                        start_fp = _state_fingerprint(raw_state)
+                        max_wait = 0.05 if isinstance(self.backend, MockStateBackend) else 4.0
+                        loop = asyncio.get_running_loop()
+                        deadline = loop.time() + max_wait
+                        while loop.time() < deadline:
+                            await asyncio.sleep(0.15)
+                            latest = self._current_raw()
+                            if not isinstance(latest, dict):
+                                continue
+                            if (
+                                _state_fingerprint(latest) != start_fp
+                                or str(latest.get("mode") or "") not in ("duel_waiting", "idle")
+                            ):
+                                break
+                        ack = {"type": "action_ack", "action_id": aid, "ok": True}
+                        if aid:
+                            self.ack_cache[aid] = ack
+                        await ws.send(json.dumps(ack, ensure_ascii=False))
+                        self.frame_id += 1
+                        await self._broadcast_all()
+                        continue
+
                     if ipc_action == "search_interact":
                         spot = str(act_params.get("spot") or "")
                         pid = SEARCH_POINT_IDS.get(spot)
@@ -1323,6 +1533,10 @@ class PukeyGameJackServer:
                         ipc_params = {"point_id": pid}
 
                     ok, err_code, detail = await self.backend.send_command(ipc_action, ipc_params)
+                    if not ok and ipc_action == "dialogue_next":
+                        after_raw = self._current_raw() or {}
+                        if str(after_raw.get("mode") or "") not in ("dialogue", "comic_event"):
+                            ok = True
                     if not ok:
                         ack = {
                             "type": "action_ack",
