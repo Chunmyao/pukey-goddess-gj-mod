@@ -277,7 +277,7 @@ def test_5_ui_widget_modes_and_back_actions() -> None:
     lua_src = (ROOT / "ue4ss_mod" / "GameJackBridge" / "scripts" / "main.lua").read_text(encoding="utf-8")
     m_block = re.search(r"local priority = \{(.*?)\n\s*\}", lua_src, re.S)
     assert m_block, "detect_top_ui priority table not found in main.lua"
-    lua_kinds = set(re.findall(r'\{\s*"[^"]+"\s*,\s*"([^"]+)"', m_block.group(1)))
+    lua_kinds = set(re.findall(r'^\s*\{\s*"[^"]+"\s*,\s*"([^"]+)"', m_block.group(1), re.M))
     missing_in_py = lua_kinds - UI_MODES
     assert not missing_in_py, f"main.lua widget kinds missing from pukey_gj_server.UI_MODES: {missing_in_py}"
     print(
@@ -383,6 +383,124 @@ async def test_6_waiting_race_diff_events_and_stale_dialogue() -> None:
     print("[PASS] 6. 第三轮回归：duel_waiting wait 动作、对话残留清理、差分事件与 dialogue_next 竞态吸收通过")
 
 
+async def test_7_strict_isolation_and_canary_guards() -> None:
+    """Verify canary secrets, UE5 class_name stripping, prefix filtering, and --strict-isolation downgrade."""
+    canary_raw = {
+        "mode": "game_menu",
+        "in_main_game": False,
+        "seed": "CANARY_SEED_999",
+        "thought": "CANARY_THOUGHT_888",
+        "debug_extra": "CANARY_DEBUG_777",
+        "_internal_trace": "CANARY_INTERNAL_666",
+        "omniscient_extra": "CANARY_OMNI_555",
+        "ui": {
+            "kind": "game_menu",
+            "class_name": "WBP_CANARY_WIDGET_CLASS",
+            "text": "Menu",
+            "debug_widget_id": "CANARY_WDBG_444",
+            "buttons": [
+                {"index": 0, "label": "Back", "class_name": "WBP_CANARY_BTN_CLASS"},
+                {"index": 1, "label": "Quit", "class_name": "WBP_CANARY_BTN_CLASS_2"},
+            ],
+        },
+        "glasses": [
+            {
+                "slot": "left",
+                "present": True,
+                "selected_by": "none",
+                "opened_to_player": False,
+                "known_to_bartender": True,
+                "multiplier": 1.0,
+                "visible_drink": None,
+                "bartender_drink": {"id": 99, "name": "CANARY_BARTENDER_DRINK", "alcohol": 5},
+                "omniscient_drink": {"id": 99, "name": "CANARY_OMNI_DRINK", "alcohol": 5},
+            }
+        ],
+        "search": {
+            "active": True,
+            "is_lose": False,
+            "remaining_searches": 2,
+            "max_searches": 3,
+            "spots": [
+                {
+                    "point_id": 11,
+                    "label": "Inspect",
+                    "interacted": False,
+                    "can_interact": True,
+                    "inside_fam_room": True,
+                    "focused": False,
+                    "omniscient_soul_id": "CANARY_SOUL_SECRET",
+                }
+            ],
+        },
+    }
+
+    canaries = [
+        "CANARY_SEED_999",
+        "CANARY_THOUGHT_888",
+        "CANARY_DEBUG_777",
+        "CANARY_INTERNAL_666",
+        "CANARY_OMNI_555",
+        "CANARY_WDBG_444",
+        "WBP_CANARY_WIDGET_CLASS",
+        "WBP_CANARY_BTN_CLASS",
+        "CANARY_OMNI_DRINK",
+        "CANARY_SOUL_SECRET",
+    ]
+
+    for seat_id, is_spec in (("player_1", False), ("player_2", False), ("player_1", True)):
+        f = _build_frame(
+            canary_raw,
+            frame_id=1,
+            seat_id=seat_id,
+            ready=True,
+            spectator=is_spec,
+            spectator_view="public",
+        )
+        blob = json.dumps(f, ensure_ascii=False)
+        for c in canaries:
+            assert c not in blob, f"Canary leaked to seat={seat_id} spec={is_spec}: {c}"
+        if seat_id == "player_1":
+            assert "CANARY_BARTENDER_DRINK" not in blob, "bartender_drink leaked to player_1/public"
+            ui = f["world"]["ui"]
+            assert ui is not None and "class_name" not in ui
+            assert all("class_name" not in b for b in ui["buttons"])
+            assert "WBP_CANARY_WIDGET_CLASS" not in f["summary_text"]
+
+    # Omniscient spectator still gets god_view when explicitly enabled.
+    f_omni = _build_frame(canary_raw, frame_id=1, ready=True, spectator=True, spectator_view="omniscient")
+    assert "god_view" in f_omni
+    assert f_omni["god_view"]["glasses"][0]["true_drink"]["name"] == "CANARY_OMNI_DRINK"
+    assert f_omni["god_view"]["search_spots"][0]["true_soul_id"] == "CANARY_SOUL_SECRET"
+
+    # Strict isolation mode must downgrade omniscient spectator requests to public.
+    gj = PukeyGameJackServer(MockStateBackend(players=1, scenario="duel"), players=1, allow_omniscient=False)
+    server = await websockets.serve(gj.handle_ws, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    uri = f"ws://127.0.0.1:{port}"
+    try:
+        async with websockets.connect(uri, proxy=None) as ws_p:
+            await ws_p.send(json.dumps({"type": "join", "protocol": "0.2", "name": "StrictP1"}))
+            assert json.loads(await ws_p.recv())["type"] == "joined"
+            _ = json.loads(await ws_p.recv())
+
+            async with websockets.connect(uri, proxy=None) as ws:
+                await ws.send(json.dumps({"type": "spectate", "protocol": "0.2", "spectator_view": "omniscient"}))
+                ack = json.loads(await ws.recv())
+                assert ack["type"] == "spectating" and ack["spectator_view"] == "public", ack
+                frame = json.loads(await ws.recv())
+                assert frame["spectator_view"] == "public"
+                assert "god_view" not in frame
+                assert frame["world"]["glasses"][1]["drink"] is None
+                assert frame["world"]["glasses"][2]["drink"] is None
+                assert "omniscient_drink" not in json.dumps(frame)
+    finally:
+        server.close()
+        await server.wait_closed()
+
+    print("[PASS] 7. 严格隔离与金丝雀防泄漏：前缀过滤、UE5 类名剥离与 --strict-isolation 降级通过")
+
+
 async def main() -> None:
     print("PUKEY GODDESS SHOT TRICK — GameJack v0.2 Offline Test Suite")
     print("=" * 72)
@@ -392,8 +510,9 @@ async def main() -> None:
     await test_4_dual_seat_isolation_and_conformance()
     test_5_ui_widget_modes_and_back_actions()
     await test_6_waiting_race_diff_events_and_stale_dialogue()
+    await test_7_strict_isolation_and_canary_guards()
     print("=" * 72)
-    print("ALL 6/6 OFFLINE TEST SUITES PASSED!")
+    print("ALL 7/7 OFFLINE TEST SUITES PASSED!")
 
 
 if __name__ == "__main__":

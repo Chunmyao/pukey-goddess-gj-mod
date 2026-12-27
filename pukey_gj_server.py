@@ -94,6 +94,7 @@ FORBIDDEN_KEYS = {
     "omniscient_soul_id",
     "bartender_drink",
 }
+FORBIDDEN_KEY_PREFIXES = ("omniscient_", "debug_", "_internal_")
 
 RULES_SUMMARY_PLAYER = (
     "《酒鬼女神的酒诡》(GameJack v0.2) 简明规则（人类玩家位）：\n"
@@ -112,13 +113,38 @@ RULES_SUMMARY_BARTENDER = (
 )
 
 
+def _is_forbidden_key(key: str) -> bool:
+    return key in FORBIDDEN_KEYS or key.startswith(FORBIDDEN_KEY_PREFIXES)
+
+
 def _strip_forbidden_keys(obj: Any) -> Any:
     """Recursively strip any forbidden/internal keys before sending player or public frames."""
     if isinstance(obj, dict):
-        return {k: _strip_forbidden_keys(v) for k, v in obj.items() if k not in FORBIDDEN_KEYS}
+        return {k: _strip_forbidden_keys(v) for k, v in obj.items() if not _is_forbidden_key(str(k))}
     if isinstance(obj, list):
         return [_strip_forbidden_keys(item) for item in obj]
     return obj
+
+
+def _sanitize_ui_for_view(ui_raw: Any, omniscient: bool) -> dict[str, Any] | None:
+    """Strip UE5 internal class_name metadata from world.ui for player and public views."""
+    if not isinstance(ui_raw, dict):
+        return None
+    if omniscient:
+        return ui_raw
+    buttons_out: list[dict[str, Any]] = []
+    for idx, b in enumerate(ui_raw.get("buttons") or []):
+        if not isinstance(b, dict):
+            continue
+        buttons_out.append({
+            "index": b.get("index", idx),
+            "label": str(b.get("label") or ""),
+        })
+    return {
+        "kind": str(ui_raw.get("kind") or ""),
+        "text": str(ui_raw.get("text") or ""),
+        "buttons": buttons_out,
+    }
 
 
 def _is_v0_version(ver: Any) -> bool:
@@ -857,7 +883,7 @@ def _build_frame(
             if (mode in ("dialogue", "comic_event") and isinstance(raw.get("dialogue"), dict))
             else {"visible": False, "waiting_for_next": False, "text": ""}
         ),
-        "ui": raw.get("ui") if not is_bartender else None,
+        "ui": _sanitize_ui_for_view(raw.get("ui"), omniscient=omniscient) if not is_bartender else None,
     }
 
     actions: list[dict[str, Any]] = [] if spectator else _build_available_actions(raw, seat_id)
@@ -897,7 +923,7 @@ def _build_frame(
             )
             summary = f"[hand_choice] 选择: {btn_labels}"
         else:
-            summary = f"[{mode}] {ui_info.get('class_name', 'UI')} | 文本: {ui_info.get('text', '')[:60]} | 按钮数: {btn_cnt}"
+            summary = f"[{mode}] {ui_info.get('kind', 'ui')} | 文本: {ui_info.get('text', '')[:60]} | 按钮数: {btn_cnt}"
     elif (raw.get("dialogue") or {}).get("visible"):
         summary = f"[dialogue] {(raw.get('dialogue') or {}).get('text', '')[:80]}"
     else:
@@ -1091,9 +1117,11 @@ class PukeyGameJackServer:
         self,
         backend: FileIPCBackend | MockStateBackend,
         players: int = 1,
+        allow_omniscient: bool = True,
     ) -> None:
         self.backend = backend
         self.num_players = max(1, min(2, players))
+        self.allow_omniscient = allow_omniscient
         self.seat_order = [SEAT_PLAYER] if self.num_players == 1 else [SEAT_PLAYER, SEAT_BARTENDER]
         self.seats: dict[str, SeatSession] = {}
         self.token_to_seat: dict[str, str] = {}
@@ -1246,7 +1274,10 @@ class PukeyGameJackServer:
         if mtype == "spectate":
             is_spectator = True
             req_view = first.get("spectator_view")
-            spec_view = req_view if req_view in ("public", "omniscient") else "public"
+            if req_view == "omniscient" and self.allow_omniscient:
+                spec_view = "omniscient"
+            else:
+                spec_view = "public"
             self.spectators[ws] = spec_view
             await ws.send(
                 json.dumps(
@@ -1553,18 +1584,38 @@ class PukeyGameJackServer:
                 assigned_seat.ws = None
 
 
-async def _serve(host: str, port: int, ipc_dir: Path, mock: bool, players: int, scenario: str) -> None:
+async def _serve(
+    host: str,
+    port: int,
+    ipc_dir: Path,
+    mock: bool,
+    players: int,
+    scenario: str,
+    allow_omniscient: bool = True,
+) -> None:
     backend: FileIPCBackend | MockStateBackend = (
         MockStateBackend(players=players, scenario=scenario) if mock else FileIPCBackend(ipc_dir)
     )
-    gj = PukeyGameJackServer(backend, players=players)
+    omni_flag = ipc_dir / "enable_omniscient"
+    if not mock:
+        try:
+            if allow_omniscient:
+                ipc_dir.mkdir(parents=True, exist_ok=True)
+                omni_flag.write_text("1", encoding="utf-8")
+            else:
+                omni_flag.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Failed to update %s: %s", omni_flag, exc)
+    gj = PukeyGameJackServer(backend, players=players, allow_omniscient=allow_omniscient)
     mode_label = f"MOCK({scenario})" if mock else f"IPC({ipc_dir})"
+    iso_label = "strict" if not allow_omniscient else "standard"
     logger.info(
-        "Starting GameJack v0.2 server for PUKEY GODDESS SHOT TRICK on ws://%s:%d [players=%d, %s]",
+        "Starting GameJack v0.2 server for PUKEY GODDESS SHOT TRICK on ws://%s:%d [players=%d, %s, isolation=%s]",
         host,
         port,
         players,
         mode_label,
+        iso_label,
     )
     async with websockets.serve(gj.handle_ws, host, port):
         watcher = None if mock else asyncio.create_task(gj.watch_ipc_loop())
@@ -1577,6 +1628,11 @@ async def _serve(host: str, port: int, ipc_dir: Path, mock: bool, players: int, 
                     await watcher
                 except asyncio.CancelledError:
                     pass
+            if not mock:
+                try:
+                    omni_flag.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 def main() -> None:
@@ -1587,9 +1643,24 @@ def main() -> None:
     parser.add_argument("--players", type=int, choices=[1, 2], default=1, help="Seat count (1=human, 2=human+demon)")
     parser.add_argument("--mock", action="store_true", help="Run with offline mock state")
     parser.add_argument("--scenario", choices=["duel", "search"], default="duel", help="Mock scenario")
+    parser.add_argument(
+        "--strict-isolation",
+        action="store_true",
+        help="Disable omniscient spectator view and omit hidden omniscient fields from IPC state.json",
+    )
     args = parser.parse_args()
     try:
-        asyncio.run(_serve(args.host, args.port, args.ipc_dir, args.mock, args.players, args.scenario))
+        asyncio.run(
+            _serve(
+                args.host,
+                args.port,
+                args.ipc_dir,
+                args.mock,
+                args.players,
+                args.scenario,
+                allow_omniscient=not args.strict_isolation,
+            )
+        )
     except KeyboardInterrupt:
         logger.info("Shutting down.")
 

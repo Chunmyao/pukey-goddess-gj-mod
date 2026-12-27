@@ -20,6 +20,16 @@ local STATE_PATH = IPC_DIR .. "state.json"
 local CMD_PATH = IPC_DIR .. "cmd.json"
 local ACK_TMP = IPC_DIR .. "ack.tmp"
 local ACK_PATH = IPC_DIR .. "ack.json"
+local OMNI_FLAG_PATH = IPC_DIR .. "enable_omniscient"
+
+local function file_exists(path)
+    local f = io.open(path, "r")
+    if f ~= nil then
+        f:close()
+        return true
+    end
+    return false
+end
 
 local json = dofile(SCRIPTS_DIR .. "json.lua")
 
@@ -692,6 +702,9 @@ local function build_snapshot()
     local hand_widget = is_valid(director) and safe_get(director, "HandCardsWidget") or nil
     local discard_mode = is_valid(hand_widget) and safe_get(hand_widget, "bDiscardMode") == true
 
+    -- Only emit omniscient fields into ipc/state.json when the server explicitly opts in.
+    local allow_omni = file_exists(OMNI_FLAG_PATH)
+
     -- Read canonical visual glass slots (Left, Center, Right).
     local glasses_out = json.array()
     if main_active then
@@ -722,7 +735,10 @@ local function build_snapshot()
                         local mv = safe_get(eff, "Multiplier")
                         if type(mv) == "number" and mv > 0 then mult = mv end
                     end
-                    local real_drink = drink_info(safe_get(g, "DrinkData"))
+                    local real_drink = nil
+                    if opened or known_player or known_bartender or allow_omni then
+                        real_drink = drink_info(safe_get(g, "DrinkData"))
+                    end
                     glasses_out[idx] = json.object({
                         slot = slot_name,
                         present = true,
@@ -734,8 +750,8 @@ local function build_snapshot()
                         visible_drink = (opened or known_player) and (real_drink or json.null) or json.null,
                         -- bartender_drink is ONLY exposed to player_2 (bartender seat) or omniscient.
                         bartender_drink = known_bartender and (real_drink or json.null) or json.null,
-                        -- omniscient_drink is ALWAYS stripped by Python for players and public spectators!
-                        omniscient_drink = real_drink or json.null,
+                        -- omniscient_drink is omitted from IPC unless ipc/enable_omniscient is present.
+                        omniscient_drink = (allow_omni and real_drink) or json.null,
                     })
                 else
                     glasses_out[idx] = json.object({
@@ -833,9 +849,9 @@ local function build_snapshot()
             local inside_fam_room = safe_get(obj, "bInsideFamRoom") == true
             local focused = safe_get(obj, "bIsFocused") == true
 
-            -- Strictly omniscient-only soul assignment (stripped by Python for player/public).
+            -- Strictly omniscient-only soul assignment (omitted from IPC unless ipc/enable_omniscient is present).
             local omni_soul = json.null
-            if is_valid(soul_sub) then
+            if allow_omni and is_valid(soul_sub) then
                 local soul_res, ok_soul = safe_call(soul_sub, "GetAssignedSoul", pid)
                 if ok_soul then
                     local s_txt = safe_text(soul_res)
@@ -1177,8 +1193,46 @@ local function execute_command(cmd)
                 end
                 call_ok = ok_p or ok_c
             end
+        elseif entry.choice_index ~= nil and is_valid(bridge.active_ui_widget) then
+            -- Prefer the native WaitChoice command handler whose ActiveWidget matches this ChoiceListWidget.
+            local ok_wc, wc_list = pcall(FindAllOf, "BCS_ChobiCommand_WaitChoice")
+            if ok_wc and type(wc_list) == "table" then
+                for _, wc in ipairs(wc_list) do
+                    if is_valid(wc) and same_obj(safe_get(wc, "ActiveWidget"), bridge.active_ui_widget) then
+                        _, call_ok = safe_call(wc, "HandleChoiceSelected", entry.choice_index)
+                        if call_ok then break end
+                    end
+                end
+            end
+            if not call_ok then
+                _, call_ok = safe_call(bridge.active_ui_widget, "OnSelect", entry.widget)
+            end
+            if not call_ok then
+                local del = safe_get(bridge.active_ui_widget, "OnChoiceSelected")
+                if del ~= nil then
+                    _, call_ok = safe_call(del, "Broadcast", entry.choice_index)
+                end
+            end
+            if not call_ok and is_valid(entry.widget) then
+                local nav_btn = safe_get(entry.widget, "NavButton")
+                if is_valid(nav_btn) then
+                    local oc = safe_get(nav_btn, "OnClicked")
+                    if oc ~= nil then
+                        _, call_ok = safe_call(oc, "Broadcast")
+                    end
+                end
+            end
         elseif entry.use_uinav_select and is_valid(bridge.active_ui_widget) then
             _, call_ok = safe_call(bridge.active_ui_widget, "OnSelect", entry.widget)
+            if not call_ok and is_valid(entry.widget) then
+                local nav_btn = safe_get(entry.widget, "NavButton")
+                if is_valid(nav_btn) then
+                    local oc = safe_get(nav_btn, "OnClicked")
+                    if oc ~= nil then
+                        _, call_ok = safe_call(oc, "Broadcast")
+                    end
+                end
+            end
             if not call_ok and is_valid(entry.widget) then
                 local _, ok_c = safe_call(entry.widget, "OnButtonClicked")
                 local ok_p = false
@@ -1186,12 +1240,6 @@ local function execute_command(cmd)
                     _, ok_p = safe_call(entry.widget, "OnButtonPressed")
                 end
                 call_ok = ok_c or ok_p
-            end
-            if not call_ok and entry.choice_index ~= nil and is_valid(bridge.active_ui_widget) then
-                local del = safe_get(bridge.active_ui_widget, "OnChoiceSelected")
-                if del ~= nil then
-                    _, call_ok = safe_call(del, "Broadcast", entry.choice_index)
-                end
             end
         else
             local m = entry.click_method or "OnButtonClicked"
