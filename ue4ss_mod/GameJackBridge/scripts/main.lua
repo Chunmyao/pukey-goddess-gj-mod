@@ -346,7 +346,7 @@ local function collect_nav_buttons_from_widget(w, kind)
     elseif kind == "tutorial_dialog" then
         push_btn(safe_get(w, "OkButton"), "确定", "Confirm", { use_widget_confirm = true })
         push_btn(safe_get(w, "HelpNav"), "帮助", "OnButtonClicked")
-    elseif kind == "soul_result" or kind == "soul_trick_result" or kind == "help_dialog" then
+    elseif kind == "soul_result" or kind == "soul_trick_result" or kind == "help_dialog" or kind == "item_get" then
         push_btn(safe_get(w, "OkButton"), "确定", "Confirm", { use_widget_confirm = true })
     elseif kind == "choice_list" then
         foreach_tarray(safe_get(w, "ChoiceButtons"), function(i, b)
@@ -484,6 +484,8 @@ local function detect_top_ui()
         { "BCS_SettingConfirmDialog",      "confirm_dialog",   { "DifficultySelect", "Credits" } },
         { "BCS_SettingMenuWidget",         "settings_menu" },
         { "BCS_TutorialDialogWidget",      "tutorial_dialog" },
+        { "BCS_ItemGetWidget",             "item_get" },
+        { "BCS_GrowthScreenWidget",        "growth_screen" },
         { "BCS_SoulResultWidget",          "soul_result" },
         { "BCS_SoulTrickResultWidget",     "soul_trick_result" },
         { "BCS_SoulTrickHelpDialogWidget", "help_dialog" },
@@ -915,6 +917,8 @@ local function build_snapshot()
         settings_menu = true,
         confirm_dialog = true,
         tutorial_dialog = true,
+        item_get = true,
+        growth_screen = true,
         soul_result = true,
         soul_trick_result = true,
         help_dialog = true,

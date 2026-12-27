@@ -445,6 +445,8 @@ UI_MODES = {
     "settings_menu",
     "confirm_dialog",
     "tutorial_dialog",
+    "item_get",
+    "growth_screen",
     "soul_result",
     "soul_trick_result",
     "help_dialog",
@@ -1102,6 +1104,7 @@ class PukeyGameJackServer:
         self._last_fp = ""
         self._prev_raw: dict[str, Any] | None = None
         self._last_broadcast_mode = ""
+        self._warned_orphan_widgets: set[str] = set()
 
     async def watch_ipc_loop(self, interval: float = 0.25) -> None:
         """Broadcast a fresh semantic_frame whenever live game IPC state meaningfully changes."""
@@ -1186,9 +1189,34 @@ class PukeyGameJackServer:
             except Exception:
                 self.spectators.pop(ws, None)
         if isinstance(raw, dict):
+            self._check_orphan_widgets(raw)
             self._prev_raw = raw
             self._last_broadcast_mode = str(raw.get("mode") or "")
             self._last_fp = _state_fingerprint(raw)
+
+    def _check_orphan_widgets(self, raw: dict[str, Any]) -> None:
+        """Warn once per class when a visible interactive widget is not exposed in available_actions."""
+        mode = str(raw.get("mode") or "idle")
+        if mode not in ("idle", "duel_waiting"):
+            return
+        dbg = raw.get("debug_visible_widgets")
+        if not isinstance(dbg, list):
+            return
+        ignored_tokens = ("HandCardsWidget", "BeforeStart", "StatusCheckButton", "InputGuide", "Toast", "Banner")
+        for w in dbg:
+            if not isinstance(w, dict) or int(w.get("button_count") or 0) <= 0:
+                continue
+            cname = str(w.get("class_name") or "")
+            if not cname or any(tok in cname for tok in ignored_tokens):
+                continue
+            if cname not in self._warned_orphan_widgets:
+                self._warned_orphan_widgets.add(cname)
+                logger.warning(
+                    "Unexposed interactive widget in mode=%s: %s (buttons=%s)",
+                    mode,
+                    cname,
+                    w.get("button_count"),
+                )
 
     async def handle_ws(self, ws: Any) -> None:
         is_spectator = False

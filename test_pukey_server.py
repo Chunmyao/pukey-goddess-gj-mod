@@ -23,7 +23,9 @@ for p in (ROOT, GJ_ROOT, VENV_SITE):
 import websockets
 
 from conformance.check_server import run_checks
+import re
 from pukey_gj_server import (
+    UI_MODES,
     MockStateBackend,
     PukeyGameJackServer,
     _build_available_actions,
@@ -220,6 +222,8 @@ def test_5_ui_widget_modes_and_back_actions() -> None:
         ("difficulty_select", ["普通难度", "困难难度", "确认", "取消"], True),
         ("confirm_dialog", ["确认", "取消"], True),
         ("tutorial_dialog", ["确定"], False),
+        ("item_get", ["确定"], False),
+        ("growth_screen", ["继续"], False),
         ("soul_result", ["确定"], False),
         ("credits_dialog", ["返回"], True),
         ("settings_menu", ["保存/确定", "返回", "恢复默认"], True),
@@ -269,7 +273,17 @@ def test_5_ui_widget_modes_and_back_actions() -> None:
     assert "use_trick" in trick_acts and "skip_trick" in trick_acts and "select_glass" not in trick_acts, (
         f"trick_phase mismatch: {trick_acts}"
     )
-    print(f"[PASS] 5. 全量 UI 控件模式与返回动作测试 ({len(cases) + 2}/{len(cases) + 2} 种界面通过)")
+    # Cross-check: every widget kind declared in main.lua detect_top_ui() must exist in UI_MODES.
+    lua_src = (ROOT / "ue4ss_mod" / "GameJackBridge" / "scripts" / "main.lua").read_text(encoding="utf-8")
+    m_block = re.search(r"local priority = \{(.*?)\n\s*\}", lua_src, re.S)
+    assert m_block, "detect_top_ui priority table not found in main.lua"
+    lua_kinds = set(re.findall(r'\{\s*"[^"]+"\s*,\s*"([^"]+)"', m_block.group(1)))
+    missing_in_py = lua_kinds - UI_MODES
+    assert not missing_in_py, f"main.lua widget kinds missing from pukey_gj_server.UI_MODES: {missing_in_py}"
+    print(
+        f"[PASS] 5. 全量 UI 控件模式与返回动作 + Lua/Python 一致性测试 "
+        f"({len(cases) + 2}/{len(cases) + 2} 种界面, {len(lua_kinds)} 个 Lua 控件全覆盖)"
+    )
 
 
 async def test_6_waiting_race_diff_events_and_stale_dialogue() -> None:
