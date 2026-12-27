@@ -372,9 +372,37 @@ local function collect_nav_buttons_from_widget(w, kind)
         end)
         push_btn(safe_get(w, "BackButton"), "返回")
     elseif kind == "trick_list" then
-        push_btn(safe_get(w, "BackButton"), "返回")
+        push_btn(safe_get(w, "BackButton"), "返回", "OnButtonClicked", { use_uinav_select = true })
+        local prog_sub = find_subsystem("BCS_PlayerProgressSubsystem")
+        local unlocked_ids = {}
+        local have_unlock_set = false
+        if is_valid(prog_sub) then
+            foreach_tarray(safe_get(prog_sub, "UnlockedSkillItems"), function(_, uitem)
+                local uid = is_valid(uitem) and safe_get(uitem, "SkillItemID") or nil
+                if type(uid) == "number" and uid > 0 then
+                    unlocked_ids[math.floor(uid)] = true
+                    have_unlock_set = true
+                end
+            end)
+        end
         foreach_tarray(safe_get(w, "Cards"), function(i, b)
-            push_btn(b, "酒诡卡_" .. tostring(i))
+            local item = safe_get(b, "SkillItem")
+            if not is_valid(item) then return end
+            local is_unlocked = false
+            if is_valid(prog_sub) then
+                local res, ok_u = safe_call(prog_sub, "IsSkillItemUnlocked", item)
+                if ok_u then
+                    is_unlocked = (res == true)
+                elseif have_unlock_set then
+                    local sid = safe_get(item, "SkillItemID")
+                    is_unlocked = (type(sid) == "number") and (unlocked_ids[math.floor(sid)] == true) or false
+                end
+            end
+            if is_unlocked then
+                local label = safe_text(safe_get(item, "ItemName"))
+                if label == "" then label = "酒诡卡_" .. tostring(i) end
+                push_btn(b, label, "OnButtonClicked", { use_uinav_select = true })
+            end
         end)
     elseif kind == "status_check" then
         push_btn(safe_get(w, "BackButton"), "返回")
@@ -471,8 +499,38 @@ local function collect_nav_buttons_from_widget(w, kind)
     return buttons
 end
 
+local function find_open_game_menu_button()
+    local ok, btns = pcall(FindAllOf, "BCS_GameMenuOpenButton")
+    if not ok or type(btns) ~= "table" then return nil end
+    for _, b in ipairs(btns) do
+        if is_valid(b) then
+            local nm = safe_full_name(b)
+            if not nm:find("Default__", 1, true) and widget_is_visible(b) then
+                return b
+            end
+        end
+    end
+    return nil
+end
+
+local function find_player_controller()
+    local ok, pcs = pcall(FindAllOf, "PlayerController")
+    if not ok or type(pcs) ~= "table" then return nil end
+    for _, pc in ipairs(pcs) do
+        if is_valid(pc) then
+            local nm = safe_full_name(pc)
+            if not nm:find("Default__", 1, true) then
+                return pc
+            end
+        end
+    end
+    return nil
+end
+
 local function extract_widget_text(w)
     local parts = {}
+    local soul_popup = safe_get(w, "SoulPopup")
+    local soul_popup_visible = (soul_popup ~= nil) and widget_is_visible(soul_popup)
     local fields = {
         "Text_Title", "Text_SubTitle", "Text_Body",
         "MessageText", "TitleText", "NoticeText",
@@ -482,11 +540,15 @@ local function extract_widget_text(w)
         "Text_AlcoholMax", "Text_LP", "Text_InitialHandCount", "Text_HandLimit",
     }
     for _, field in ipairs(fields) do
-        local obj = safe_get(w, field)
-        if is_valid(obj) then
-            local tv, ok = safe_call(obj, "GetText")
-            local s = ok and safe_text(tv) or safe_text(safe_get(obj, "Text"))
-            if s ~= "" then parts[#parts + 1] = s end
+        if (field == "SoulPopupNameText" or field == "SoulPopupDescriptionText") and not soul_popup_visible then
+            -- Skip stale template text inside hidden/collapsed SoulPopup.
+        else
+            local obj = safe_get(w, field)
+            if is_valid(obj) then
+                local tv, ok = safe_call(obj, "GetText")
+                local s = ok and safe_text(tv) or safe_text(safe_get(obj, "Text"))
+                if s ~= "" then parts[#parts + 1] = s end
+            end
         end
     end
     return table.concat(parts, " | ")
@@ -1104,6 +1166,17 @@ local function build_snapshot()
             text = ((mode == "dialogue" or mode == "comic_event" or has_active_dialogue_cmd) and dialogue_visible) and dialogue_text or "",
         }),
         ui = ui_info,
+        can_open_game_menu = (function()
+            if top_kind and ui_modes[top_kind] then return false end
+            if is_valid(find_open_game_menu_button()) then return true end
+            local ui_sub = find_subsystem("BCS_UISubsystem")
+            local pc = find_player_controller()
+            if is_valid(ui_sub) and is_valid(pc) then
+                local can_open, ok_co = safe_call(ui_sub, "CanOpenGameMenu", pc)
+                if ok_co and can_open == true then return true end
+            end
+            return false
+        end)(),
         selection_enabled = is_valid(sel_sub) and (select(1, safe_call(sel_sub, "IsSelectionEnabled")) == true) or false,
         debug_visible_widgets = debug_widgets,
         debug_selectable_actors = debug_actors,
@@ -1231,7 +1304,7 @@ local function execute_command(cmd)
                 return ok_n and n or nil
             end
             local target_name = obj_fname(target)
-            if bridge.active_ui_kind == "game_menu" and target_name == "BackButton" then
+            if (bridge.active_ui_kind == "game_menu" or bridge.active_ui_kind == "trick_list") and target_name == "BackButton" then
                 _, call_ok = safe_call(w, "OnReturn")
             elseif is_valid(target) then
                 local pc = safe_get(w, "UINavPC")
@@ -1670,6 +1743,20 @@ local function execute_command(cmd)
             ok = ok_s
         end
         if not ok then err_msg = "StartChallengeFromTitle failed" end
+
+    elseif action == "open_game_menu" then
+        local btn = find_open_game_menu_button()
+        if is_valid(btn) then
+            _, ok = safe_call(btn, "OpenGameMenu")
+        end
+        if not ok then
+            local ui_sub = find_subsystem("BCS_UISubsystem")
+            local pc = find_player_controller()
+            if is_valid(ui_sub) and is_valid(pc) then
+                _, ok = safe_call(ui_sub, "OpenGameMenu", pc)
+            end
+        end
+        if not ok then err_msg = "open_game_menu failed (no visible open button or UISubsystem rejected)" end
 
     else
         write_ack(cmd_id, false, "illegal_action", "Unknown bridge action: " .. action)

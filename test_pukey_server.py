@@ -263,6 +263,17 @@ def test_5_ui_widget_modes_and_back_actions() -> None:
     }
     comic_acts = [a["action"] for a in _build_available_actions(comic_raw, "player_1")]
     assert "dialogue_next" in comic_acts and "click_nav" in comic_acts, f"comic_event mismatch: {comic_acts}"
+    # Verify open_game_menu only appears in search_mode when can_open_game_menu is explicitly True.
+    s_no_menu = _build_available_actions(
+        {"mode": "search_mode", "active_seat": "player_1", "search": {"spots": [{"point_id": 15, "can_interact": True}]}},
+        "player_1",
+    )
+    assert [a["action"] for a in s_no_menu] == ["search_interact"]
+    s_with_menu = _build_available_actions(
+        {"mode": "search_mode", "active_seat": "player_1", "can_open_game_menu": True, "search": {"spots": [{"point_id": 15, "can_interact": True}]}},
+        "player_1",
+    )
+    assert [a["action"] for a in s_with_menu] == ["search_interact", "open_game_menu"]
     trick_raw = {
         "mode": "trick_phase",
         "active_seat": "player_1",

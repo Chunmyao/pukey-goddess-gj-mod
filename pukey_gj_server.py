@@ -595,6 +595,15 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
                     },
                 }
             )
+        if raw.get("can_open_game_menu") is True:
+            actions.append(
+                {
+                    "action": "open_game_menu",
+                    "label": "打开暂停菜单",
+                    "desc": "打开 ESC 暂停菜单（查看状态、酒诡图鉴、设置、返回标题或退出游戏）",
+                    "params": {},
+                }
+            )
         return actions
 
     if mode == "board_reroll":
@@ -1566,7 +1575,7 @@ class PukeyGameJackServer:
                     transitioning = False
                     if (
                         not isinstance(self.backend, MockStateBackend)
-                        and ipc_action in ("click_nav", "ui_back", "board_accept")
+                        and ipc_action in ("click_nav", "ui_back", "board_accept", "open_game_menu")
                     ):
                         prev_mode = str(raw_state.get("mode") or "")
                         start_fp = _state_fingerprint(raw_state)
