@@ -1223,25 +1223,41 @@ local function execute_command(cmd)
                 end
             end
         elseif entry.use_uinav_select and is_valid(bridge.active_ui_widget) then
-            if is_valid(entry.widget) then
-                local _, ok_p = safe_call(entry.widget, "OnButtonPressed")
-                local ok_c = false
-                if is_valid(entry.widget) then
-                    _, ok_c = safe_call(entry.widget, "OnButtonClicked")
-                end
-                call_ok = ok_p or ok_c
+            local w = bridge.active_ui_widget
+            local target = entry.widget
+            local function obj_fname(o)
+                if not is_valid(o) then return nil end
+                local ok_n, n = pcall(function() return o:GetFName():ToString() end)
+                return ok_n and n or nil
             end
-            if not call_ok and is_valid(entry.widget) then
-                local nav_btn = safe_get(entry.widget, "NavButton")
-                if is_valid(nav_btn) then
-                    local oc = safe_get(nav_btn, "OnClicked")
-                    if oc ~= nil then
-                        _, call_ok = safe_call(oc, "Broadcast")
+            local target_name = obj_fname(target)
+            if bridge.active_ui_kind == "game_menu" and target_name == "BackButton" then
+                _, call_ok = safe_call(w, "OnReturn")
+            elseif is_valid(target) then
+                local pc = safe_get(w, "UINavPC")
+                local function cur_name()
+                    return obj_fname(safe_get(w, "CurrentComponent"))
+                end
+                if is_valid(pc) and target_name then
+                    if cur_name() ~= target_name then
+                        -- Sweep UINavigation directions (2=Down, 3=Up, 0=Left, 1=Right) until CurrentComponent matches.
+                        -- Never click if target was not actually reached (prevents fake-success or wrong-button clicks).
+                        for _, dir in ipairs({ 2, 3, 0, 1 }) do
+                            if cur_name() == target_name then break end
+                            for _ = 1, 16 do
+                                local before = cur_name()
+                                safe_call(pc, "NavigateInDirection", dir, 0)
+                                local after = cur_name()
+                                if after == target_name or after == before then break end
+                            end
+                        end
+                    end
+                    if cur_name() == target_name then
+                        _, call_ok = safe_call(pc, "SimulateSelect")
+                    else
+                        err_msg = "UINav could not navigate to " .. tostring(target_name) .. " (stuck at " .. tostring(cur_name()) .. ")"
                     end
                 end
-            end
-            if not call_ok and is_valid(entry.widget) then
-                _, call_ok = safe_call(bridge.active_ui_widget, "OnSelect", entry.widget)
             end
         else
             local m = entry.click_method or "OnButtonClicked"
@@ -1281,27 +1297,7 @@ local function execute_command(cmd)
             elseif bridge.active_ui_kind == "confirm_dialog" or bridge.active_ui_kind == "difficulty_select" then
                 _, ok = safe_call(w, "SubmitAnswer", false)
             elseif bridge.active_ui_kind == "game_menu" then
-                local bb = safe_get(w, "BackButton")
-                if is_valid(bb) then
-                    local _, ok_p = safe_call(bb, "OnButtonPressed")
-                    local ok_c = false
-                    if is_valid(bb) then
-                        _, ok_c = safe_call(bb, "OnButtonClicked")
-                    end
-                    ok = ok_p or ok_c
-                    if not ok and is_valid(bb) then
-                        local nav_btn = safe_get(bb, "NavButton")
-                        if is_valid(nav_btn) then
-                            local oc = safe_get(nav_btn, "OnClicked")
-                            if oc ~= nil then
-                                _, ok = safe_call(oc, "Broadcast")
-                            end
-                        end
-                    end
-                    if not ok and is_valid(bb) then
-                        _, ok = safe_call(w, "OnSelect", bb)
-                    end
-                end
+                _, ok = safe_call(w, "OnReturn")
             end
             if not ok then
                 _, ok = safe_call(w, "OnReturn")
