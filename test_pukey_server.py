@@ -251,7 +251,17 @@ def test_5_ui_widget_modes_and_back_actions() -> None:
     }
     comic_acts = [a["action"] for a in _build_available_actions(comic_raw, "player_1")]
     assert "dialogue_next" in comic_acts and "click_nav" in comic_acts, f"comic_event mismatch: {comic_acts}"
-    print(f"[PASS] 5. 全量 UI 控件模式与返回动作测试 ({len(cases) + 1}/{len(cases) + 1} 种界面通过)")
+    trick_raw = {
+        "mode": "trick_phase",
+        "active_seat": "player_1",
+        "hand": [{"index": 0, "skill_id": 1, "name": "查验", "sealed": False, "can_select": True}],
+        "glasses": [{"slot": "left", "present": True, "selected_by": "none"}],
+    }
+    trick_acts = [a["action"] for a in _build_available_actions(trick_raw, "player_1")]
+    assert "use_trick" in trick_acts and "skip_trick" in trick_acts and "select_glass" not in trick_acts, (
+        f"trick_phase mismatch: {trick_acts}"
+    )
+    print(f"[PASS] 5. 全量 UI 控件模式与返回动作测试 ({len(cases) + 2}/{len(cases) + 2} 种界面通过)")
 
 
 async def main() -> None:

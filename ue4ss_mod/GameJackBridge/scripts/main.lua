@@ -1212,7 +1212,9 @@ local function execute_command(cmd)
         if not ok then err_msg = "No active widget accepted ui_back" end
 
     elseif action == "board_accept" or action == "board_reroll" then
-        local want_left = (action == "board_accept")
+        local want_accept = (action == "board_accept")
+        -- On WB_Choise_C: Left = 更改 (Reroll), Right = 就是它了 (Accept).
+        local want_left = not want_accept
         local w = bridge.active_ui_widget
         if is_valid(w) and bridge.active_ui_kind == "hand_choice" then
             local handler = want_left
@@ -1237,7 +1239,7 @@ local function execute_command(cmd)
                     if is_valid(ab) and not safe_full_name(ab):find("Default__", 1, true) then
                         local active, ok_a = safe_call(ab, "IsActive")
                         if ok_a and active == true then
-                            local _, call_ok = safe_call(ab, want_left and "Accept" or "Reroll")
+                            local _, call_ok = safe_call(ab, want_accept and "Accept" or "Reroll")
                             ok = call_ok
                             break
                         end
@@ -1277,14 +1279,99 @@ local function execute_command(cmd)
             write_ack(cmd_id, false, "invalid_params", "index must be integer")
             return
         end
-        local main_sub = find_subsystem("BCS_MainGameSubsystem")
-        local player = is_valid(main_sub) and safe_get(main_sub, "Player") or nil
-        local skill_comp = is_valid(player) and safe_get(player, "DrinkerSkill") or nil
-        if is_valid(skill_comp) then
-            local _, ok_act = safe_call(skill_comp, "ActivateSkillItem", math.floor(idx))
-            ok = ok_act
+        idx = math.floor(idx)
+
+        local bs = nil
+        local ok_b, blist = pcall(FindAllOf, "WB_MainGame_BeforeStart_V2_C")
+        if ok_b and type(blist) == "table" then
+            for i = #blist, 1, -1 do
+                if is_top_viewport_widget_visible(blist[i]) then
+                    bs = blist[i]
+                    break
+                end
+            end
         end
-        if not ok then err_msg = "ActivateSkillItem failed for index " .. tostring(idx) end
+
+        local prog_sub = find_subsystem("BCS_PlayerProgressSubsystem")
+        local hand_count = 0
+        if is_valid(prog_sub) then
+            foreach_tarray(safe_get(prog_sub, "CurrentSkillItems"), function(_, item)
+                if not is_valid(item) then return end
+                local sid = safe_get(item, "SkillItemID")
+                if type(sid) == "number" and sid > 0 then
+                    hand_count = hand_count + 1
+                end
+            end)
+        end
+
+        local target_card = nil
+        local want_name = (hand_count >= 1 and hand_count <= 5) and ("Card_" .. tostring(hand_count) .. tostring(idx + 1)) or nil
+        local visible_selectable = {}
+        local ok_sc, slist = pcall(FindAllOf, "WB_MainGame_SkillCard_C")
+        if ok_sc and type(slist) == "table" then
+            for _, sc in ipairs(slist) do
+                if is_valid(sc) and not safe_full_name(sc):find("Default__", 1, true) then
+                    local vis, ok_v = safe_call(sc, "IsVisible")
+                    if ok_v and vis == true then
+                        local short_nm = safe_full_name(sc):match("[^.:]+$") or ""
+                        if want_name and short_nm == want_name then
+                            target_card = sc
+                            break
+                        end
+                        if safe_get(sc, "CanSelect") == true then
+                            visible_selectable[#visible_selectable + 1] = sc
+                        end
+                    end
+                end
+            end
+        end
+        if not is_valid(target_card) and idx == 0 and is_valid(bs) then
+            local fc = safe_get(bs, "FirstComponent")
+            if is_valid(fc) and safe_class_short(fc) == "WB_MainGame_SkillCard_C" then
+                target_card = fc
+            end
+        end
+        if not is_valid(target_card) and visible_selectable[idx + 1] ~= nil then
+            target_card = visible_selectable[idx + 1]
+        end
+
+        if is_valid(target_card) then
+            local _, ok_p = safe_call(target_card, "Pressed")
+            ok = ok_p
+            if not ok and is_valid(bs) then
+                local _, ok_ev = safe_call(bs, "OnSelected_Event", target_card)
+                ok = ok_ev
+            end
+        elseif not is_valid(bs) then
+            local main_sub = find_subsystem("BCS_MainGameSubsystem")
+            local player = is_valid(main_sub) and safe_get(main_sub, "Player") or nil
+            local skill_comp = is_valid(player) and safe_get(player, "DrinkerSkill") or nil
+            if is_valid(skill_comp) then
+                local _, ok_act = safe_call(skill_comp, "ActivateSkillItem", idx)
+                ok = ok_act
+            end
+        end
+        if not ok then err_msg = "use_trick failed for index " .. tostring(idx) end
+
+    elseif action == "skip_trick" then
+        local bs = nil
+        local ok_b, blist = pcall(FindAllOf, "WB_MainGame_BeforeStart_V2_C")
+        if ok_b and type(blist) == "table" then
+            for i = #blist, 1, -1 do
+                if is_top_viewport_widget_visible(blist[i]) then
+                    bs = blist[i]
+                    break
+                end
+            end
+        end
+        if is_valid(bs) then
+            local _, ok_s = safe_call(
+                bs,
+                "BndEvt__WB_MainGame_BeforeStart_V2_WB_ChoiseHandItem_Right_K2Node_ComponentBoundEvent_1_OnPressedRight__DelegateSignature"
+            )
+            ok = ok_s
+        end
+        if not ok then err_msg = "WB_MainGame_BeforeStart_V2_C skip handler failed" end
 
     elseif action == "confirm_discard" then
         local main_sub = find_subsystem("BCS_MainGameSubsystem")

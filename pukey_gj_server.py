@@ -353,6 +353,10 @@ class MockStateBackend:
                     return True, None, ""
             return True, None, ""
 
+        if action == "skip_trick":
+            self.mode = "select_glass"
+            return True, None, ""
+
         return True, None, ""
 
 
@@ -581,17 +585,19 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
 
     if mode == "trick_phase":
         hand = raw.get("hand") if isinstance(raw.get("hand"), list) else []
-        usable = [
-            int(c["index"])
+        usable_cards = [
+            c
             for c in hand
             if isinstance(c, dict) and not c.get("sealed") and c.get("can_select", True)
         ]
-        if usable:
+        if usable_cards:
+            usable = [int(c["index"]) for c in usable_cards]
+            labels = ", ".join(f"{c.get('index')}={c.get('name', '?')}" for c in usable_cards)
             actions.append(
                 {
                     "action": "use_trick",
                     "label": "使用酒诡卡",
-                    "desc": "打出手中指定下标的可用酒诡卡",
+                    "desc": f"打出手中指定下标的可用酒诡卡（可选：{labels}）",
                     "params": {
                         "index": {
                             "type": "int",
@@ -601,21 +607,14 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
                     },
                 }
             )
-        glasses = raw.get("glasses") if isinstance(raw.get("glasses"), list) else []
-        selectable_slots = [
-            str(g["slot"])
-            for g in glasses
-            if isinstance(g, dict) and g.get("present") and g.get("selected_by") == "none"
-        ]
-        if selectable_slots:
-            actions.append(
-                {
-                    "action": "select_glass",
-                    "label": "直接选杯",
-                    "desc": "跳过出卡或直接选择桌上的酒杯",
-                    "params": {"slot": {"type": "enum", "values": selectable_slots}},
-                }
-            )
+        actions.append(
+            {
+                "action": "skip_trick",
+                "label": "跳过出卡进入选杯",
+                "desc": "不使用酒诡卡（或结束出卡阶段），进入选杯阶段",
+                "params": {},
+            }
+        )
         return actions
 
     if mode == "select_glass":
