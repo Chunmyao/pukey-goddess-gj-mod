@@ -585,16 +585,11 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
             if isinstance(sp, dict) and isinstance(sp.get("point_id"), int) and sp.get("can_interact")
         ]
         if available_spots:
-            desc_items = ", ".join(
-                f"{_spot_name(int(sp['point_id']))}[{_spot_area(int(sp['point_id']), bool(sp.get('inside_fam_room')))}]({sp.get('label') or 'interact'})"
-                for sp in spots_raw
-                if isinstance(sp, dict) and isinstance(sp.get("point_id"), int) and sp.get("can_interact")
-            )
             actions.append(
                 {
                     "action": "search_interact",
                     "label": "前往调查地点",
-                    "desc": f"无需手动走位，直接前往并调查目标地点（可选：{desc_items}）",
+                    "desc": f"直接前往并调查目标地点（当前共 {len(available_spots)} 处可交互，区域与动作名见 world.search.spots）",
                     "params": {
                         "spot": {"type": "enum", "values": available_spots}
                     },
@@ -615,7 +610,7 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
             {
                 "action": "board_reroll",
                 "label": "重随换杯 (Change)",
-                "desc": "放弃当前 3 杯酒并重新发 3 杯（首换免费）",
+                "desc": "放弃当前 3 杯酒并花金币重新发 3 杯（每次重随费用递增）",
                 "params": {},
             }
         )
@@ -1568,7 +1563,29 @@ class PukeyGameJackServer:
                         await ws.send(json.dumps(ack, ensure_ascii=False))
                         continue
 
-                    ack = {"type": "action_ack", "action_id": aid, "ok": True}
+                    transitioning = False
+                    if (
+                        not isinstance(self.backend, MockStateBackend)
+                        and ipc_action in ("click_nav", "ui_back", "board_accept")
+                    ):
+                        prev_mode = str(raw_state.get("mode") or "")
+                        start_fp = _state_fingerprint(raw_state)
+                        loop = asyncio.get_running_loop()
+                        deadline = loop.time() + 0.6
+                        while loop.time() < deadline:
+                            await asyncio.sleep(0.1)
+                            latest = self._current_raw()
+                            if isinstance(latest, dict) and (
+                                str(latest.get("mode") or "") != prev_mode
+                                or _state_fingerprint(latest) != start_fp
+                            ):
+                                break
+                        else:
+                            transitioning = True
+
+                    ack: dict[str, Any] = {"type": "action_ack", "action_id": aid, "ok": True}
+                    if transitioning:
+                        ack["transitioning"] = True
                     if aid:
                         self.ack_cache[aid] = ack
                     await ws.send(json.dumps(ack, ensure_ascii=False))
