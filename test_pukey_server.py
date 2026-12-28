@@ -248,8 +248,26 @@ def test_5_ui_widget_modes_and_back_actions() -> None:
         names = [a["action"] for a in acts]
         assert "click_nav" in names, f"{mode}: missing click_nav"
         cn = next(a for a in acts if a["action"] == "click_nav")
-        assert cn["params"]["button_index"] == {"type": "int", "min": 0, "max": len(labels) - 1}
+        assert cn["params"]["button_index"] == {"type": "enum", "values": list(range(len(labels)))}
         assert ("ui_back" in names) is expect_back, f"{mode}: ui_back mismatch (got {names})"
+    # Verify locked/disabled buttons keep their index slot but are excluded from available_actions.
+    locked_raw = {
+        "mode": "title_menu",
+        "active_seat": "player_1",
+        "ui": {
+            "kind": "title_menu",
+            "text": "",
+            "buttons": [
+                {"index": 0, "label": "新游戏"},
+                {"index": 1, "label": "挑战模式", "enabled": False, "lock_reason": "未解锁"},
+                {"index": 2, "label": "删除存档", "destructive": True},
+            ],
+        },
+    }
+    locked_acts = _build_available_actions(locked_raw, "player_1")
+    locked_cn = next(a for a in locked_acts if a["action"] == "click_nav")
+    assert locked_cn["params"]["button_index"] == {"type": "enum", "values": [0, 2]}
+    assert "[危险]" in locked_cn["desc"]
     comic_raw = {
         "mode": "comic_event",
         "active_seat": "player_1",
