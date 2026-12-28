@@ -46,6 +46,7 @@ end
 local bridge = {
     seq = 0,
     is_shuffled = false,
+    opened_after_shuffle = {}, -- set of glass full_name explicitly re-opened via OpenToPlayer after Shuffle
     pre_shuffle_drinks = nil, -- sorted array of {id, name, alcohol} captured before shuffle
     hooks_installed = {},
     last_cmd_id = nil,
@@ -800,7 +801,13 @@ local function build_snapshot()
                         elseif same_obj(sel_by, bartender) then selected_by_str = "bartender"
                         else selected_by_str = "other" end
                     end
-                    local opened = safe_get(g, "bIsOpenedToPlayer") == true
+                    local raw_opened = safe_get(g, "bIsOpenedToPlayer") == true
+                    local opened = raw_opened
+                    if bridge.is_shuffled then
+                        -- After Shuffle starts, ignore pre-close transition frames; only reveal glasses
+                        -- that were explicitly re-opened by OpenToPlayer after Shuffle.
+                        opened = raw_opened and (bridge.opened_after_shuffle[safe_full_name(g)] == true)
+                    end
                     local known_bartender = safe_get(g, "bIsKnownToBartender") == true
                     local eff = safe_get(g, "EffectToDrink")
                     local mult = 1.0
@@ -809,7 +816,7 @@ local function build_snapshot()
                         if type(mv) == "number" and mv > 0 then mult = mv end
                     end
                     local real_drink = nil
-                    -- Note: bIsKnownToPlayer stays true after Shuffle/CloseFromPlayer; use bIsOpenedToPlayer strictly.
+                    -- Note: bIsKnownToPlayer stays true after Shuffle/CloseFromPlayer; use strict opened.
                     if opened or known_bartender or allow_omni then
                         real_drink = drink_info(safe_get(g, "DrinkData"))
                     end
@@ -1400,18 +1407,6 @@ local function execute_command(cmd)
                 end
                 call_ok = ok_p or ok_c
             end
-        elseif entry.choice_index ~= nil and is_valid(bridge.active_ui_widget) then
-            -- 1. Prefer the native WaitChoice command handler whose ActiveWidget matches this ChoiceListWidget.
-            local ok_wc, wc_list = pcall(FindAllOf, "BCS_ChobiCommand_WaitChoice")
-            if ok_wc and type(wc_list) == "table" then
-                for _, wc in ipairs(wc_list) do
-                    if is_valid(wc) and same_obj(safe_get(wc, "ActiveWidget"), bridge.active_ui_widget) then
-                        _, call_ok = safe_call(wc, "HandleChoiceSelected", entry.choice_index)
-                        if call_ok then break end
-                    end
-                end
-            end
-            -- 2. Otherwise fall through to the UINavPC NavigateInDirection + SimulateSelect path below.
         end
         if not call_ok and entry.use_uinav_select and is_valid(bridge.active_ui_widget) then
             local w = bridge.active_ui_widget
@@ -1422,6 +1417,11 @@ local function execute_command(cmd)
                 return ok_n and n or nil
             end
             local target_name = obj_fname(target)
+            -- Unlock temporary LockInputAfterSelectSeconds if the menu widget just opened.
+            local locked, ok_lk = safe_call(w, "IsMenuInputLocked")
+            if ok_lk and locked == true then
+                safe_call(w, "SetMenuInputLocked", false)
+            end
             if (bridge.active_ui_kind == "game_menu" or bridge.active_ui_kind == "trick_list") and target_name == "BackButton" then
                 _, call_ok = safe_call(w, "OnReturn")
             elseif is_valid(target) then
@@ -1470,6 +1470,18 @@ local function execute_command(cmd)
                     end
                 else
                     err_msg = "UINavPC unavailable or target widget invalid for " .. tostring(target_name)
+                end
+            end
+        end
+        if not call_ok and entry.choice_index ~= nil and is_valid(bridge.active_ui_widget) then
+            -- Last-resort fallback for choice_list if UINavPC is unavailable.
+            local ok_wc, wc_list = pcall(FindAllOf, "BCS_ChobiCommand_WaitChoice")
+            if ok_wc and type(wc_list) == "table" then
+                for _, wc in ipairs(wc_list) do
+                    if is_valid(wc) and same_obj(safe_get(wc, "ActiveWidget"), bridge.active_ui_widget) then
+                        _, call_ok = safe_call(wc, "HandleChoiceSelected", entry.choice_index)
+                        if call_ok then break end
+                    end
                 end
             end
         elseif not call_ok then
@@ -2074,15 +2086,18 @@ end
 local function install_hooks()
     install_hook("/Script/Bacchus.BCS_MainGameSubsystem:Start", function()
         bridge.is_shuffled = false
+        bridge.opened_after_shuffle = {}
         bridge.pre_shuffle_drinks = nil
     end)
     install_hook("/Script/Bacchus.BCS_MainGameSubsystem:RestartRoundForDraw", function()
         bridge.is_shuffled = false
+        bridge.opened_after_shuffle = {}
         bridge.pre_shuffle_drinks = nil
     end)
     install_hook("/Script/Bacchus.BCS_MainGameSubsystem:SetupDrinkDeck",
         function()
             bridge.is_shuffled = false
+            bridge.opened_after_shuffle = {}
             bridge.pre_shuffle_drinks = nil
         end,
         function()
@@ -2094,9 +2109,17 @@ local function install_hooks()
         local main_sub = find_subsystem("BCS_MainGameSubsystem")
         capture_pre_shuffle_deck(main_sub)
         bridge.is_shuffled = true
+        bridge.opened_after_shuffle = {}
     end)
-    install_hook("/Script/Bacchus.BCS_Glass:OpenToPlayer", function() end, function()
-        if not bridge.is_shuffled then
+    install_hook("/Script/Bacchus.BCS_Glass:OpenToPlayer", function() end, function(self_ctx)
+        if bridge.is_shuffled then
+            pcall(function()
+                local gobj = self_ctx and self_ctx:get() or nil
+                if is_valid(gobj) then
+                    bridge.opened_after_shuffle[safe_full_name(gobj)] = true
+                end
+            end)
+        else
             local main_sub = find_subsystem("BCS_MainGameSubsystem")
             capture_pre_shuffle_deck(main_sub)
         end
