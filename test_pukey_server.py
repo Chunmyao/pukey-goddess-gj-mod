@@ -302,6 +302,18 @@ def test_5_ui_widget_modes_and_back_actions() -> None:
     assert "use_trick" in trick_acts and "skip_trick" in trick_acts and "select_glass" not in trick_acts, (
         f"trick_phase mismatch: {trick_acts}"
     )
+    trick_target_raw = {
+        "mode": "trick_target",
+        "active_seat": "player_1",
+        "trick_cancel_available": True,
+        "glasses": [
+            {"slot": "left", "present": True, "selected_by": "none"},
+            {"slot": "center", "present": True, "selected_by": "none"},
+            {"slot": "right", "present": True, "selected_by": "none"},
+        ],
+    }
+    trick_target_acts = [a["action"] for a in _build_available_actions(trick_target_raw, "player_1")]
+    assert trick_target_acts == ["select_glass", "cancel_trick"], f"trick_target mismatch: {trick_target_acts}"
     # Cross-check: every widget kind declared in main.lua detect_top_ui() must exist in UI_MODES.
     lua_src = (ROOT / "ue4ss_mod" / "GameJackBridge" / "scripts" / "main.lua").read_text(encoding="utf-8")
     m_block = re.search(r"local priority = \{(.*?)\n\s*\}", lua_src, re.S)

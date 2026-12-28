@@ -1004,6 +1004,42 @@ local function build_snapshot()
     local input_lock_sub = find_subsystem("BCS_InputLockSubsystem")
     local input_locked = is_valid(input_lock_sub) and (select(1, safe_call(input_lock_sub, "IsInputLocked")) == true) or false
 
+    local selection_enabled = is_valid(sel_sub) and (select(1, safe_call(sel_sub, "IsSelectionEnabled")) == true) or false
+    local has_selectable_glass = false
+    pcall(function()
+        if is_valid(sel_sub) then
+            local reg = safe_get(sel_sub, "RegisteredActors")
+            if reg ~= nil and reg.ForEach ~= nil then
+                reg:ForEach(function(k, _)
+                    if has_selectable_glass then return end
+                    local actor = k
+                    pcall(function() actor = k:get() end)
+                    if is_valid(actor) and safe_class_short(actor):find("Glass", 1, true) then
+                        has_selectable_glass = true
+                    end
+                end)
+            end
+        end
+    end)
+
+    local trick_cancel_visible = false
+    pcall(function()
+        local tcb = is_valid(main_sub) and safe_get(main_sub, "TrickCancelButton") or nil
+        if is_valid(tcb) and is_top_viewport_widget_visible(tcb) then
+            trick_cancel_visible = true
+            return
+        end
+        local ok_tc, tlist = pcall(FindAllOf, "WB_Common_TrickCancelButton_C")
+        if ok_tc and type(tlist) == "table" then
+            for _, w in ipairs(tlist) do
+                if is_top_viewport_widget_visible(w) then
+                    trick_cancel_visible = true
+                    break
+                end
+            end
+        end
+    end)
+
     -- Determine high-level semantic mode.
     local ui_modes = {
         boot_notice = true,
@@ -1048,9 +1084,13 @@ local function build_snapshot()
             mode = "discard"
         elseif top_kind == "hand_choice" then
             mode = "board_reroll"
+        elseif trick_cancel_visible and (selection_enabled or has_selectable_glass) then
+            mode = "trick_target"
         elseif available_phase == 1 then
             mode = "trick_phase"
         elseif available_phase == 2 then
+            mode = "select_glass"
+        elseif selection_enabled and has_selectable_glass then
             mode = "select_glass"
         else
             mode = "duel_waiting"
@@ -1189,7 +1229,8 @@ local function build_snapshot()
             end
             return false
         end)(),
-        selection_enabled = is_valid(sel_sub) and (select(1, safe_call(sel_sub, "IsSelectionEnabled")) == true) or false,
+        selection_enabled = selection_enabled,
+        trick_cancel_available = trick_cancel_visible,
         debug_visible_widgets = debug_widgets,
         debug_selectable_actors = debug_actors,
         debug_chobi_cmds = debug_chobi_cmds,
@@ -1471,12 +1512,81 @@ local function execute_command(cmd)
             return
         end
         local sel_sub = find_subsystem("BCS_ActorSelectionSubsystem")
+        local in_trick_target = false
+        pcall(function()
+            local tcb = is_valid(main_sub) and safe_get(main_sub, "TrickCancelButton") or nil
+            if is_valid(tcb) and is_top_viewport_widget_visible(tcb) then
+                in_trick_target = true
+                return
+            end
+            local ok_tc, tlist = pcall(FindAllOf, "WB_Common_TrickCancelButton_C")
+            if ok_tc and type(tlist) == "table" then
+                for _, w in ipairs(tlist) do
+                    if is_top_viewport_widget_visible(w) then
+                        in_trick_target = true
+                        break
+                    end
+                end
+            end
+        end)
         if is_valid(sel_sub) then
             safe_call(sel_sub, "SetSelectedActor", glass)
         end
-        local _, ok_sel = safe_call(glass, "Select", player)
-        ok = ok_sel
-        if not ok then err_msg = "ABCS_Glass:Select failed" end
+        if in_trick_target and is_valid(sel_sub) then
+            local confirmed_del = safe_get(sel_sub, "OnSelectedActorConfirmed")
+            if confirmed_del ~= nil then
+                local _, ok_b = safe_call(confirmed_del, "Broadcast", glass)
+                ok = ok_b
+            end
+            if not ok then
+                local _, ok_sel = safe_call(glass, "Select", player)
+                ok = ok_sel
+            end
+            if not ok then err_msg = "trick target select_glass failed" end
+        else
+            local _, ok_sel = safe_call(glass, "Select", player)
+            ok = ok_sel
+            if not ok then err_msg = "ABCS_Glass:Select failed" end
+        end
+
+    elseif action == "cancel_trick" then
+        local main_sub = find_subsystem("BCS_MainGameSubsystem")
+        local tcb = is_valid(main_sub) and safe_get(main_sub, "TrickCancelButton") or nil
+        if not (is_valid(tcb) and is_top_viewport_widget_visible(tcb)) then
+            local ok_tc, tlist = pcall(FindAllOf, "WB_Common_TrickCancelButton_C")
+            if ok_tc and type(tlist) == "table" then
+                for _, w in ipairs(tlist) do
+                    if is_top_viewport_widget_visible(w) then
+                        tcb = w
+                        break
+                    end
+                end
+            end
+        end
+        if is_valid(tcb) then
+            local _, ok_h = safe_call(tcb, "HandleButtonClicked")
+            ok = ok_h
+            if not ok then
+                local _, ok_c = safe_call(tcb, "OnButtonClicked")
+                ok = ok_c
+            end
+        end
+        if not ok then
+            local ok_rs, rlist = pcall(FindAllOf, "BCS_RunSkillWidget")
+            if ok_rs and type(rlist) == "table" then
+                for _, rw in ipairs(rlist) do
+                    if is_valid(rw) and not safe_full_name(rw):find("Default__", 1, true) then
+                        local _, ok_cc = safe_call(rw, "CancelByTrickCancel")
+                        if ok_cc then ok = true; break end
+                    end
+                end
+            end
+        end
+        if not ok and is_valid(main_sub) then
+            local _, ok_cl = safe_call(main_sub, "CloseTrickCancelWindow")
+            ok = ok_cl
+        end
+        if not ok then err_msg = "cancel_trick failed" end
 
     elseif action == "use_trick" then
         local idx = tonumber(params.index)

@@ -686,6 +686,33 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
         )
         return actions
 
+    if mode == "trick_target":
+        glasses = raw.get("glasses") if isinstance(raw.get("glasses"), list) else []
+        selectable_slots = [
+            str(g["slot"])
+            for g in glasses
+            if isinstance(g, dict) and g.get("present")
+        ]
+        if selectable_slots:
+            actions.append(
+                {
+                    "action": "select_glass",
+                    "label": "选择技能目标酒杯",
+                    "desc": "为当前发动的酒诡卡选择目标酒杯",
+                    "params": {"slot": {"type": "enum", "values": selectable_slots}},
+                }
+            )
+        if raw.get("trick_cancel_available") is True:
+            actions.append(
+                {
+                    "action": "cancel_trick",
+                    "label": "取消酒诡卡",
+                    "desc": "取消当前正在选目标的酒诡卡，返回出卡阶段",
+                    "params": {},
+                }
+            )
+        return actions
+
     if mode == "select_glass":
         glasses = raw.get("glasses") if isinstance(raw.get("glasses"), list) else []
         selectable_slots = [
@@ -1717,7 +1744,7 @@ class PukeyGameJackServer:
                     transitioning = False
                     if (
                         not isinstance(self.backend, MockStateBackend)
-                        and ipc_action in ("click_nav", "ui_back", "board_accept", "open_game_menu")
+                        and ipc_action in ("click_nav", "ui_back", "board_accept", "open_game_menu", "use_trick", "skip_trick", "cancel_trick")
                     ):
                         prev_mode = str(raw_state.get("mode") or "")
                         start_fp = _state_fingerprint(raw_state)
