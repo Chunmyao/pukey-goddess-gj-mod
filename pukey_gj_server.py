@@ -1,4 +1,7 @@
-"""GameJack (GJ) v0.2 (+ v0.3-draft get_state) Server for PUKEY GODDESS SHOT TRICK.
+"""GameJack (GJ) v0.4 Server for PUKEY GODDESS SHOT TRICK.
+
+Backward-compatible with v0.2/v0.3 clients (0.x family). Adds v0.4
+`action_ack.settled_frame_id`, `action_ack.feedback`, and `get_asset` handling.
 
 Supports:
 - Stage 1 (default `--players 1`): Human seat (`player_1`) covering menus, dialogue,
@@ -43,7 +46,7 @@ DEFAULT_IPC_DIR = Path(
     r"\PUKEY_GODDESS_SHOT_TRICK\Binaries\Win64\ue4ss\Mods\GameJackBridge\ipc"
 )
 
-PROTOCOL_VERSION = "0.2"
+PROTOCOL_VERSION = "0.4"
 SEAT_PLAYER = "player_1"
 SEAT_BARTENDER = "player_2"
 
@@ -97,7 +100,7 @@ FORBIDDEN_KEYS = {
 FORBIDDEN_KEY_PREFIXES = ("omniscient_", "debug_", "_internal_")
 
 RULES_SUMMARY_PLAYER = (
-    "《酒鬼女神的酒诡》(GameJack v0.2) 简明规则（人类玩家位）：\n"
+    "《酒鬼女神的酒诡》(GameJack v0.4) 简明规则（人类玩家位）：\n"
     "1. 每回合桌上有 3 杯酒，你与恶魔酒保轮流选杯喝酒；任一方酒精度达到或超过上限即吐/爆（Bust）。\n"
     "2. 洗牌前可看到 3 杯酒的组合（无序），可选择锁定(board_accept)或花金币重随(board_reroll)。\n"
     "3. 洗牌后未翻开的杯子对你隐藏，绝不剧透；可使用酒诡卡(use_trick)翻杯、回酒或干扰对手。\n"
@@ -106,7 +109,7 @@ RULES_SUMMARY_PLAYER = (
 )
 
 RULES_SUMMARY_BARTENDER = (
-    "《酒鬼女神的酒诡》(GameJack v0.2) 简明规则（恶魔酒保位 player_2）：\n"
+    "《酒鬼女神的酒诡》(GameJack v0.4) 简明规则（恶魔酒保位 player_2）：\n"
     "1. 你是酒之恶魔 Femme Soule，目标是让玩家酒精度先达到或超过上限。\n"
     "2. 严格视角隔离：你无法看到玩家手牌，也无法看到仅对玩家翻开的杯子。\n"
     "3. 轮到你时使用 bartender_select_glass(slot) 选择尚未被拿走的酒杯。"
@@ -1116,6 +1119,40 @@ def _diff_state_events(
     return out
 
 
+def _build_action_feedback(
+    act_name: str,
+    *,
+    transitioning: bool = False,
+    prev_raw: dict[str, Any] | None = None,
+    curr_raw: dict[str, Any] | None = None,
+    reason: str | None = None,
+    summary: str | None = None,
+) -> dict[str, str]:
+    """Build a GameJack v0.4 action_ack.feedback payload using RFC-v0.4 outcome enums."""
+    prev_mode = str((prev_raw or {}).get("mode") or "")
+    curr_mode = str((curr_raw or {}).get("mode") or "")
+    if curr_mode in ("dialogue", "comic_event") and prev_mode not in ("dialogue", "comic_event"):
+        outcome = "triggered_cutscene"
+        fb_reason = reason or "entered_dialogue"
+        fb_summary = summary or f"已进入 {curr_mode}"
+    elif act_name == "wait":
+        outcome = "no_effect" if _state_fingerprint(prev_raw) == _state_fingerprint(curr_raw) else "applied"
+        fb_reason = reason or ("still_waiting" if outcome == "no_effect" else "state_changed")
+        fb_summary = summary or ("等待超时，画面暂未变化" if outcome == "no_effect" else f"已推进至 {curr_mode or '新状态'}")
+    elif transitioning:
+        outcome = "applied"
+        fb_reason = reason or "transitioning"
+        fb_summary = summary or f"{act_name} 已提交，界面过渡中"
+    else:
+        outcome = "applied"
+        fb_reason = reason or "action_applied"
+        if prev_mode and curr_mode and prev_mode != curr_mode:
+            fb_summary = summary or f"{act_name} 已生效（{prev_mode} → {curr_mode}）"
+        else:
+            fb_summary = summary or f"{act_name} 已生效"
+    return {"outcome": outcome, "reason": fb_reason, "summary": fb_summary}
+
+
 class PukeyGameJackServer:
     def __init__(
         self,
@@ -1404,6 +1441,23 @@ class PukeyGameJackServer:
                     await ws.send(json.dumps(self._frame_for_seat(assigned_seat.seat_id), ensure_ascii=False))
                     continue
 
+                if t == "get_asset":
+                    if msg.get("seat_token") != assigned_seat.seat_token:
+                        await ws.send(json.dumps({"type": "error", "error": "seat_invalid"}))
+                        continue
+                    asset_id = str(msg.get("asset_id") or "")
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "error",
+                                "error": "asset_not_found",
+                                "detail": f"No visible asset exposed for asset_id={asset_id!r}",
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                    continue
+
                 if t != "semantic_action":
                     await ws.send(json.dumps({"type": "error", "error": "unknown_message"}))
                     continue
@@ -1471,11 +1525,24 @@ class PukeyGameJackServer:
                             and self._last_broadcast_mode in ("dialogue", "comic_event")
                             and curr_mode not in ("dialogue", "comic_event")
                         ):
-                            ack = {"type": "action_ack", "action_id": aid, "ok": True}
+                            self.frame_id += 1
+                            settled_fid = self.frame_id
+                            ack: dict[str, Any] = {
+                                "type": "action_ack",
+                                "action_id": aid,
+                                "ok": True,
+                                "settled_frame_id": settled_fid,
+                                "feedback": _build_action_feedback(
+                                    "dialogue_next",
+                                    prev_raw=raw_state,
+                                    curr_raw=raw_state,
+                                    reason="auto_advanced",
+                                    summary=f"对话已自动推进至 {curr_mode}",
+                                ),
+                            }
                             if aid:
                                 self.ack_cache[aid] = ack
                             await ws.send(json.dumps(ack, ensure_ascii=False))
-                            self.frame_id += 1
                             await self._broadcast_all(
                                 events=[{"urgency": "normal", "trust": "system", "text": f"对话已自动推进至 {curr_mode}"}]
                             )
@@ -1526,11 +1593,23 @@ class PukeyGameJackServer:
                                 or str(latest.get("mode") or "") not in ("duel_waiting", "idle")
                             ):
                                 break
-                        ack = {"type": "action_ack", "action_id": aid, "ok": True}
+                        after_wait = self._current_raw()
+                        self.frame_id += 1
+                        settled_fid = self.frame_id
+                        ack = {
+                            "type": "action_ack",
+                            "action_id": aid,
+                            "ok": True,
+                            "settled_frame_id": settled_fid,
+                            "feedback": _build_action_feedback(
+                                "wait",
+                                prev_raw=raw_state,
+                                curr_raw=after_wait if isinstance(after_wait, dict) else raw_state,
+                            ),
+                        }
                         if aid:
                             self.ack_cache[aid] = ack
                         await ws.send(json.dumps(ack, ensure_ascii=False))
-                        self.frame_id += 1
                         await self._broadcast_all()
                         continue
 
@@ -1592,14 +1671,26 @@ class PukeyGameJackServer:
                         else:
                             transitioning = True
 
-                    ack: dict[str, Any] = {"type": "action_ack", "action_id": aid, "ok": True}
+                    after_raw = self._current_raw()
+                    self.frame_id += 1
+                    settled_fid = self.frame_id
+                    ack: dict[str, Any] = {
+                        "type": "action_ack",
+                        "action_id": aid,
+                        "ok": True,
+                        "settled_frame_id": settled_fid,
+                        "feedback": _build_action_feedback(
+                            ipc_action,
+                            transitioning=transitioning,
+                            prev_raw=raw_state,
+                            curr_raw=after_raw if isinstance(after_raw, dict) else raw_state,
+                        ),
+                    }
                     if transitioning:
                         ack["transitioning"] = True
                     if aid:
                         self.ack_cache[aid] = ack
                     await ws.send(json.dumps(ack, ensure_ascii=False))
-
-                    self.frame_id += 1
                     await self._broadcast_all()
         except websockets.ConnectionClosed:
             pass
@@ -1636,7 +1727,7 @@ async def _serve(
     mode_label = f"MOCK({scenario})" if mock else f"IPC({ipc_dir})"
     iso_label = "strict" if not allow_omniscient else "standard"
     logger.info(
-        "Starting GameJack v0.2 server for PUKEY GODDESS SHOT TRICK on ws://%s:%d [players=%d, %s, isolation=%s]",
+        "Starting GameJack v0.4 server for PUKEY GODDESS SHOT TRICK on ws://%s:%d [players=%d, %s, isolation=%s]",
         host,
         port,
         players,
@@ -1662,7 +1753,7 @@ async def _serve(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="GameJack v0.2 Server for PUKEY GODDESS SHOT TRICK")
+    parser = argparse.ArgumentParser(description="GameJack v0.4 Server for PUKEY GODDESS SHOT TRICK")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8767, help="Bind port (default: 8767)")
     parser.add_argument("--ipc-dir", type=Path, default=DEFAULT_IPC_DIR, help="Path to GameJackBridge/ipc/")

@@ -512,8 +512,47 @@ async def test_7_strict_isolation_and_canary_guards() -> None:
     print("[PASS] 7. 严格隔离与金丝雀防泄漏：前缀过滤、UE5 类名剥离与 --strict-isolation 降级通过")
 
 
+async def test_8_v04_protocol_feedback_and_get_asset() -> None:
+    async with _run_mock_server(players=1, scenario="search") as uri:
+        async with websockets.connect(uri, proxy=None) as ws:
+            await ws.send(json.dumps({"type": "join", "protocol": "0.4", "name": "V04Probe"}))
+            joined = json.loads(await ws.recv())
+            assert joined["type"] == "joined" and joined["protocol"] == "0.4"
+            tok = joined["seat_token"]
+            f1 = json.loads(await ws.recv())
+            assert f1["protocol"] == "0.4"
+
+            # Verify get_asset returns standard RFC-v0.4 asset_not_found error.
+            await ws.send(json.dumps({"type": "get_asset", "seat_token": tok, "asset_id": "sprite:missing"}))
+            err = json.loads(await ws.recv())
+            assert err["type"] == "error" and err["error"] == "asset_not_found"
+
+            # Verify action_ack includes settled_frame_id matching the next frame and feedback.outcome.
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "semantic_action",
+                        "seat_token": tok,
+                        "action_id": "v04_srch_001",
+                        "frame_id": f1["frame_id"],
+                        "action": "search_interact",
+                        "params": {"spot": "Gramophone"},
+                    }
+                )
+            )
+            ack = json.loads(await ws.recv())
+            f2 = json.loads(await ws.recv())
+            assert ack["ok"] is True
+            assert ack["settled_frame_id"] == f2["frame_id"]
+            assert isinstance(ack.get("feedback"), dict)
+            assert ack["feedback"]["outcome"] in ("applied", "turned", "blocked", "no_effect", "triggered_cutscene")
+            assert ack["feedback"].get("summary")
+
+    print("[PASS] 8. GameJack v0.4 协议协商、settled_frame_id、feedback 回执与 get_asset 标准错误通过")
+
+
 async def main() -> None:
-    print("PUKEY GODDESS SHOT TRICK — GameJack v0.2 Offline Test Suite")
+    print("PUKEY GODDESS SHOT TRICK — GameJack v0.4 Offline Test Suite")
     print("=" * 72)
     await test_1_single_player_anti_spoiler()
     await test_2_single_player_blackbox_conformance()
@@ -522,8 +561,9 @@ async def main() -> None:
     test_5_ui_widget_modes_and_back_actions()
     await test_6_waiting_race_diff_events_and_stale_dialogue()
     await test_7_strict_isolation_and_canary_guards()
+    await test_8_v04_protocol_feedback_and_get_asset()
     print("=" * 72)
-    print("ALL 7/7 OFFLINE TEST SUITES PASSED!")
+    print("ALL 8/8 OFFLINE TEST SUITES PASSED!")
 
 
 if __name__ == "__main__":
