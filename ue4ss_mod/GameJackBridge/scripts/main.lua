@@ -1512,37 +1512,81 @@ local function execute_command(cmd)
             return
         end
         local sel_sub = find_subsystem("BCS_ActorSelectionSubsystem")
-        local in_trick_target = false
-        pcall(function()
-            local tcb = is_valid(main_sub) and safe_get(main_sub, "TrickCancelButton") or nil
-            if is_valid(tcb) and is_top_viewport_widget_visible(tcb) then
-                in_trick_target = true
-                return
-            end
-            local ok_tc, tlist = pcall(FindAllOf, "WB_Common_TrickCancelButton_C")
-            if ok_tc and type(tlist) == "table" then
-                for _, w in ipairs(tlist) do
-                    if is_top_viewport_widget_visible(w) then
-                        in_trick_target = true
-                        break
+        local in_trick_target = safe_get(glass, "WaitSelectForSkill") == true
+        if not in_trick_target then
+            pcall(function()
+                local tcb = is_valid(main_sub) and safe_get(main_sub, "TrickCancelButton") or nil
+                if is_valid(tcb) and is_top_viewport_widget_visible(tcb) then
+                    in_trick_target = true
+                    return
+                end
+                local ok_tc, tlist = pcall(FindAllOf, "WB_Common_TrickCancelButton_C")
+                if ok_tc and type(tlist) == "table" then
+                    for _, w in ipairs(tlist) do
+                        if is_top_viewport_widget_visible(w) then
+                            in_trick_target = true
+                            break
+                        end
                     end
                 end
-            end
-        end)
+            end)
+        end
         if is_valid(sel_sub) then
             safe_call(sel_sub, "SetSelectedActor", glass)
         end
-        if in_trick_target and is_valid(sel_sub) then
-            local confirmed_del = safe_get(sel_sub, "OnSelectedActorConfirmed")
-            if confirmed_del ~= nil then
-                local _, ok_b = safe_call(confirmed_del, "Broadcast", glass)
-                ok = ok_b
+        if in_trick_target then
+            -- 1. Try native mouse-click Blueprint event on BP_Glass_C (exact human input path).
+            safe_call(glass, "ReceiveActorBeginCursorOver")
+            local click_ok, click_err = pcall(function()
+                local fn = glass.ReceiveActorOnClicked
+                if fn == nil then error("missing ReceiveActorOnClicked") end
+                fn(glass, { KeyName = FName("LeftMouseButton") })
+            end)
+            local still_waiting = safe_get(glass, "WaitSelectForSkill") == true
+            if click_ok and not still_waiting then
+                ok = true
+                log("select_glass trick_target: ReceiveActorOnClicked succeeded for " .. slot)
+            else
+                -- 2. Fallback: invoke OnSelected / OnSelectedGlass directly on the active GA_SkillEffect_SelectGlass_* ability.
+                local ga_specs = {
+                    { cls = "GA_SkillEffect_SelectGlass_CheckGlassAlcohol_C", fn = "OnSelected" },
+                    { cls = "GA_SkillEffect_SelectGlass_RemoveGlass_C", fn = "OnSelected" },
+                    { cls = "GA_SkillEffect_SelectGlass_ChangeDrinkByCoinflip_C", fn = "OnSelected" },
+                    { cls = "GA_SkillEffect_SelectGlass_MultiplyAlcohol_C", fn = "OnSelectedGlass" },
+                }
+                local found_active_ga = false
+                for _, spec in ipairs(ga_specs) do
+                    local ok_f, glist = pcall(FindAllOf, spec.cls)
+                    if ok_f and type(glist) == "table" then
+                        for _, ga in ipairs(glist) do
+                            if is_valid(ga) and not safe_full_name(ga):find("Default__", 1, true) then
+                                local is_act, ok_a = safe_call(ga, "IsActive")
+                                if ok_a and is_act == true then
+                                    found_active_ga = true
+                                    local _, ok_cb = safe_call(ga, spec.fn, glass)
+                                    if ok_cb then
+                                        ok = true
+                                        log("select_glass trick_target: " .. spec.cls .. ":" .. spec.fn .. " succeeded for " .. slot)
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    if ok then break end
+                end
+                if not ok and click_ok and not found_active_ga then
+                    -- ReceiveActorOnClicked succeeded and no GA_SkillEffect_SelectGlass_* remains active.
+                    ok = true
+                    log("select_glass trick_target: ReceiveActorOnClicked completed (no active GA) for " .. slot)
+                elseif not ok then
+                    err_msg = "trick_target select_glass failed (click_ok=" .. tostring(click_ok)
+                        .. ", still_waiting=" .. tostring(still_waiting)
+                        .. ", active_ga=" .. tostring(found_active_ga)
+                        .. ", click_err=" .. tostring(click_err) .. ")"
+                    log(err_msg)
+                end
             end
-            if not ok then
-                local _, ok_sel = safe_call(glass, "Select", player)
-                ok = ok_sel
-            end
-            if not ok then err_msg = "trick target select_glass failed" end
         else
             local _, ok_sel = safe_call(glass, "Select", player)
             ok = ok_sel
