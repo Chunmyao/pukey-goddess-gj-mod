@@ -740,11 +740,15 @@ local function build_snapshot()
 
     local ui_buttons_out = json.array()
     for i, b in ipairs(nav_btns) do
-        ui_buttons_out[i] = json.object({
+        local btn_obj = {
             index = i - 1,
             label = b.label,
             class_name = b.class_name,
-        })
+        }
+        if b.enabled == false then btn_obj.enabled = false end
+        if b.lock_reason and b.lock_reason ~= "" then btn_obj.lock_reason = b.lock_reason end
+        if b.destructive == true then btn_obj.destructive = true end
+        ui_buttons_out[i] = json.object(btn_obj)
     end
 
     local ui_info = json.null
