@@ -9,3 +9,5 @@ ipc/
 *.tmp
 AGENTS.md
 mcp_token.txt
+replays/
+*.jsonl

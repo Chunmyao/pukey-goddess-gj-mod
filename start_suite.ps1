@@ -105,9 +105,6 @@ try {
             "--spectator-thought-url", $ThoughtUrl,
             "--spectator-directives-url", $DirUrl
         )
-        if ($RecordJsonl) {
-            $GwArgs += @("--record-jsonl", $RecordJsonl)
-        }
         Write-Host "[3/3] Starting MCP HTTP Gateway on port $GatewayPort (Ctrl+C to stop all)..." -ForegroundColor Green
         & $Py @GwArgs
     }
