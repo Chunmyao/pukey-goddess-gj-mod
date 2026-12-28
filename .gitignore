@@ -8,3 +8,4 @@ third_party/
 ipc/
 *.tmp
 AGENTS.md
+mcp_token.txt

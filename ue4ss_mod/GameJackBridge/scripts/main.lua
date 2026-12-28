@@ -1313,8 +1313,7 @@ local function execute_command(cmd)
                 end
                 if is_valid(pc) and target_name then
                     if cur_name() ~= target_name then
-                        -- Sweep UINavigation directions (2=Down, 3=Up, 0=Left, 1=Right) until CurrentComponent matches.
-                        -- Never click if target was not actually reached (prevents fake-success or wrong-button clicks).
+                        -- Pass 1: single-axis sweep (2=Down, 3=Up, 0=Left, 1=Right).
                         for _, dir in ipairs({ 2, 3, 0, 1 }) do
                             if cur_name() == target_name then break end
                             for _ = 1, 16 do
@@ -1325,11 +1324,34 @@ local function execute_command(cmd)
                             end
                         end
                     end
+                    if cur_name() ~= target_name then
+                        -- Pass 2: 2D grid fallback (step across rows/columns for grid menus like trick_list).
+                        for _, row_dir in ipairs({ 2, 3 }) do
+                            if cur_name() == target_name then break end
+                            for _ = 1, 8 do
+                                local before_row = cur_name()
+                                safe_call(pc, "NavigateInDirection", row_dir, 0)
+                                if cur_name() == target_name then break end
+                                for _, col_dir in ipairs({ 1, 0 }) do
+                                    if cur_name() == target_name then break end
+                                    for _ = 1, 8 do
+                                        local before_col = cur_name()
+                                        safe_call(pc, "NavigateInDirection", col_dir, 0)
+                                        local after_col = cur_name()
+                                        if after_col == target_name or after_col == before_col then break end
+                                    end
+                                end
+                                if cur_name() == target_name or cur_name() == before_row then break end
+                            end
+                        end
+                    end
                     if cur_name() == target_name then
                         _, call_ok = safe_call(pc, "SimulateSelect")
                     else
                         err_msg = "UINav could not navigate to " .. tostring(target_name) .. " (stuck at " .. tostring(cur_name()) .. ")"
                     end
+                else
+                    err_msg = "UINavPC unavailable or target widget invalid for " .. tostring(target_name)
                 end
             end
         else
@@ -1356,7 +1378,7 @@ local function execute_command(cmd)
         end
         if call_ok then
             ok = true
-        else
+        elseif err_msg == "" then
             err_msg = tostring(entry.click_method or "OnButtonClicked") .. " failed on " .. tostring(entry.class_name)
         end
 
@@ -1859,9 +1881,18 @@ local function start_bridge()
     install_hooks()
     log("GameJackBridge loaded. IPC dir: " .. IPC_DIR)
     if LoopAsync ~= nil and ExecuteInGameThread ~= nil then
+        bridge.tick_running = false
         LoopAsync(150, function()
+            if bridge.tick_running then
+                return false -- previous game-thread tick still running; skip to prevent queue pileup
+            end
+            bridge.tick_running = true
             ExecuteInGameThread(function()
-                poll_tick()
+                local ok_t, err_t = pcall(poll_tick)
+                bridge.tick_running = false
+                if not ok_t then
+                    log("poll_tick uncaught error: " .. tostring(err_t))
+                end
             end)
             return false -- keep looping
         end)
