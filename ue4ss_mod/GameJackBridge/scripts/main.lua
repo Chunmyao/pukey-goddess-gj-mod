@@ -273,7 +273,7 @@ local function collect_nav_buttons_from_widget(w, kind)
     local buttons = {}
     local seen_addr = {}
 
-    local function is_btn_enabled(btn)
+    local function is_btn_enabled(btn, allow_fading)
         local en, ok_e = safe_call(btn, "GetIsEnabled")
         if ok_e and en == false then return false end
         local can_nav, ok_n = safe_call(btn, "CanBeNavigated")
@@ -282,14 +282,18 @@ local function collect_nav_buttons_from_widget(w, kind)
         if ok_ve and type(vis_enum) == "number" and (vis_enum == 1 or vis_enum == 2 or vis_enum == 3) then
             return false
         end
-        local op, ok_op = safe_call(btn, "GetRenderOpacity")
-        if ok_op and type(op) == "number" and op < 0.55 then return false end
+        if not allow_fading then
+            local op, ok_op = safe_call(btn, "GetRenderOpacity")
+            if ok_op and type(op) == "number" and op < 0.55 then return false end
+        end
         local inner_nav = safe_get(btn, "NavButton")
         if is_valid(inner_nav) then
             local ien, ok_ie = safe_call(inner_nav, "GetIsEnabled")
             if ok_ie and ien == false then return false end
-            local iop, ok_iop = safe_call(inner_nav, "GetRenderOpacity")
-            if ok_iop and type(iop) == "number" and iop < 0.55 then return false end
+            if not allow_fading then
+                local iop, ok_iop = safe_call(inner_nav, "GetRenderOpacity")
+                if ok_iop and type(iop) == "number" and iop < 0.55 then return false end
+            end
         end
         return true
     end
@@ -300,7 +304,8 @@ local function collect_nav_buttons_from_widget(w, kind)
         if not addr or seen_addr[addr] then return end
         local vis, ok_v = safe_call(btn, "IsVisible")
         if ok_v and vis == false then return end
-        if not is_btn_enabled(btn) then return end
+        local allow_fading = (type(extra) == "table" and extra.allow_fading == true)
+        if not is_btn_enabled(btn, allow_fading) then return end
         local label = (type(extra) == "table" and extra.force_label and extra.force_label ~= "") and extra.force_label or read_nav_label(btn)
         if label == "" then label = fallback_label or safe_class_short(btn) end
         seen_addr[addr] = true
@@ -427,7 +432,10 @@ local function collect_nav_buttons_from_widget(w, kind)
         }
         for _, td in ipairs(title_defs) do
             if not (no_save and (td[1] == "Button_Continue" or td[1] == "Button_DeleteSaveGame")) then
-                push_btn(safe_get(w, td[1]), td[2], "OnButtonClicked", td[3] and { parent_handler = td[3] } or nil)
+                local extra = { allow_fading = true }
+                if td[3] then extra.parent_handler = td[3] end
+                if td[1] == "Button_DeleteSaveGame" then extra.destructive = true end
+                push_btn(safe_get(w, td[1]), td[2], "OnButtonClicked", extra)
             end
         end
     elseif kind == "hand_choice" then
