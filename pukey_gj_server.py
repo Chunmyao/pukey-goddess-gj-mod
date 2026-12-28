@@ -139,10 +139,26 @@ def _sanitize_ui_for_view(ui_raw: Any, omniscient: bool) -> dict[str, Any] | Non
     for idx, b in enumerate(ui_raw.get("buttons") or []):
         if not isinstance(b, dict):
             continue
-        buttons_out.append({
+        item: dict[str, Any] = {
             "index": b.get("index", idx),
             "label": str(b.get("label") or ""),
-        })
+        }
+        # Sparse optional semantic states (omitted when default/absent).
+        if b.get("enabled") is False:
+            item["enabled"] = False
+        if b.get("lock_reason"):
+            item["lock_reason"] = str(b["lock_reason"])
+        if b.get("selected") is True:
+            item["selected"] = True
+        if b.get("checked") is True:
+            item["checked"] = True
+        if b.get("destructive") is True:
+            item["destructive"] = True
+        if b.get("ready") is False:
+            item["ready"] = False
+        if b.get("cost") is not None and b.get("cost") != "":
+            item["cost"] = b["cost"]
+        buttons_out.append(item)
     return {
         "kind": str(ui_raw.get("kind") or ""),
         "text": str(ui_raw.get("text") or ""),
@@ -549,18 +565,26 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
                     }
                 )
         if buttons:
-            indices = [int(b["index"]) for b in buttons if isinstance(b, dict) and isinstance(b.get("index"), int)]
+            enabled_buttons = [
+                b for b in buttons
+                if isinstance(b, dict) and isinstance(b.get("index"), int) and b.get("enabled", True) is not False
+            ]
+            indices = [int(b["index"]) for b in enabled_buttons]
             if indices:
                 labels = ", ".join(
-                    f"{b.get('index')}={b.get('label', '')}" for b in buttons[:12] if isinstance(b, dict)
+                    f"{b.get('index')}={b.get('label', '')}{' [危险]' if b.get('destructive') is True else ''}"
+                    for b in enabled_buttons[:12]
                 )
                 actions.append(
                     {
                         "action": "click_nav",
                         "label": "点击菜单按钮",
-                        "desc": f"点击当前界面的按钮（可选：{labels}）",
+                        "desc": f"点击当前界面的可用按钮（可选：{labels}）",
                         "params": {
                             "button_index": {
+                                "type": "enum",
+                                "values": indices,
+                            } if len(indices) <= 20 else {
                                 "type": "int",
                                 "min": min(indices),
                                 "max": max(indices),
@@ -1632,6 +1656,45 @@ class PukeyGameJackServer:
                             )
                             continue
                         ipc_params = {"point_id": pid}
+                        srch_raw = raw_state.get("search") if isinstance(raw_state.get("search"), dict) else {}
+                        for sp in (srch_raw.get("spots") or []):
+                            if isinstance(sp, dict) and sp.get("point_id") == pid and not sp.get("can_interact"):
+                                ack = {
+                                    "type": "action_ack",
+                                    "action_id": aid,
+                                    "ok": False,
+                                    "error": "illegal_action",
+                                    "detail": f"Spot {spot!r} is locked or not currently interactable",
+                                    "feedback": {"outcome": "blocked", "reason": "spot_not_interactable"},
+                                }
+                                if aid:
+                                    self.ack_cache[aid] = ack
+                                await ws.send(json.dumps(ack, ensure_ascii=False))
+                                ipc_action = ""
+                                break
+                        if not ipc_action:
+                            continue
+                    elif ipc_action == "click_nav" and isinstance(ipc_params.get("button_index"), int):
+                        ui_raw = raw_state.get("ui") if isinstance(raw_state.get("ui"), dict) else {}
+                        target_idx = ipc_params["button_index"]
+                        for b in (ui_raw.get("buttons") or []):
+                            if isinstance(b, dict) and b.get("index") == target_idx and b.get("enabled") is False:
+                                reason = str(b.get("lock_reason") or "button_disabled")
+                                ack = {
+                                    "type": "action_ack",
+                                    "action_id": aid,
+                                    "ok": False,
+                                    "error": "illegal_action",
+                                    "detail": f"Button {target_idx} is disabled/locked ({reason})",
+                                    "feedback": {"outcome": "blocked", "reason": reason},
+                                }
+                                if aid:
+                                    self.ack_cache[aid] = ack
+                                await ws.send(json.dumps(ack, ensure_ascii=False))
+                                ipc_action = ""
+                                break
+                        if not ipc_action:
+                            continue
 
                     ok, err_code, detail = await self.backend.send_command(ipc_action, ipc_params)
                     if not ok and ipc_action == "dialogue_next":

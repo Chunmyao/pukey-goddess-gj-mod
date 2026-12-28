@@ -1229,6 +1229,10 @@ local function execute_command(cmd)
             write_ack(cmd_id, false, "illegal_action", "button_index not available: " .. tostring(idx))
             return
         end
+        if entry.enabled == false then
+            write_ack(cmd_id, false, "illegal_action", "button locked/disabled: " .. tostring(idx))
+            return
+        end
         local call_ok = false
         if entry.kind == "boot_notice" then
             if is_valid(bridge.active_ui_widget) then
@@ -1702,6 +1706,11 @@ local function execute_command(cmd)
         end
         if not is_valid(target) then
             write_ack(cmd_id, false, "illegal_action", "InteractObject not found for point_id=" .. tostring(pid))
+            return
+        end
+        local can_i, ok_ci = safe_call(target, "CanInteract")
+        if ok_ci and can_i == false then
+            write_ack(cmd_id, false, "illegal_action", "spot not currently interactable for point_id=" .. tostring(pid))
             return
         end
         local player_pawn = safe_get(search_sub, "SearchModePlayer")
