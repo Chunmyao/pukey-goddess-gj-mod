@@ -162,7 +162,28 @@ HTML_PAGE = r"""<!doctype html>
   .item.thought { border-left: 3px solid var(--accent); }
   .item.action { border-left: 3px solid var(--info); }
   .item.directive { border-left: 3px solid var(--warn); background: rgba(245,158,11,.08); }
-  .item .meta { font-size: 10.5px; color: var(--muted); margin-bottom: 3px; font-family: var(--mono); }
+  .item .meta { font-size: 10.5px; color: var(--muted); margin-bottom: 4px; font-family: var(--mono); }
+  .item.outcome-fail { border-left: 3px solid var(--rose); background: rgba(251,113,133,.08); }
+  .item.outcome-warn { border-left: 3px solid var(--warn); background: rgba(251,191,36,.07); }
+  .item .exec-line, .item .intent-line, .item .thought-body, .item .result-line {
+    margin-top: 4px; font-size: 12px; line-height: 1.48;
+  }
+  .item .intent-line { color: #fde68a; }
+  .item .intent-line.same-intent { color: var(--muted); }
+  .item .thought-body { color: #cbd5e1; }
+  .item .result-line { color: #a7f3d0; }
+  .item .result-line.warn { color: #fde68a; }
+  .item .result-line.fail { color: #fecdd3; }
+  .exec-tag, .intent-tag, .thought-tag, .result-tag {
+    display: inline-block; margin-right: 6px; padding: 1px 5px; border-radius: 4px;
+    font-size: 10px; font-weight: 700; vertical-align: 1px;
+  }
+  .exec-tag { background: rgba(56,189,248,.18); color: #7dd3fc; }
+  .intent-tag { background: rgba(251,191,36,.18); color: #fde68a; }
+  .thought-tag { background: rgba(192,132,252,.18); color: #e9d5ff; }
+  .result-tag { background: rgba(52,211,153,.18); color: #a7f3d0; }
+  .result-line.warn .result-tag { background: rgba(251,191,36,.2); color: #fde68a; }
+  .result-line.fail .result-tag { background: rgba(251,113,133,.22); color: #fecdd3; }
   @media (max-width: 980px) {
     main { grid-template-columns: 1fr; overflow: auto; }
     body { height: auto; min-height: 100vh; overflow: auto; }
@@ -268,18 +289,61 @@ HTML_PAGE = r"""<!doctype html>
 let isPaused = false;
 let currentView = 'public';
 let persistCount = 0;
+let lastIntent = '';
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
-function addFeed(cls, meta, body) {
+function formatExecution(act, params) {
+  if (!act) return '';
+  const p = (params && typeof params === 'object') ? params : {};
+  const labels = {
+    gamejack_join: '加入游戏',
+    click_nav: p.button_index != null ? `点击按钮 #${p.button_index}` : '点击界面按钮',
+    dialogue_next: '推进对话',
+    board_accept: '锁定当前酒组合',
+    board_reroll: '重随酒组合',
+    select_glass: p.slot ? `选杯：${p.slot}` : '选杯',
+    use_trick: p.index != null ? `使用酒诡卡 #${p.index}` : '使用酒诡卡',
+    skip_trick: '跳过酒诡卡',
+    search_interact: p.spot ? `调查：${p.spot}` : '调查地点',
+    ui_back: '返回/关闭界面',
+    open_game_menu: '打开菜单',
+    wait: '等待',
+  };
+  if (labels[act]) return labels[act];
+  const extra = Object.keys(p).length ? ' ' + JSON.stringify(p) : '';
+  return `${act}${extra}`;
+}
+
+function addFeed(cls, meta, body, intent = '', execText = '', sameIntent = false, outcome = null) {
   const feed = document.getElementById('feed');
   const div = document.createElement('div');
-  div.className = 'item ' + cls;
-  div.innerHTML = `<div class="meta">${esc(meta)}</div>${esc(body)}`;
+  const outStatus = (outcome && outcome.status) ? outcome.status : '';
+  const extraCls = outStatus === 'fail' ? ' outcome-fail' : (outStatus === 'warn' ? ' outcome-warn' : '');
+  div.className = 'item ' + cls + extraCls;
+  let html = `<div class="meta">${esc(meta)}</div>`;
+  if (execText) {
+    html += `<div class="exec-line"><span class="exec-tag">计划执行</span>${esc(execText)}</div>`;
+  }
+  if (intent) {
+    const iCls = sameIntent ? 'intent-line same-intent' : 'intent-line';
+    const iTag = sameIntent ? '同上意图' : '意图';
+    html += `<div class="${iCls}"><span class="intent-tag">${iTag}</span>${esc(intent)}</div>`;
+  }
+  if (body) {
+    const bodyPrefix = (intent || execText) ? `<span class="thought-tag">预期思考</span>` : '';
+    html += `<div class="thought-body">${bodyPrefix}${esc(body)}</div>`;
+  }
+  if (outcome && outcome.summary) {
+    const rCls = outStatus === 'fail' ? 'result-line fail' : (outStatus === 'warn' ? 'result-line warn' : 'result-line');
+    const rTag = outStatus === 'fail' ? '失败/空挥' : (outStatus === 'warn' ? '实际(偏差)' : '实际结果');
+    html += `<div class="${rCls}"><span class="result-tag">${rTag}</span>${esc(outcome.summary)}</div>`;
+  }
+  div.innerHTML = html;
   feed.prepend(div);
-  while (feed.children.length > 120) feed.removeChild(feed.lastChild);
+  while (feed.children.length > 50) feed.removeChild(feed.lastChild);
 }
 
 async function switchView(mode) {
@@ -448,10 +512,23 @@ es.onmessage = (ev) => {
     renderFrame(msg.frame);
   } else if (msg.type === 'thought' && msg.data) {
     const d = msg.data;
-    const tool = d.tool || d.action || 'thought';
-    const text = d.thought || d.text || JSON.stringify(d);
+    const agent = d.agent || 'Muse';
+    const metaParts = [agent];
+    if (d.before_frame_id != null && d.frame_id != null && d.before_frame_id !== d.frame_id) {
+      metaParts.push(`#${d.before_frame_id}→#${d.frame_id}`);
+    } else if (d.frame_id != null) {
+      metaParts.push(`#${d.frame_id}`);
+    }
+    if (typeof d.latency_ms === 'number') metaParts.push(`${d.latency_ms}ms`);
+    if (d.ts) metaParts.push(d.ts);
+    const execText = formatExecution(d.action || d.tool, d.params);
+    const intent = (d.intent || '').trim();
+    const sameIntent = !!intent && intent === lastIntent;
+    if (intent) lastIntent = intent;
+    const thought = (d.thought || '').trim();
+    const fallback = (!intent && !thought && !execText) ? (d.reason || d.text || JSON.stringify(d)) : '';
     const isAct = !!d.action;
-    addFeed(isAct ? 'action' : 'thought', `Muse · ${tool}${d.ts ? ' · ' + d.ts : ''}`, text);
+    addFeed(isAct ? 'action' : 'thought', metaParts.join(' · '), thought || fallback, intent, execText, sameIntent, d.outcome || null);
   } else if (msg.type === 'directive' && msg.data) {
     const d = msg.data;
     if (typeof d.persistent_count === 'number') {
