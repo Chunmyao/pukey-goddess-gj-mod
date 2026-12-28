@@ -950,6 +950,7 @@ def _build_frame(
 
     actions: list[dict[str, Any]] = [] if spectator else _build_available_actions(raw, seat_id)
 
+    event_fallback_text: str | None = None
     if mode == "search_mode":
         open_spots = [s["spot"] for s in search_spots_pub if s["can_interact"]]
         summary = (
@@ -958,25 +959,30 @@ def _build_frame(
             + (f" 等{len(open_spots)}处" if len(open_spots) > 8 else "")
         )
     elif in_main:
-        if mode == "board_reroll":
+        base_duel_summary = (
+            f"[{mode}] R{world['round']} T{world['turn']} active={active_seat} | "
+            f"你 {self_public['alcohol']}/{self_public['alcohol_max']} | "
+            f"对手 {opponents[0]['alcohol']}/{opponents[0]['alcohol_max']}"
+        )
+        # Never dump per-slot left/center/right drinks into rolling events_safe history;
+        # live slot visibility always comes from world.glasses on the current frame.
+        event_fallback_text = base_duel_summary
+        present_glasses = [g for g in glasses_view if g["present"]]
+        is_preshuffle_preview = (
+            not world["is_shuffled"]
+            and len(present_glasses) == 3
+            and all(g["known"] for g in present_glasses)
+        )
+        if mode == "board_reroll" or is_preshuffle_preview:
             dealt = world.get("dealt_drinks") or []
             dealt_desc = ", ".join(
                 f"{d.get('name', '?')}({d.get('alcohol', '?')})"
                 for d in dealt
                 if isinstance(d, dict)
             )
-            summary = (
-                f"[{mode}] R{world['round']} T{world['turn']} active={active_seat} | "
-                f"你 {self_public['alcohol']}/{self_public['alcohol_max']} | "
-                f"对手 {opponents[0]['alcohol']}/{opponents[0]['alcohol_max']} | "
-                f"本轮3杯: {dealt_desc or '发牌中'}"
-            )
+            summary = f"{base_duel_summary} | 本轮3杯: {dealt_desc or '发牌中'}"
         elif mode == "duel_waiting":
-            summary = (
-                f"[{mode}] R{world['round']} T{world['turn']} active={active_seat} | "
-                f"你 {self_public['alcohol']}/{self_public['alcohol_max']} | "
-                f"对手 {opponents[0]['alcohol']}/{opponents[0]['alcohol_max']} | 杯: 过渡中"
-            )
+            summary = f"{base_duel_summary} | 杯: 过渡中"
         else:
             g_desc = " ".join(
                 f"{g['slot']}:"
@@ -985,14 +991,9 @@ def _build_frame(
                     if g["known"] and g.get("drink")
                     else ("已选" if g["selected_by"] != "none" else "未知")
                 )
-                for g in glasses_view
-                if g["present"]
+                for g in present_glasses
             )
-            summary = (
-                f"[{mode}] R{world['round']} T{world['turn']} active={active_seat} | "
-                f"你 {self_public['alcohol']}/{self_public['alcohol_max']} | "
-                f"对手 {opponents[0]['alcohol']}/{opponents[0]['alcohol_max']} | 杯: {g_desc}"
-            )
+            summary = f"{base_duel_summary} | 杯: {g_desc}"
     elif raw.get("ui") and not is_bartender:
         ui_info = raw["ui"]
         btn_cnt = len(ui_info.get("buttons") or [])
@@ -1022,7 +1023,7 @@ def _build_frame(
             "public": self_public,
         },
         "world": world,
-        "events": events or [{"urgency": "normal", "trust": "system", "text": summary}],
+        "events": events or [{"urgency": "normal", "trust": "system", "text": event_fallback_text or summary}],
         "available_actions": actions,
     }
     if spectator:
