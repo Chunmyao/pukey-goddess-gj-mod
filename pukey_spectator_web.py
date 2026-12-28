@@ -610,7 +610,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/export-replay":
             with HUB.lock:
                 payload = {
-                    "protocol": "0.2",
+                    "protocol": "0.4",
                     "game": "pukey-goddess-shot-trick",
                     "frames": list(HUB.replay_frames),
                 }
@@ -722,7 +722,7 @@ async def spectator_loop(uri: str) -> None:
                     json.dumps(
                         {
                             "type": "spectate",
-                            "protocol": "0.2",
+                            "protocol": "0.4",
                             "name": "Pukey-Web-Spectator",
                             "spectator_view": view,
                         }
