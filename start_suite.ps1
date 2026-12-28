@@ -51,7 +51,20 @@ if ($StrictIsolation) {
     $ServerArgs += "--strict-isolation"
 }
 
-$SpecArgs = @($SpectatorScript, "--uri", $GameWsUri, "--host", "127.0.0.1", "--port", "$SpectatorPort")
+$SpecArgs = @(
+    $SpectatorScript,
+    "--uri", $GameWsUri,
+    "--host", "127.0.0.1",
+    "--port", "$SpectatorPort",
+    "--mcp-url", "http://127.0.0.1:$GatewayPort/mcp",
+    "--token-file", $TokenFile
+)
+if ($RecordJsonl) {
+    $SpecArgs += @("--record-jsonl", $RecordJsonl)
+}
+if (-not $NoBrowser) {
+    $SpecArgs += "--open-browser"
+}
 
 $ServerProc = $null
 $SpecProc = $null
@@ -71,10 +84,6 @@ try {
 
     if ($SpecProc.HasExited) {
         throw "pukey_spectator_web.py exited immediately (exit code $($SpecProc.ExitCode)). Check if port $SpectatorPort is already in use."
-    }
-
-    if (-not $NoBrowser) {
-        Start-Process $SpecUrl
     }
 
     if ($NoGateway) {

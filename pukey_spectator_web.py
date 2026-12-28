@@ -18,11 +18,14 @@ import argparse
 import asyncio
 import collections
 import json
+import os
 import queue
 import threading
 import time
+import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 import websockets
@@ -470,7 +473,7 @@ class Hub:
         self.clients: list[queue.Queue[str]] = []
         self.history: collections.deque[dict[str, Any]] = collections.deque(maxlen=30)
         self.replay_frames: collections.deque[dict[str, Any]] = collections.deque(maxlen=500)
-        self.thought_history: collections.deque[dict[str, Any]] = collections.deque(maxlen=80)
+        self.thought_history: collections.deque[dict[str, Any]] = collections.deque(maxlen=50)
         self.latest_status: dict[str, Any] = {"type": "status", "connected": False, "text": "等待连接游戏服务…"}
         self.ai_paused = False
         self.directive_seq = 0
@@ -478,6 +481,20 @@ class Hub:
         self.persistent_directives: list[dict[str, Any]] = []
         self.spectator_view = "public"
         self.view_generation = 0
+        self.record_path: Path | None = None
+        self.mcp_url: str = ""
+        self.token_file: str = ""
+
+    def set_record_path(self, path: str) -> None:
+        p = Path(path).expanduser().resolve()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with self.lock:
+            self.record_path = p
+
+    def set_mcp_info(self, mcp_url: str, token_file: str) -> None:
+        with self.lock:
+            self.mcp_url = mcp_url
+            self.token_file = token_file
 
     def set_paused(self, paused: bool) -> bool:
         with self.lock:
@@ -544,6 +561,14 @@ class Hub:
                 self.thought_history.append(event)
             elif etype == "status":
                 self.latest_status.update(event)
+            if self.record_path is not None and etype in ("state", "thought", "directive", "pause", "view_mode"):
+                try:
+                    rec = dict(event)
+                    rec.setdefault("recorded_at", time.time())
+                    with self.record_path.open("a", encoding="utf-8") as f:
+                        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                except OSError:
+                    pass
             dead: list[queue.Queue[str]] = []
             for q in self.clients:
                 try:
@@ -605,6 +630,20 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+
+        if self.path == "/config":
+            with HUB.lock:
+                tok_path = HUB.token_file
+                has_tok = bool(tok_path and Path(tok_path).is_file())
+                cfg = {
+                    "mcp_url": HUB.mcp_url,
+                    "token_file": tok_path,
+                    "has_token": has_tok,
+                    "recording": HUB.record_path is not None,
+                    "record_path": str(HUB.record_path) if HUB.record_path else "",
+                }
+            self._send_json(cfg)
             return
 
         if self.path == "/export-replay":
@@ -756,12 +795,36 @@ def main() -> None:
     parser.add_argument("--uri", default=GJ_URI, help="GameJack WebSocket URI (default: ws://127.0.0.1:8767)")
     parser.add_argument("--host", default="127.0.0.1", help="HTTP bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8780, help="HTTP bind port (default: 8780)")
+    parser.add_argument(
+        "--mcp-url",
+        default=os.environ.get("PGST_MCP_URL", "http://127.0.0.1:8781/mcp"),
+        help="MCP HTTP endpoint metadata exposed via /config",
+    )
+    parser.add_argument(
+        "--token-file",
+        default=os.environ.get("PGST_TOKEN_FILE", ""),
+        help="Optional path to MCP bearer token file (exposed as path/status only)",
+    )
+    parser.add_argument(
+        "--record-jsonl",
+        default=os.environ.get("PGST_SPECTATOR_RECORD_JSONL", ""),
+        help="Optional JSONL path to stream-record state/thought/directive/pause/view_mode events",
+    )
+    parser.add_argument("--open-browser", action="store_true", help="Open the spectator dashboard in the default browser")
     args = parser.parse_args()
+
+    HUB.set_mcp_info(args.mcp_url, args.token_file)
+    if args.record_jsonl:
+        HUB.set_record_path(args.record_jsonl)
+        print(f"Recording replay stream to {args.record_jsonl}", flush=True)
 
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
-    print(f"Pukey Spectator Web running at http://{args.host}:{args.port} -> {args.uri}", flush=True)
+    url = f"http://{args.host}:{args.port}"
+    print(f"Pukey Spectator Web running at {url} -> {args.uri}", flush=True)
+    if args.open_browser:
+        threading.Timer(0.4, lambda: webbrowser.open(url)).start()
     try:
         asyncio.run(spectator_loop(args.uri))
     except KeyboardInterrupt:
