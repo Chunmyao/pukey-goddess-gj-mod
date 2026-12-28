@@ -654,10 +654,15 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
 
     if mode == "trick_phase":
         hand = raw.get("hand") if isinstance(raw.get("hand"), list) else []
+        player_alc = int((raw.get("player") or {}).get("alcohol") or 0)
         usable_cards = [
             c
             for c in hand
-            if isinstance(c, dict) and not c.get("sealed") and c.get("can_select", True)
+            if isinstance(c, dict)
+            and not c.get("sealed")
+            and c.get("can_select", True)
+            and c.get("can_use", True)
+            and int(c.get("required_alcohol") or 0) <= player_alc
         ]
         if usable_cards:
             usable = [int(c["index"]) for c in usable_cards]
@@ -669,9 +674,8 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
                     "desc": f"打出手中指定下标的可用酒诡卡（可选：{labels}）",
                     "params": {
                         "index": {
-                            "type": "int",
-                            "min": min(usable),
-                            "max": max(usable),
+                            "type": "enum",
+                            "values": usable,
                         }
                     },
                 }

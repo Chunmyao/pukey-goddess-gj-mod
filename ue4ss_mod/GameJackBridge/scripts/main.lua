@@ -801,7 +801,6 @@ local function build_snapshot()
                         else selected_by_str = "other" end
                     end
                     local opened = safe_get(g, "bIsOpenedToPlayer") == true
-                    local known_player = safe_get(g, "bIsKnownToPlayer") == true
                     local known_bartender = safe_get(g, "bIsKnownToBartender") == true
                     local eff = safe_get(g, "EffectToDrink")
                     local mult = 1.0
@@ -810,18 +809,19 @@ local function build_snapshot()
                         if type(mv) == "number" and mv > 0 then mult = mv end
                     end
                     local real_drink = nil
-                    if opened or known_player or known_bartender or allow_omni then
+                    -- Note: bIsKnownToPlayer stays true after Shuffle/CloseFromPlayer; use bIsOpenedToPlayer strictly.
+                    if opened or known_bartender or allow_omni then
                         real_drink = drink_info(safe_get(g, "DrinkData"))
                     end
                     glasses_out[idx] = json.object({
                         slot = slot_name,
                         present = true,
                         selected_by = selected_by_str,
-                        opened_to_player = opened or known_player,
+                        opened_to_player = opened,
                         known_to_bartender = known_bartender,
                         multiplier = mult,
-                        -- Strict anti-spoiler: visible_drink is ONLY populated if opened/known to player.
-                        visible_drink = (opened or known_player) and (real_drink or json.null) or json.null,
+                        -- Strict anti-spoiler: visible_drink is ONLY populated if currently opened to player.
+                        visible_drink = opened and (real_drink or json.null) or json.null,
                         -- bartender_drink is ONLY exposed to player_2 (bartender seat) or omniscient.
                         bartender_drink = known_bartender and (real_drink or json.null) or json.null,
                         -- omniscient_drink is omitted from IPC unless ipc/enable_omniscient is present.
@@ -844,7 +844,40 @@ local function build_snapshot()
         end
     end
 
-    -- Hand skill items (trick cards).
+    -- Hand skill items (trick cards) with live CanUse / deny_reason check.
+    local deny_reason_names = {
+        [1] = "invalid_item",
+        [2] = "not_selectable",
+        [3] = "required_alcohol",
+        [4] = "fam_restriction",
+        [5] = "trick_type_locked",
+        [6] = "coin_shortage",
+        [7] = "sealed",
+        [8] = "no_target_glass",
+    }
+    local visible_skill_cards = {}
+    if main_active then
+        local ok_sc, slist = pcall(FindAllOf, "WB_MainGame_SkillCard_C")
+        if ok_sc and type(slist) == "table" then
+            for _, sc in ipairs(slist) do
+                if is_valid(sc) and not safe_full_name(sc):find("Default__", 1, true) then
+                    local vis, ok_v = safe_call(sc, "IsVisible")
+                    if ok_v and vis == true then
+                        visible_skill_cards[#visible_skill_cards + 1] = sc
+                    end
+                end
+            end
+        end
+    end
+    local player_alc_now = 0
+    local player_alc_max = 0
+    if is_valid(player) then
+        local pst = safe_get(player, "DrinkerStatus")
+        if is_valid(pst) then
+            player_alc_now = math.floor(safe_get(pst, "AlcoholCurrent") or 0)
+            player_alc_max = math.floor(safe_get(pst, "AlcoholMax") or 0)
+        end
+    end
     local hand_out = json.array()
     if is_valid(prog_sub) then
         local idx = 0
@@ -852,14 +885,58 @@ local function build_snapshot()
             if not is_valid(item) then return end
             local sid = safe_get(item, "SkillItemID")
             if type(sid) ~= "number" or sid <= 0 then return end
-            hand_out[#hand_out + 1] = json.object({
+            local sid_int = math.floor(sid)
+            local sealed = safe_get(item, "bIsSealed") == true
+            local req_alc = math.floor(safe_get(item, "RequiredAlcohol") or 0)
+            local req_is_pct = safe_get(item, "bRequiredAlcoholIsPercentage") == true
+            local can_sel = safe_get(item, "bCanSelect") ~= false
+            local can_use = (not sealed) and can_sel
+            local deny_reason = nil
+            if sealed then
+                deny_reason = "sealed"
+            elseif not can_sel then
+                deny_reason = "not_selectable"
+            elseif req_alc > 0 then
+                local needed = req_is_pct and math.floor(player_alc_max * req_alc / 100) or req_alc
+                if player_alc_now < needed then
+                    can_use = false
+                    deny_reason = "required_alcohol"
+                end
+            end
+            -- Prefer live WB_MainGame_SkillCard_C:CanUse(Result, OutReason) when visible.
+            for _, sc in ipairs(visible_skill_cards) do
+                local sd = safe_get(sc, "SkillData")
+                if is_valid(sd) and math.floor(safe_get(sd, "SkillItemID") or -1) == sid_int then
+                    local out_cu = {}
+                    local ok_cu = pcall(function() sc:CanUse(out_cu) end)
+                    if ok_cu and type(out_cu.Result) == "boolean" then
+                        can_use = out_cu.Result
+                        local rcode = tonumber(out_cu.OutReason) or 0
+                        if not can_use then
+                            deny_reason = deny_reason_names[math.floor(rcode)] or ("denied_" .. tostring(rcode))
+                        else
+                            deny_reason = nil
+                        end
+                    elseif safe_get(sc, "CanSelect") == false then
+                        can_use = false
+                        deny_reason = deny_reason or "not_selectable"
+                    end
+                    break
+                end
+            end
+            local card_obj = {
                 index = idx,
-                skill_id = math.floor(sid),
+                skill_id = sid_int,
                 name = safe_text(safe_get(item, "ItemName")),
-                sealed = safe_get(item, "bIsSealed") == true,
-                required_alcohol = math.floor(safe_get(item, "RequiredAlcohol") or 0),
-                can_select = safe_get(item, "bCanSelect") ~= false,
-            })
+                sealed = sealed,
+                required_alcohol = req_alc,
+                can_select = can_sel,
+                can_use = can_use,
+            }
+            if not can_use and deny_reason then
+                card_obj.deny_reason = deny_reason
+            end
+            hand_out[#hand_out + 1] = json.object(card_obj)
             idx = idx + 1
         end)
     end
@@ -1324,7 +1401,7 @@ local function execute_command(cmd)
                 call_ok = ok_p or ok_c
             end
         elseif entry.choice_index ~= nil and is_valid(bridge.active_ui_widget) then
-            -- Prefer the native WaitChoice command handler whose ActiveWidget matches this ChoiceListWidget.
+            -- 1. Prefer the native WaitChoice command handler whose ActiveWidget matches this ChoiceListWidget.
             local ok_wc, wc_list = pcall(FindAllOf, "BCS_ChobiCommand_WaitChoice")
             if ok_wc and type(wc_list) == "table" then
                 for _, wc in ipairs(wc_list) do
@@ -1334,25 +1411,9 @@ local function execute_command(cmd)
                     end
                 end
             end
-            if not call_ok then
-                _, call_ok = safe_call(bridge.active_ui_widget, "OnSelect", entry.widget)
-            end
-            if not call_ok then
-                local del = safe_get(bridge.active_ui_widget, "OnChoiceSelected")
-                if del ~= nil then
-                    _, call_ok = safe_call(del, "Broadcast", entry.choice_index)
-                end
-            end
-            if not call_ok and is_valid(entry.widget) then
-                local nav_btn = safe_get(entry.widget, "NavButton")
-                if is_valid(nav_btn) then
-                    local oc = safe_get(nav_btn, "OnClicked")
-                    if oc ~= nil then
-                        _, call_ok = safe_call(oc, "Broadcast")
-                    end
-                end
-            end
-        elseif entry.use_uinav_select and is_valid(bridge.active_ui_widget) then
+            -- 2. Otherwise fall through to the UINavPC NavigateInDirection + SimulateSelect path below.
+        end
+        if not call_ok and entry.use_uinav_select and is_valid(bridge.active_ui_widget) then
             local w = bridge.active_ui_widget
             local target = entry.widget
             local function obj_fname(o)
@@ -1411,7 +1472,7 @@ local function execute_command(cmd)
                     err_msg = "UINavPC unavailable or target widget invalid for " .. tostring(target_name)
                 end
             end
-        else
+        elseif not call_ok then
             local m = entry.click_method or "OnButtonClicked"
             if m == "settings_decide" and is_valid(bridge.active_ui_widget) then
                 _, call_ok = safe_call(bridge.active_ui_widget, "Decide")
@@ -1652,19 +1713,23 @@ local function execute_command(cmd)
         end
 
         local prog_sub = find_subsystem("BCS_PlayerProgressSubsystem")
-        local hand_count = 0
+        local hand_items = {}
         if is_valid(prog_sub) then
             foreach_tarray(safe_get(prog_sub, "CurrentSkillItems"), function(_, item)
                 if not is_valid(item) then return end
                 local sid = safe_get(item, "SkillItemID")
                 if type(sid) == "number" and sid > 0 then
-                    hand_count = hand_count + 1
+                    hand_items[#hand_items + 1] = { item = item, skill_id = math.floor(sid) }
                 end
             end)
         end
+        local hand_count = #hand_items
+        local want_entry = hand_items[idx + 1]
+        local want_sid = want_entry and want_entry.skill_id or nil
 
         local target_card = nil
         local want_name = (hand_count >= 1 and hand_count <= 5) and ("Card_" .. tostring(hand_count) .. tostring(idx + 1)) or nil
+        local by_name_card = nil
         local visible_selectable = {}
         local ok_sc, slist = pcall(FindAllOf, "WB_MainGame_SkillCard_C")
         if ok_sc and type(slist) == "table" then
@@ -1672,10 +1737,14 @@ local function execute_command(cmd)
                 if is_valid(sc) and not safe_full_name(sc):find("Default__", 1, true) then
                     local vis, ok_v = safe_call(sc, "IsVisible")
                     if ok_v and vis == true then
-                        local short_nm = safe_full_name(sc):match("[^.:]+$") or ""
-                        if want_name and short_nm == want_name then
+                        local sd = safe_get(sc, "SkillData")
+                        if want_sid and is_valid(sd) and math.floor(safe_get(sd, "SkillItemID") or -1) == want_sid then
                             target_card = sc
                             break
+                        end
+                        local short_nm = safe_full_name(sc):match("[^.:]+$") or ""
+                        if want_name and short_nm == want_name then
+                            by_name_card = sc
                         end
                         if safe_get(sc, "CanSelect") == true then
                             visible_selectable[#visible_selectable + 1] = sc
@@ -1683,6 +1752,9 @@ local function execute_command(cmd)
                     end
                 end
             end
+        end
+        if not is_valid(target_card) and is_valid(by_name_card) then
+            target_card = by_name_card
         end
         if not is_valid(target_card) and idx == 0 and is_valid(bs) then
             local fc = safe_get(bs, "FirstComponent")
@@ -1695,6 +1767,17 @@ local function execute_command(cmd)
         end
 
         if is_valid(target_card) then
+            local out_cu = {}
+            local ok_cu = pcall(function() target_card:CanUse(out_cu) end)
+            if ok_cu and out_cu.Result == false then
+                local rcode = tonumber(out_cu.OutReason) or 0
+                write_ack(cmd_id, false, "illegal_action", "trick cannot be used (deny_reason=" .. tostring(rcode) .. ")")
+                return
+            end
+            if safe_get(target_card, "CanSelect") == false then
+                write_ack(cmd_id, false, "illegal_action", "trick card is not selectable")
+                return
+            end
             local _, ok_p = safe_call(target_card, "Pressed")
             ok = ok_p
             if not ok and is_valid(bs) then
