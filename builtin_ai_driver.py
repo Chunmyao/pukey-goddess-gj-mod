@@ -92,6 +92,28 @@ DEFAULT_SYSTEM_PROMPT = (
     "7. 始终调用 gamejack_act 执行动作，不要只输出纯文本。"
 )
 
+PERSONA_PRESETS: dict[str, dict[str, str]] = {
+    "default": {
+        "label": "标准策略（默认）",
+        "prompt": DEFAULT_SYSTEM_PROMPT,
+    },
+    "cautious": {
+        "label": "稳健算概率",
+        "prompt": DEFAULT_SYSTEM_PROMPT
+        + "\n风格要求：优先控酒精度与保命，能用查验/花招牌确认信息时绝不盲赌，在 thought 中简明列出各杯风险。",
+    },
+    "aggressive": {
+        "label": "激进豪赌",
+        "prompt": DEFAULT_SYSTEM_PROMPT
+        + "\n风格要求：打法激进果断，敢在高收益局面下拼高酒精度和连招压制恶魔，追求快速击败对手。",
+    },
+    "commentator": {
+        "label": "戏精解说",
+        "prompt": DEFAULT_SYSTEM_PROMPT
+        + "\n风格要求：操作保持理性，但在 thought 中用生动幽默的实况解说/吐槽口吻向观众播报每一步心理博弈。",
+    },
+}
+
 OPENAI_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
@@ -354,7 +376,17 @@ class BuiltinAIDriver:
         model = str(config.get("model") or "").strip()
         api_key = str(config.get("api_key") or "").strip()
         ws_uri = str(config.get("ws_uri") or "ws://127.0.0.1:8767").strip()
-        system_prompt = str(config.get("system_prompt") or "").strip() or DEFAULT_SYSTEM_PROMPT
+        persona = str(config.get("persona") or "default").strip()
+        default_p = (PERSONA_PRESETS.get(persona) or {}).get("prompt") or DEFAULT_SYSTEM_PROMPT
+        system_prompt = str(config.get("system_prompt") or "").strip() or default_p
+        try:
+            step_delay = max(0.05, min(10.0, float(config.get("step_delay", 0.15))))
+        except Exception:
+            step_delay = 0.15
+        try:
+            history_turns = max(2, min(32, int(config.get("history_turns", 8))))
+        except Exception:
+            history_turns = 8
 
         if api_type not in ("openai", "anthropic"):
             raise ValueError("api_type 必须是 openai 或 anthropic")
@@ -387,7 +419,10 @@ class BuiltinAIDriver:
                 "model": model,
                 "api_key": api_key,
                 "ws_uri": ws_uri,
+                "persona": persona,
                 "system_prompt": system_prompt,
+                "step_delay": step_delay,
+                "history_turns": history_turns,
             }
             self._thread = threading.Thread(target=self._run_thread, args=(cfg, stop_ev), daemon=True)
             self._thread.start()
@@ -595,7 +630,7 @@ class BuiltinAIDriver:
                     if pending_error_feedback:
                         user_text += "\n\n" + pending_error_feedback
                         pending_error_feedback = ""
-                    history = _append_user_history(history, user_text, max_len=16)
+                    history = _append_user_history(history, user_text, max_len=int(cfg.get("history_turns", 8)) * 2)
 
                     t0 = time.time()
                     if cfg["api_type"] == "anthropic":
@@ -705,7 +740,8 @@ class BuiltinAIDriver:
                             "reason": thought or intent or act,
                         }
                     )
-                    await asyncio.sleep(0.15 if ok else 0.6)
+                    step_delay = float(cfg.get("step_delay", 0.15))
+                    await asyncio.sleep(step_delay if ok else max(0.6, step_delay))
             finally:
                 recv_task.cancel()
                 try:

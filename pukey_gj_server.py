@@ -1316,10 +1316,14 @@ class PukeyGameJackServer:
         backend: FileIPCBackend | MockStateBackend,
         players: int = 1,
         allow_omniscient: bool = True,
+        error_recovery: str = "legal_list",
+        destructive_guard: bool = True,
     ) -> None:
         self.backend = backend
         self.num_players = max(1, min(2, players))
         self.allow_omniscient = allow_omniscient
+        self.error_recovery = error_recovery if error_recovery in ("legal_list", "stop", "silent") else "legal_list"
+        self.destructive_guard = bool(destructive_guard)
         self.seat_order = [SEAT_PLAYER] if self.num_players == 1 else [SEAT_PLAYER, SEAT_BARTENDER]
         self.seats: dict[str, SeatSession] = {}
         self.token_to_seat: dict[str, str] = {}
@@ -1460,6 +1464,29 @@ class PukeyGameJackServer:
             return
 
         mtype = first.get("type")
+        if mtype in ("get_server_options", "set_server_options"):
+            remote = getattr(ws, "remote_address", None)
+            host_ip = remote[0] if isinstance(remote, tuple) and remote else ""
+            if host_ip not in ("127.0.0.1", "::1", ""):
+                await ws.send(json.dumps({"type": "error", "error": "loopback_only"}))
+                return
+            if mtype == "set_server_options":
+                er = str(first.get("error_recovery") or "").strip()
+                if er in ("legal_list", "stop", "silent"):
+                    self.error_recovery = er
+                if "destructive_guard" in first:
+                    self.destructive_guard = bool(first.get("destructive_guard"))
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "server_options",
+                        "error_recovery": self.error_recovery,
+                        "destructive_guard": self.destructive_guard,
+                    }
+                )
+            )
+            return
+
         proto = first.get("protocol")
         if not _is_v0_version(proto):
             await ws.send(
@@ -1523,7 +1550,7 @@ class PukeyGameJackServer:
                             "seat_id": sid,
                             "seat_token": existing.seat_token,
                             "rules_summary": rules,
-                            "capabilities": {"error_recovery": "legal_list"},
+                            "capabilities": {"error_recovery": self.error_recovery},
                         },
                         ensure_ascii=False,
                     )
@@ -1562,7 +1589,7 @@ class PukeyGameJackServer:
                             "seat_id": next_sid,
                             "seat_token": tok,
                             "rules_summary": rules,
-                            "capabilities": {"error_recovery": "legal_list"},
+                            "capabilities": {"error_recovery": self.error_recovery},
                         },
                         ensure_ascii=False,
                     )
@@ -1706,36 +1733,30 @@ class PukeyGameJackServer:
                                 events=[{"urgency": "normal", "trust": "system", "text": f"对话已自动推进至 {curr_mode}"}]
                             )
                             continue
-                        await ws.send(
-                            json.dumps(
-                                {
-                                    "type": "action_ack",
-                                    "action_id": aid,
-                                    "ok": False,
-                                    "error": "illegal_action",
-                                    "detail": f"Action {act_name!r} not in current available_actions",
-                                    "available_actions": avail,
-                                },
-                                ensure_ascii=False,
-                            )
-                        )
+                        rej: dict[str, Any] = {
+                            "type": "action_ack",
+                            "action_id": aid,
+                            "ok": False,
+                            "error": "illegal_action",
+                            "detail": f"Action {act_name!r} not in current available_actions",
+                        }
+                        if self.error_recovery == "legal_list":
+                            rej["available_actions"] = avail
+                        await ws.send(json.dumps(rej, ensure_ascii=False))
                         continue
 
                     valid_p, p_err = _validate_action_params(spec, act_params)
                     if not valid_p:
-                        await ws.send(
-                            json.dumps(
-                                {
-                                    "type": "action_ack",
-                                    "action_id": aid,
-                                    "ok": False,
-                                    "error": "invalid_params",
-                                    "detail": p_err,
-                                    "available_actions": avail,
-                                },
-                                ensure_ascii=False,
-                            )
-                        )
+                        rej = {
+                            "type": "action_ack",
+                            "action_id": aid,
+                            "ok": False,
+                            "error": "invalid_params",
+                            "detail": p_err,
+                        }
+                        if self.error_recovery == "legal_list":
+                            rej["available_actions"] = avail
+                        await ws.send(json.dumps(rej, ensure_ascii=False))
                         continue
 
                     # Translate high-level semantic params to Lua bridge IPC params.
@@ -1782,19 +1803,16 @@ class PukeyGameJackServer:
                         if pid is None and spot.startswith("Spot_") and spot[5:].isdigit():
                             pid = int(spot[5:])
                         if pid is None:
-                            await ws.send(
-                                json.dumps(
-                                    {
-                                        "type": "action_ack",
-                                        "action_id": aid,
-                                        "ok": False,
-                                        "error": "invalid_params",
-                                        "detail": f"Unknown spot name {spot!r}",
-                                        "available_actions": avail,
-                                    },
-                                    ensure_ascii=False,
-                                )
-                            )
+                            rej = {
+                                "type": "action_ack",
+                                "action_id": aid,
+                                "ok": False,
+                                "error": "invalid_params",
+                                "detail": f"Unknown spot name {spot!r}",
+                            }
+                            if self.error_recovery == "legal_list":
+                                rej["available_actions"] = avail
+                            await ws.send(json.dumps(rej, ensure_ascii=False))
                             continue
                         ipc_params = {"point_id": pid}
                         srch_raw = raw_state.get("search") if isinstance(raw_state.get("search"), dict) else {}
@@ -1807,8 +1825,9 @@ class PukeyGameJackServer:
                                     "error": "illegal_action",
                                     "detail": f"Spot {spot!r} is locked or not currently interactable",
                                     "feedback": {"outcome": "blocked", "reason": "spot_not_interactable"},
-                                    "available_actions": avail,
                                 }
+                                if self.error_recovery == "legal_list":
+                                    ack["available_actions"] = avail
                                 if aid:
                                     self.ack_cache[aid] = ack
                                 await ws.send(json.dumps(ack, ensure_ascii=False))
@@ -1820,7 +1839,9 @@ class PukeyGameJackServer:
                         ui_raw = raw_state.get("ui") if isinstance(raw_state.get("ui"), dict) else {}
                         target_idx = ipc_params["button_index"]
                         for b in (ui_raw.get("buttons") or []):
-                            if isinstance(b, dict) and b.get("index") == target_idx and b.get("enabled") is False:
+                            if not isinstance(b, dict) or b.get("index") != target_idx:
+                                continue
+                            if b.get("enabled") is False:
                                 reason = str(b.get("lock_reason") or "button_disabled")
                                 ack = {
                                     "type": "action_ack",
@@ -1829,8 +1850,25 @@ class PukeyGameJackServer:
                                     "error": "illegal_action",
                                     "detail": f"Button {target_idx} is disabled/locked ({reason})",
                                     "feedback": {"outcome": "blocked", "reason": reason},
-                                    "available_actions": avail,
                                 }
+                                if self.error_recovery == "legal_list":
+                                    ack["available_actions"] = avail
+                                if aid:
+                                    self.ack_cache[aid] = ack
+                                await ws.send(json.dumps(ack, ensure_ascii=False))
+                                ipc_action = ""
+                                break
+                            if self.destructive_guard and b.get("destructive") is True:
+                                ack = {
+                                    "type": "action_ack",
+                                    "action_id": aid,
+                                    "ok": False,
+                                    "error": "illegal_action",
+                                    "detail": f"Button {target_idx} ({b.get('label', '')}) blocked by destructive_guard",
+                                    "feedback": {"outcome": "blocked", "reason": "destructive_guard"},
+                                }
+                                if self.error_recovery == "legal_list":
+                                    ack["available_actions"] = avail
                                 if aid:
                                     self.ack_cache[aid] = ack
                                 await ws.send(json.dumps(ack, ensure_ascii=False))
@@ -1845,15 +1883,15 @@ class PukeyGameJackServer:
                         if str(after_raw.get("mode") or "") not in ("dialogue", "comic_event"):
                             ok = True
                     if not ok:
-                        latest_avail = _build_available_actions(self._current_raw() or raw_state, assigned_seat.seat_id)
                         ack = {
                             "type": "action_ack",
                             "action_id": aid,
                             "ok": False,
                             "error": err_code or "illegal_action",
                             "detail": detail,
-                            "available_actions": latest_avail,
                         }
+                        if self.error_recovery == "legal_list":
+                            ack["available_actions"] = _build_available_actions(self._current_raw() or raw_state, assigned_seat.seat_id)
                         if aid:
                             self.ack_cache[aid] = ack
                         await ws.send(json.dumps(ack, ensure_ascii=False))

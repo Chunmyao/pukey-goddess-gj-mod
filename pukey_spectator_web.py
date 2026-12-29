@@ -680,6 +680,62 @@ HTML_PAGE = r"""<!doctype html>
             <button class="btn" id="btnToggleApiKey" onclick="toggleAiApiKey()">显示</button>
           </div>
         </div>
+        <details id="aiAdvDetails" style="border:1px solid var(--border);border-radius:8px;padding:8px 10px;background:rgba(15,23,42,.35)">
+          <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--muted);user-select:none">高级设置（协议容错 / 高危保护 / AI 性格与观战节奏）</summary>
+          <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px">
+            <div class="modal-grid2">
+              <div class="modal-field">
+                <label for="srvErrRecovery">错误恢复模式（下次入座生效）</label>
+                <div class="modal-row">
+                  <select id="srvErrRecovery" onchange="saveServerOptions()">
+                    <option value="legal_list">容错 · 附合法动作表（默认）</option>
+                    <option value="stop">严格 · 出错即停</option>
+                    <option value="silent">硬核 · 仅返回错误码</option>
+                  </select>
+                </div>
+              </div>
+              <div class="modal-field">
+                <label>安全保护（对所有 AI 生效）</label>
+                <div class="modal-row" style="height:32px;align-items:center">
+                  <label class="chk" style="font-size:12px"><input type="checkbox" id="srvDestructiveGuard" checked onchange="saveServerOptions()"> 高危菜单保护（拦截删除存档等）</label>
+                </div>
+              </div>
+            </div>
+            <div class="modal-grid2">
+              <div class="modal-field">
+                <label for="aiPersona">AI 性格预设</label>
+                <div class="modal-row">
+                  <select id="aiPersona" onchange="onAiPersonaChange()">
+                    <option value="default">标准策略（默认）</option>
+                    <option value="cautious">稳健算概率</option>
+                    <option value="aggressive">激进豪赌</option>
+                    <option value="commentator">戏精解说</option>
+                  </select>
+                </div>
+              </div>
+              <div class="modal-field">
+                <label for="aiStepDelay">出招节奏 / 记忆轮数</label>
+                <div class="modal-row">
+                  <select id="aiStepDelay" title="每步出招间隔">
+                    <option value="0.15">极速 (0.15s)</option>
+                    <option value="1.0">正常观战 (1.0s)</option>
+                    <option value="2.5">慢放录屏 (2.5s)</option>
+                  </select>
+                  <select id="aiHistoryTurns" title="上下文记忆轮数">
+                    <option value="4">记 4 轮</option>
+                    <option value="8" selected>记 8 轮</option>
+                    <option value="16">记 16 轮</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+            <div class="modal-field">
+              <label for="aiSystemPrompt">自定义系统提示词（留空则沿用上方性格预设）</label>
+              <textarea id="aiSystemPrompt" rows="2" placeholder="可选：自定义 AI 性格、解说口吻或策略偏好…" style="width:100%;resize:vertical;background:#090d16;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-size:12px;font-family:inherit"></textarea>
+            </div>
+            <div id="srvOptHint" style="font-size:11px;color:var(--muted);min-height:14px"></div>
+          </div>
+        </details>
         <div class="modal-ft">
           <span>直连游戏 WebSocket，右侧实时显示思考流/Token，支持网页暂停与人类指令。</span>
           <div style="display:flex;gap:6px;flex-shrink:0">
@@ -1221,6 +1277,7 @@ let aiCfg = {
 let aiTab = 'direct';
 let aiTokenShown = false;
 let aiPresets = {};
+let aiPersonas = {};
 let aiStatusTimer = null;
 
 function applyAiPresetFields(key, forceModel) {
@@ -1272,6 +1329,51 @@ function renderDriverStatus(st) {
   }
 }
 
+function onAiPersonaChange() {
+  const key = document.getElementById('aiPersona').value;
+  const ta = document.getElementById('aiSystemPrompt');
+  const p = aiPersonas[key];
+  if (p && p.label) {
+    ta.placeholder = `当前预设「${p.label}」；留空则使用该预设，填写则覆盖`;
+  }
+}
+
+async function refreshServerOptions() {
+  try {
+    const res = await fetch('/server/options');
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.ok === false) return;
+    if (data.error_recovery) document.getElementById('srvErrRecovery').value = data.error_recovery;
+    if (typeof data.destructive_guard === 'boolean') {
+      document.getElementById('srvDestructiveGuard').checked = data.destructive_guard;
+    }
+  } catch {}
+}
+
+async function saveServerOptions() {
+  const hint = document.getElementById('srvOptHint');
+  const payload = {
+    error_recovery: document.getElementById('srvErrRecovery').value,
+    destructive_guard: document.getElementById('srvDestructiveGuard').checked,
+  };
+  try {
+    const res = await fetch('/server/options', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok || data.ok === false) {
+      hint.textContent = '服务端选项同步失败：' + (data.error || res.status);
+      return;
+    }
+    hint.textContent = `已同步服务端：error_recovery=${data.error_recovery} · 高危保护=${data.destructive_guard ? '开' : '关'}`;
+  } catch (err) {
+    hint.textContent = '服务端未连接，选项暂未同步';
+  }
+}
+
 async function refreshDriverStatus() {
   try {
     const res = await fetch('/ai/status');
@@ -1284,8 +1386,13 @@ async function refreshDriverStatus() {
         applyAiPresetFields(document.getElementById('aiPreset').value || 'deepseek', true);
       }
     }
+    if (data.personas && typeof data.personas === 'object') {
+      aiPersonas = data.personas;
+      onAiPersonaChange();
+    }
     renderDriverStatus(data.status || data);
   } catch {}
+  refreshServerOptions();
 }
 
 async function startBuiltinAi() {
@@ -1297,6 +1404,10 @@ async function startBuiltinAi() {
     base_url: document.getElementById('aiBaseUrl').value.trim(),
     model: document.getElementById('aiModel').value.trim(),
     api_key: document.getElementById('aiApiKey').value.trim(),
+    persona: document.getElementById('aiPersona').value,
+    system_prompt: document.getElementById('aiSystemPrompt').value.trim(),
+    step_delay: Number(document.getElementById('aiStepDelay').value || 0.15),
+    history_turns: Number(document.getElementById('aiHistoryTurns').value || 8),
   };
   try {
     const res = await fetch('/ai/start', {
@@ -1904,7 +2015,26 @@ class Handler(BaseHTTPRequestHandler):
             if not self._is_loopback():
                 self._send_json({"ok": False, "error": "loopback_only"}, HTTPStatus.FORBIDDEN)
                 return
-            self._send_json({"ok": True, "presets": builtin_ai_driver.PROVIDER_PRESETS, "status": AI_DRIVER.status()})
+            self._send_json(
+                {
+                    "ok": True,
+                    "presets": builtin_ai_driver.PROVIDER_PRESETS,
+                    "personas": builtin_ai_driver.PERSONA_PRESETS,
+                    "status": AI_DRIVER.status(),
+                }
+            )
+            return
+
+        if self.path == "/server/options":
+            if not self._is_loopback():
+                self._send_json({"ok": False, "error": "loopback_only"}, HTTPStatus.FORBIDDEN)
+                return
+            try:
+                res = _ws_server_options({"type": "get_server_options"})
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.SERVICE_UNAVAILABLE)
+                return
+            self._send_json({"ok": True, **res})
             return
 
         if self.path == "/mod/status":
@@ -2050,6 +2180,24 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "status": AI_DRIVER.stop()})
             return
 
+        if self.path == "/server/options":
+            if not self._is_loopback():
+                self._send_json({"ok": False, "error": "loopback_only"}, HTTPStatus.FORBIDDEN)
+                return
+            try:
+                payload = self._read_json()
+                req: dict[str, Any] = {"type": "set_server_options"}
+                if "error_recovery" in payload:
+                    req["error_recovery"] = str(payload["error_recovery"])
+                if "destructive_guard" in payload:
+                    req["destructive_guard"] = bool(payload["destructive_guard"])
+                res = _ws_server_options(req)
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"ok": True, **res})
+            return
+
         if self.path == "/mod/install":
             if not self._is_loopback():
                 self._send_json({"ok": False, "error": "loopback_only"}, HTTPStatus.FORBIDDEN)
@@ -2133,6 +2281,22 @@ async def spectator_loop(uri: str) -> None:
         except Exception as exc:
             HUB.emit({"type": "status", "connected": False, "text": f"旁观连接断开: {exc}，2 秒后重连…"})
             await asyncio.sleep(2.0)
+
+
+def _ws_server_options(req: dict[str, Any]) -> dict[str, Any]:
+    async def _exchange() -> dict[str, Any]:
+        async with websockets.connect(GJ_URI, proxy=None, open_timeout=2.0) as ws:
+            await ws.send(json.dumps(req, ensure_ascii=False))
+            raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
+            data = json.loads(raw)
+            if not isinstance(data, dict) or data.get("type") != "server_options":
+                raise RuntimeError(f"Unexpected response: {data}")
+            return {
+                "error_recovery": data.get("error_recovery", "legal_list"),
+                "destructive_guard": bool(data.get("destructive_guard", True)),
+            }
+
+    return asyncio.run(_exchange())
 
 
 def _start_embedded_gj_server(

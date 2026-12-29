@@ -685,7 +685,38 @@ async def test_10_error_recovery_legal_list() -> None:
             assert ack2["ok"] is False and ack2["error"] == "invalid_params"
             assert ack2.get("available_actions") == expected_acts
 
-    print("[PASS] 10. v0.4 error_recovery=legal_list 能力声明与失败回执附带合法动作表通过")
+        # 3) Switch server to silent mode via loopback set_server_options -> no available_actions on reject
+        async with websockets.connect(uri, proxy=None) as ws_opt:
+            await ws_opt.send(
+                json.dumps({"type": "set_server_options", "error_recovery": "silent", "destructive_guard": True})
+            )
+            opt_ack = json.loads(await ws_opt.recv())
+            assert opt_ack["type"] == "server_options"
+            assert opt_ack["error_recovery"] == "silent" and opt_ack["destructive_guard"] is True
+
+        async with websockets.connect(uri, proxy=None) as ws2:
+            await ws2.send(json.dumps({"type": "join", "protocol": "0.4", "name": "SilentAgent"}))
+            joined2 = json.loads(await ws2.recv())
+            assert (joined2.get("capabilities") or {}).get("error_recovery") == "silent"
+            tok2 = joined2["seat_token"]
+            f2 = json.loads(await ws2.recv())
+            await ws2.send(
+                json.dumps(
+                    {
+                        "type": "semantic_action",
+                        "seat_token": tok2,
+                        "action_id": "err_rec_silent_illegal",
+                        "frame_id": f2["frame_id"],
+                        "action": "nonexistent_move",
+                        "params": {},
+                    }
+                )
+            )
+            ack3 = json.loads(await ws2.recv())
+            assert ack3["ok"] is False and ack3["error"] == "illegal_action"
+            assert "available_actions" not in ack3
+
+    print("[PASS] 10. v0.4 error_recovery (legal_list/silent) 切换、高危保护选项与失败回执通过")
 
 
 async def test_11_builtin_ai_driver_mock_llm() -> None:
