@@ -129,7 +129,21 @@ def _strip_forbidden_keys(obj: Any) -> Any:
     return obj
 
 
-def _sanitize_ui_for_view(ui_raw: Any, omniscient: bool) -> dict[str, Any] | None:
+def _sanitize_drink_for_view(drink_raw: Any) -> dict[str, Any] | None:
+    """Strip zero/unset final_alcohol from drink objects to keep payload sparse."""
+    if not isinstance(drink_raw, dict):
+        return None
+    out = dict(drink_raw)
+    if not out.get("final_alcohol"):
+        out.pop("final_alcohol", None)
+    return out
+
+
+def _sanitize_ui_for_view(
+    ui_raw: Any,
+    omniscient: bool,
+    mode: str | None = None,
+) -> dict[str, Any] | None:
     """Strip UE5 internal class_name metadata from world.ui for player and public views."""
     if not isinstance(ui_raw, dict):
         return None
@@ -159,8 +173,11 @@ def _sanitize_ui_for_view(ui_raw: Any, omniscient: bool) -> dict[str, Any] | Non
         if b.get("cost") is not None and b.get("cost") != "":
             item["cost"] = b["cost"]
         buttons_out.append(item)
+    kind = str(ui_raw.get("kind") or "")
+    if mode == "board_reroll" and kind == "hand_choice":
+        kind = "board_reroll"
     return {
-        "kind": str(ui_raw.get("kind") or ""),
+        "kind": kind,
         "text": str(ui_raw.get("text") or ""),
         "buttons": buttons_out,
     }
@@ -823,10 +840,10 @@ def _build_frame(
         known_b = bool(g.get("known_to_bartender"))
         if is_bartender:
             visible_flag = known_b
-            visible_drink = g.get("bartender_drink") if known_b else None
+            visible_drink = _sanitize_drink_for_view(g.get("bartender_drink")) if known_b else None
         else:
             visible_flag = opened_p
-            visible_drink = g.get("visible_drink") if opened_p else None
+            visible_drink = _sanitize_drink_for_view(g.get("visible_drink")) if opened_p else None
 
         glasses_view.append(
             {
@@ -930,7 +947,9 @@ def _build_frame(
         "fam_rule_gauge": raw.get("fam_rule_gauge", 0),
         "fam_rule_gauge_max": raw.get("fam_rule_gauge_max", 3),
         "active_fam_rules": raw.get("active_fam_rules") or [],
-        "dealt_drinks": raw.get("dealt_drinks") or [],
+        "dealt_drinks": [
+            d for d in (_sanitize_drink_for_view(x) for x in (raw.get("dealt_drinks") or [])) if d is not None
+        ],
         "glasses": glasses_view,
         "opponents": opponents,
         "search": {
@@ -945,7 +964,7 @@ def _build_frame(
             if (mode in ("dialogue", "comic_event") and isinstance(raw.get("dialogue"), dict))
             else {"visible": False, "waiting_for_next": False, "text": ""}
         ),
-        "ui": _sanitize_ui_for_view(raw.get("ui"), omniscient=omniscient) if not is_bartender else None,
+        "ui": _sanitize_ui_for_view(raw.get("ui"), omniscient=omniscient, mode=mode) if not is_bartender else None,
     }
 
     actions: list[dict[str, Any]] = [] if spectator else _build_available_actions(raw, seat_id)
