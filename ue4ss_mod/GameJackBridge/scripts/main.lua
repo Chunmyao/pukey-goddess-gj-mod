@@ -2174,6 +2174,7 @@ local function execute_command(cmd)
         end
         safe_call(target, "StartFocus")
         local _, ok_i = safe_call(target, "Interacted")
+        safe_call(target, "EndFocus")
         ok = ok_i
         if not ok then err_msg = "ABCS_InteractObject:Interacted failed for point_id=" .. tostring(pid) end
 
