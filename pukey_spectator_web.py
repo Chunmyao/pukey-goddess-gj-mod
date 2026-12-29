@@ -2335,7 +2335,9 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1", help="HTTP bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8780, help="HTTP bind port (default: 8780)")
     parser.add_argument("--with-server", action="store_true", help="Also run pukey_gj_server in a background thread")
+    parser.add_argument("--no-server", action="store_true", help="Disable embedded pukey_gj_server (even in frozen exe)")
     parser.add_argument("--auto-install", action="store_true", help="Best-effort install/update GameJackBridge mod on startup")
+    parser.add_argument("--no-auto-install", action="store_true", help="Skip auto-install on startup (even in frozen exe)")
     parser.add_argument("--ws-host", default="127.0.0.1", help="Embedded GameJack WS host (default: 127.0.0.1)")
     parser.add_argument("--ws-port", type=int, default=8767, help="Embedded GameJack WS port (default: 8767)")
     parser.add_argument("--ipc-dir", default="", help="Optional override for GameJackBridge/ipc path")
@@ -2357,9 +2359,15 @@ def main() -> None:
         help="Optional JSONL path to stream-record state/thought/directive/pause/view_mode events",
     )
     parser.add_argument("--open-browser", action="store_true", help="Open the spectator dashboard in the default browser")
+    parser.add_argument("--no-browser", action="store_true", help="Do not open browser automatically (even in frozen exe)")
     args = parser.parse_args()
 
-    if args.auto_install:
+    frozen = mod_manager.is_frozen()
+    do_auto_install = (args.auto_install or frozen) and not args.no_auto_install
+    do_with_server = (args.with_server or frozen) and not args.no_server
+    do_open_browser = (args.open_browser or frozen) and not args.no_browser
+
+    if do_auto_install:
         try:
             st = mod_manager.install_mod()
             print(f"[mod] GameJackBridge ready at {st.get('ue4ss_mods_dir')}", flush=True)
@@ -2373,7 +2381,7 @@ def main() -> None:
     MCP_CFG["mcp_url"] = args.mcp_url
     MCP_CFG["token_file"] = tok_file
 
-    if args.with_server:
+    if do_with_server:
         _start_embedded_gj_server(args.ws_host, args.ws_port, args.ipc_dir, args.mock, args.scenario)
         time.sleep(0.3)
 
@@ -2387,7 +2395,7 @@ def main() -> None:
     t.start()
     url = f"http://{args.host}:{args.port}"
     print(f"Pukey Spectator Web running at {url} -> {ws_uri}", flush=True)
-    if args.open_browser:
+    if do_open_browser:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()
     try:
         asyncio.run(spectator_loop(ws_uri))

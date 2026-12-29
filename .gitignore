@@ -11,3 +11,7 @@ AGENTS.md
 mcp_token.txt
 replays/
 *.jsonl
+dist/
+build/
+*.spec
+.venv/
