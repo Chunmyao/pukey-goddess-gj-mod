@@ -18,13 +18,13 @@
 | 文件 / 目录 | 作用 |
 | :--- | :--- |
 | `ue4ss_mod/GameJackBridge/` | 放进游戏里的插件（Lua）：读取界面、酒桌、双方醉酒值、手牌、3D 探索房间交互点，并执行动作 |
-| `pukey_gj_server.py` | 对外服务（Python）：把插件数据转成标准 GameJack v0.4 接口（默认端口 `8767`，支持 `--players 1` 或 `2`、结算回执 `settled_frame_id` / `feedback` 与 `get_asset` 标准错误响应） |
-| `pukey_spectator_web.py` | 旁观与人类指挥台网页 UI：支持普通/上帝视角切换、Mod 管理与内置 AI 驱动、SSE 实时状态流、人类指令下发与回放导出 |
+| `pukey_gj_server.py` | 对外服务（Python）：把插件数据转成标准 GameJack v0.4 接口（默认端口 `8767`，支持 `--players 1` 或 `2`、结算回执 `settled_frame_id` / `feedback`、`get_asset` 标准响应与 `capabilities.error_recovery: "legal_list"`） |
+| `pukey_spectator_web.py` | 旁观与人类指挥台网页 UI：支持 AI/上帝视角切换、同屏对比、回放时间轴/导入导出、人类导演指令与「接入 AI」统一弹窗（API Key 直玩 / MCP 配置 / Mod 管理） |
 | `mod_manager.py` / `install_mod.bat` / `uninstall_mod.bat` | Steam 游戏目录自动探测与 UE4SS Mod 一键安装/卸载/启动 |
-| `builtin_ai_driver.py` | 内置多模型 AI 玩家驱动（支持 DeepSeek / OpenAI / Gemini / Anthropic Claude / OpenRouter / 自定义 OpenAI 兼容端点，API Key 仅驻留内存） |
+| `builtin_ai_driver.py` | 内置多模型 AI 玩家驱动（支持 DeepSeek / OpenAI / Gemini / Anthropic Claude / OpenRouter / 自定义 OpenAI 兼容端点，API Key 仅驻留内存，支持 `legal_list` 拒单自纠） |
 | `start.bat` | 玩家向一键启动器：自动准备虚拟环境、检测并更新 Mod、同时拉起 GameJack 服务（`8767`）与网页指挥台（`8780`） |
 | `start_suite.ps1` / `start_suite.bat` | MCP 套件启动器：同时拉起 `pukey_gj_server.py`（8767）、`pukey_spectator_web.py`（8780）与 `mcp_http_gateway.py`（8781），Ctrl+C 自动清理后台进程 |
-| `test_pukey_server.py` | 离线测试脚本：不用开游戏也能验证酒桌防剧透、3D 探索点位、双座位隔离、v0.4 结算回执与黑盒体检 |
+| `test_pukey_server.py` | 11 组离线测试套件：覆盖防剧透、双座位黑盒体检、3D 探索、技能/规则描述与弃牌门控、v0.4 `error_recovery` 与内置 AI 假 LLM 端到端闭环 |
 | `deploy.ps1` | 开发期快速部署脚本：把 `GameJackBridge` 复制到游戏目录并启用 |
 | `dump/` | 之前导出的游戏结构文件（不提交到 Git） |
 | `third_party/` | 调研时下载的 3 个参考项目（不提交到 Git） |
@@ -39,7 +39,7 @@ AI **不需要**像人一样搓方向键、转镜头。插件直接把 3D 酒吧
 
 ## 不用开游戏也能测试
 
-在 `pukey-goddess-gj-mod/` 目录下运行全部 4 组离线测试（含单人 & 双人黑盒体检）：
+在 `pukey-goddess-gj-mod/` 目录下运行全部 11 组离线测试（含单人 & 双人黑盒体检与内置 AI 假 LLM 闭环）：
 
 ```powershell
 ..\gamejack-protocol\.venv\Scripts\python.exe test_pukey_server.py
@@ -61,7 +61,7 @@ AI **不需要**像人一样搓方向键、转镜头。插件直接把 3D 酒吧
 
 1. 确保游戏目录 `Binaries\Win64\` 下已安装 RE-UE4SS。
 2. 直接双击 `start.bat`（会首次自动创建本地 `.venv`、更新 `GameJackBridge` Mod、启动 `8767` 服务并自动打开本地 `8780` 端口的网页指挥台）。
-3. 在网页右上展开 **「Mod 管理 & 内置 AI 驱动」**，点击 **「启动游戏」**，选择模型服务商并填入 API Key（仅驻留当前进程内存，不落盘），点击 **「启动内置 AI」** 即可开始观战与实时发指令。
+3. 在网页顶部点击 **「接入 AI」**，在 **「API Key 直玩」** 页签下可一键 **「启动游戏」**、选择模型服务商并填入 API Key（仅驻留当前进程内存，不落盘），点击 **「启动内置 AI」** 即可开始观战与实时发指令。
 4. 如需单独安装或卸载 Mod，可分别双击 `install_mod.bat` / `uninstall_mod.bat`。
 
 ## 外部 MCP 客户端模式（如 Muse / Claude Code）
@@ -75,7 +75,7 @@ AI **不需要**像人一样搓方向键、转镜头。插件直接把 3D 酒吧
 
 ## 当前状态
 
-- ✅ 已升级至 GameJack `v0.4`（兼容 `0.2`/`0.3`）：新增 `action_ack.settled_frame_id`、`action_ack.feedback` 结算反馈枚举与 `get_asset` 标准响应。
-- ✅ `player_1` 实机全链路已验证通过（标题/菜单防误触、酒桌决斗、洗牌暗杯与事件防剧透、酒诡卡查验选杯与可用性门控、3D 酒吧探索）。
-- ✅ 已对齐玩家向开箱体验：提供 `mod_manager.py`、`builtin_ai_driver.py`、`start.bat` / `install_mod.bat` / `uninstall_mod.bat` 与网页内置 AI 控制台。
-- ⏳ 第二步“拦截并接管恶魔行动（`player_2`）”预留结构已就绪，待后续推进。
+- ✅ 已升级至 GameJack `v0.4`（兼容 `0.2`/`0.3`）：落地 `action_ack.settled_frame_id`、`action_ack.feedback`、`get_asset` 标准响应及 `capabilities.error_recovery: "legal_list"` 拒单合法表自纠。
+- ✅ `player_1` 完整单人实机闭环已跑通（标题/菜单防误触 → 3D 酒吧探索 → 酒桌决斗与洗牌防剧透 → 手牌/恶魔规则中文描述与弃牌门控 → 败北过场与确认弹窗 → 成长结算与返回标题），离线测试 11/11 全过。
+- ✅ 已对齐玩家向开箱体验：提供 `mod_manager.py`、`builtin_ai_driver.py`、`start.bat` / `install_mod.bat` / `uninstall_mod.bat` 与对齐 `wordgame-gj-mod` 的旁观/回放/接入 AI 控制台。
+- ⏳ 第二步“拦截并接管恶魔行动（`player_2`）”预留结构已就绪，暂缓推进。
