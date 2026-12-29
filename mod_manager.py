@@ -18,6 +18,10 @@ from typing import Any
 
 GAME_DIR_NAME = "PUKEY_GODDESS_SHOT_TRICK"
 GAME_EXE_NAME = "PUKEY_GODDESS_SHOT_TRICK.exe"
+GAME_PROCESS_NAMES = (
+    "PUKEY_GODDESS_SHOT_TRICK-Win64-Shipping.exe",
+    "PUKEY_GODDESS_SHOT_TRICK.exe",
+)
 MOD_NAME = "GameJackBridge"
 
 
@@ -155,15 +159,17 @@ def _is_game_running() -> bool:
     if os.name != "nt":
         return False
     try:
+        # Use /FO CSV so Windows does not truncate long UE5 Shipping exe names at 25 chars.
         res = subprocess.run(
-            ["tasklist", "/FI", f"IMAGENAME eq {GAME_EXE_NAME}", "/NH"],
+            ["tasklist", "/FO", "CSV", "/NH"],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="ignore",
             timeout=5,
         )
-        return GAME_EXE_NAME.lower() in (res.stdout or "").lower()
+        out = (res.stdout or "").lower()
+        return any(f'"{name.lower()}"' in out for name in GAME_PROCESS_NAMES)
     except Exception:
         return False
 
