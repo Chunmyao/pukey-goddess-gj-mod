@@ -17,8 +17,17 @@ permissions:
 jobs:
   build-windows:
     runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: pukey-goddess-gj-mod
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: pukey-goddess-gj-mod
+      - uses: actions/checkout@v4
+        with:
+          repository: Chunmyao/gamejack-protocol
+          path: gamejack-protocol
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -88,7 +97,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: windows-exe
-          path: dist/PukeyGoddess-AI-Windows.exe
+          path: pukey-goddess-gj-mod/dist/PukeyGoddess-AI-Windows.exe
 
   build-scripts:
     runs-on: ubuntu-latest
