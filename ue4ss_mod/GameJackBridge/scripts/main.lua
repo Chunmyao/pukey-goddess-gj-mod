@@ -439,48 +439,75 @@ local function collect_nav_buttons_from_widget(w, kind)
                 push_btn(safe_get(w, td[1]), td[2], "OnButtonClicked", extra)
             end
         end
-    elseif kind == "hand_choice" then
-        local function read_choice_label(tb_field, text_field, fallback, use_money_field, coin_field)
-            local lbl = ""
-            local tb = safe_get(w, tb_field)
-            if is_valid(tb) then
-                local tv, ok_t = safe_call(tb, "GetText")
-                lbl = ok_t and safe_text(tv) or safe_text(safe_get(tb, "Text"))
-            end
-            if lbl == "" then
-                lbl = safe_text(safe_get(w, text_field))
-            end
-            if lbl == "" then
-                lbl = fallback
-            end
-            if safe_get(w, use_money_field) == true then
-                local cost = math.floor(safe_get(w, coin_field) or 0)
-                if cost > 0 then
-                    lbl = lbl .. string.format(" (消耗 %d 金币)", cost)
+    elseif kind == "hand_choice" or kind == "growth_screen" then
+        local function collect_choise_buttons(cw, allow_fade)
+            if not is_valid(cw) then return end
+            local function read_choice_label(tb_field, text_field, fallback, use_money_field, coin_field)
+                local lbl = ""
+                local tb = safe_get(cw, tb_field)
+                if is_valid(tb) then
+                    local tv, ok_t = safe_call(tb, "GetText")
+                    lbl = ok_t and safe_text(tv) or safe_text(safe_get(tb, "Text"))
                 end
+                if lbl == "" then
+                    lbl = safe_text(safe_get(cw, text_field))
+                end
+                if lbl == "" then
+                    lbl = fallback
+                end
+                if safe_get(cw, use_money_field) == true then
+                    local cost = math.floor(safe_get(cw, coin_field) or 0)
+                    if cost > 0 then
+                        lbl = lbl .. string.format(" (消耗 %d 金币)", cost)
+                    end
+                end
+                return lbl
             end
-            return lbl
+            local left_lbl = read_choice_label("TextBox_Left", "Text_Left", "左侧选项", "UseMoney", "UseMoneyCount")
+            local right_lbl = read_choice_label("TextBox_Right", "Text_Right", "右侧选项", "UseMoneyRight", "UseMoneyCountRight")
+            push_btn(
+                safe_get(cw, "NavButtonLeft"),
+                left_lbl,
+                "OnButtonClicked",
+                {
+                    force_label = left_lbl,
+                    owner_widget = cw,
+                    allow_fading = allow_fade,
+                    parent_handler = "BndEvt__WB_Choise_NavButtonLeft_K2Node_ComponentBoundEvent_7_OnPressedEvent__DelegateSignature",
+                }
+            )
+            push_btn(
+                safe_get(cw, "NavButtonRight"),
+                right_lbl,
+                "OnButtonClicked",
+                {
+                    force_label = right_lbl,
+                    owner_widget = cw,
+                    allow_fading = allow_fade,
+                    parent_handler = "BndEvt__WB_Choise_NavButtonRight_K2Node_ComponentBoundEvent_6_OnPressedEvent__DelegateSignature",
+                }
+            )
         end
-        local left_lbl = read_choice_label("TextBox_Left", "Text_Left", "左侧选项", "UseMoney", "UseMoneyCount")
-        local right_lbl = read_choice_label("TextBox_Right", "Text_Right", "右侧选项", "UseMoneyRight", "UseMoneyCountRight")
-        push_btn(
-            safe_get(w, "NavButtonLeft"),
-            left_lbl,
-            "OnButtonClicked",
-            {
-                force_label = left_lbl,
-                parent_handler = "BndEvt__WB_Choise_NavButtonLeft_K2Node_ComponentBoundEvent_7_OnPressedEvent__DelegateSignature",
-            }
-        )
-        push_btn(
-            safe_get(w, "NavButtonRight"),
-            right_lbl,
-            "OnButtonClicked",
-            {
-                force_label = right_lbl,
-                parent_handler = "BndEvt__WB_Choise_NavButtonRight_K2Node_ComponentBoundEvent_6_OnPressedEvent__DelegateSignature",
-            }
-        )
+        if kind == "hand_choice" then
+            collect_choise_buttons(w, false)
+        else
+            -- WB_GameOver_C (UBCS_GrowthScreenWidget) nests its choice buttons inside child WB_Choise_C.
+            local tree = safe_get(w, "WidgetTree")
+            if is_valid(tree) then
+                foreach_tarray(safe_get(tree, "AllWidgets"), function(_, child)
+                    if not is_valid(child) then return end
+                    local cname = safe_class_short(child)
+                    if cname:find("Choise", 1, true) or is_valid(safe_get(child, "NavButtonLeft")) then
+                        if widget_is_visible(child) then
+                            collect_choise_buttons(child, true)
+                        end
+                    end
+                end)
+            end
+            if #buttons == 0 then
+                push_btn(safe_get(w, "OkButton"), "确定", "Confirm", { use_widget_confirm = true })
+            end
+        end
     elseif kind == "comic_event" then
         local sb = safe_get(w, "SkipButton")
         if is_valid(sb) then
@@ -1505,8 +1532,9 @@ local function execute_command(cmd)
                     call_ok = call_ok or ok_c
                 end
             end
-        elseif entry.parent_handler and is_valid(bridge.active_ui_widget) then
-            _, call_ok = safe_call(bridge.active_ui_widget, entry.parent_handler)
+        elseif entry.parent_handler and is_valid(entry.owner_widget or bridge.active_ui_widget) then
+            local target_owner = is_valid(entry.owner_widget) and entry.owner_widget or bridge.active_ui_widget
+            _, call_ok = safe_call(target_owner, entry.parent_handler)
             if not call_ok then
                 local _, ok_p = safe_call(entry.widget, "OnButtonPressed")
                 local ok_c = false
