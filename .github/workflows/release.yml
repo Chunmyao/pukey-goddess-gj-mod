@@ -1,0 +1,189 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build/publish (e.g. v0.1.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build dependencies
+        run: python -m pip install --upgrade pip websockets pyinstaller
+      - name: Run offline unit & protocol tests
+        run: python test_pukey_server.py
+      - name: Build PukeyGoddess-AI-Windows.exe
+        run: |
+          python -m PyInstaller --noconfirm --clean --onefile --console `
+            --name "PukeyGoddess-AI-Windows" `
+            --add-data "ue4ss_mod/GameJackBridge/scripts;ue4ss_mod/GameJackBridge/scripts" `
+            --hidden-import "pukey_gj_server" `
+            --hidden-import "builtin_ai_driver" `
+            --hidden-import "mod_manager" `
+            pukey_spectator_web.py
+      - name: Smoke test Windows executable
+        shell: python
+        run: |
+          import http.client, json, subprocess, time
+          proc = subprocess.Popen(
+              [
+                  "dist/PukeyGoddess-AI-Windows.exe",
+                  "--no-browser",
+                  "--no-auto-install",
+                  "--mock",
+                  "--port", "8789",
+                  "--ws-port", "8779",
+              ]
+          )
+          def fetch(path):
+              conn = http.client.HTTPConnection("127.0.0.1", 8789, timeout=3)
+              try:
+                  conn.request("GET", path)
+                  resp = conn.getresponse()
+                  return resp.status, resp.read().decode("utf-8", errors="ignore")
+              finally:
+                  conn.close()
+          try:
+              for _ in range(40):
+                  try:
+                      status, body = fetch("/ai/status")
+                      assert status == 200
+                      data = json.loads(body)
+                      assert "deepseek" in data.get("presets", {})
+                      assert "cautious" in data.get("personas", {})
+                      break
+                  except Exception:
+                      time.sleep(0.5)
+              else:
+                  raise RuntimeError("Windows executable did not respond in time")
+              status, html = fetch("/")
+              assert status == 200 and "aiAdvDetails" in html
+              status, body = fetch("/server/options")
+              assert status == 200
+              opts = json.loads(body)
+              assert opts.get("ok") is True
+              assert opts.get("error_recovery") == "legal_list"
+              assert opts.get("destructive_guard") is True
+              print("Windows smoke test PASSED")
+          finally:
+              proc.terminate()
+              try:
+                  proc.wait(timeout=5)
+              except subprocess.TimeoutExpired:
+                  proc.kill()
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-exe
+          path: dist/PukeyGoddess-AI-Windows.exe
+
+  build-scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package scripts zip
+        env:
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, stat, zipfile
+          tag = os.environ.get("TAG_NAME") or "dev"
+          root = f"pukey-goddess-gj-mod-{tag}"
+          out_name = f"{root}-scripts.zip"
+          files = [
+              "ue4ss_mod/GameJackBridge/scripts/main.lua",
+              "ue4ss_mod/GameJackBridge/scripts/json.lua",
+              "pukey_gj_server.py",
+              "pukey_spectator_web.py",
+              "builtin_ai_driver.py",
+              "mod_manager.py",
+              "requirements.txt",
+              "start.bat",
+              "start_suite.bat",
+              "start_suite.ps1",
+              "install_mod.bat",
+              "uninstall_mod.bat",
+              "deploy.ps1",
+              "README.md",
+          ]
+          note = (
+              f"酒鬼女神的酒诡 (PUKEY GODDESS SHOT TRICK) — GameJack v0.4 AI 桥接工具 ({tag})\n\n"
+              "前置要求：游戏目录 PUKEY_GODDESS_SHOT_TRICK\\Binaries\\Win64\\ 下需已安装 RE-UE4SS。\n\n"
+              "使用方式（Windows）：\n"
+              "1. 双击 start.bat（首次运行会自动创建本地 .venv 并安装依赖）。\n"
+              "2. 网页打开后点右上角「接入 AI」→「启动游戏」→ 填入 API Key 启动内置 AI，或切换标签页复制 MCP 配置。\n"
+              "3. 可展开「高级设置」调整错误恢复模式、高危菜单保护、AI 性格预设、出招节奏与记忆轮数。\n"
+              "4. 恢复原版：点网页「卸载 Mod」或双击 uninstall_mod.bat。\n"
+          )
+          with zipfile.ZipFile(out_name, "w", zipfile.ZIP_DEFLATED) as zf:
+              for rel in files:
+                  zi = zipfile.ZipInfo(f"{root}/{rel}")
+                  zi.external_attr = (stat.S_IFREG | 0o644) << 16
+                  zi.compress_type = zipfile.ZIP_DEFLATED
+                  with open(rel, "rb") as f:
+                      zf.writestr(zi, f.read())
+              zf.writestr(f"{root}/使用说明.txt", note.encode("utf-8"))
+          print("Packaged", out_name, os.path.getsize(out_name))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scripts-zip
+          path: pukey-goddess-gj-mod-*-scripts.zip
+
+  publish-release:
+    needs: [build-windows, build-scripts]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          ls -lh release-assets
+          cat > release_notes.md <<'EOF'
+          ## 使用方式（Steam 版《酒鬼女神的酒诡》）
+
+          > **前置要求**：游戏目录 `PUKEY_GODDESS_SHOT_TRICK\Binaries\Win64\` 下需已安装 RE-UE4SS。
+
+          1. **下载运行**
+             - **Windows 单文件版（免 Python）**：直接双击 **`PukeyGoddess-AI-Windows.exe`**（自动更新 Mod、启动内嵌 GameJack v0.4 服务端并打开观战控制台）。
+             - **源码/脚本版**：解压 `*-scripts.zip`，双击 `start.bat`（或用 `start_suite.ps1` 拉起含 MCP 网关的完整套件）。
+          2. **启动并接入**：网页打开后点右上角 **`接入 AI`** → **`启动游戏`** → 选模型服务商（DeepSeek / OpenAI / Gemini / Claude / OpenRouter / 自定义 OpenAI 兼容端点）填 API Key 点 **`启动内置 AI`**（或切换标签页复制 MCP 配置）。
+          3. **高级设置**：在弹窗内可展开 **「高级设置」** 调节错误恢复模式（`legal_list` / `stop` / `silent`）、高危菜单保护（默认拦截「删除存档」等操作）、4 套 AI 性格预设、出招节奏与上下文记忆轮数。
+          4. **恢复原版**：在 **`接入 AI`** 弹窗点 **`卸载 Mod`**（或运行 `uninstall_mod.bat`）。
+
+          ## 本版本范围
+
+          - 完整支持 `player_1` 单人位全流程实机闭环（标题菜单 → 3D 酒吧探索 → 酒桌决斗防剧透 → 弃牌与规则描述 → 结算返回标题）与 11/11 离线协议测试。
+          - 恶魔酒保位（`player_2`）协议结构已预留，实机接管计划在后续版本推进。
+
+          - *提示*：可执行文件未签名，首次运行若被 Windows SmartScreen 拦截请手动放行。
+          - *隐私*：API Key 仅保存在当前进程内存，不写盘、不进回放。不包含游戏本体与反编译文件。
+          EOF
+          if gh release view "$TAG_NAME" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" release-assets/* --repo "${{ github.repository }}" --clobber
+            gh release edit "$TAG_NAME" --repo "${{ github.repository }}" --notes-file release_notes.md
+          else
+            gh release create "$TAG_NAME" release-assets/* \
+              --repo "${{ github.repository }}" \
+              --title "PUKEY GODDESS SHOT TRICK — GameJack v0.4 Bridge $TAG_NAME" \
+              --notes-file release_notes.md
+          fi
