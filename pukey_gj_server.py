@@ -695,7 +695,11 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
         ]
         if usable_cards:
             usable = [int(c["index"]) for c in usable_cards]
-            labels = ", ".join(f"{c.get('index')}={c.get('name', '?')}" for c in usable_cards)
+            labels = ", ".join(
+                f"{c.get('index')}={c.get('name', '?')}"
+                + (f"({str(c['description'])[:36]})" if c.get("description") else "")
+                for c in usable_cards
+            )
             actions.append(
                 {
                     "action": "use_trick",
@@ -765,14 +769,35 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
         return actions
 
     if mode == "discard":
-        actions.append(
-            {
-                "action": "confirm_discard",
-                "label": "确认弃牌",
-                "desc": "确认当前选中的溢出弃牌",
-                "params": {},
-            }
-        )
+        hand = raw.get("hand") if isinstance(raw.get("hand"), list) else []
+        discard_info = raw.get("discard") if isinstance(raw.get("discard"), dict) else {}
+        valid_cards = [c for c in hand if isinstance(c, dict) and isinstance(c.get("index"), int)]
+        if valid_cards:
+            idx_vals = [int(c["index"]) for c in valid_cards]
+            sel_cnt = int(discard_info.get("selected_count") or 0)
+            req_cnt = int(discard_info.get("required_count") or 0)
+            labels = ", ".join(
+                f"{c['index']}={c.get('name', '?')}{'[已选]' if c.get('discard_selected') else ''}"
+                for c in valid_cards
+            )
+            actions.append(
+                {
+                    "action": "toggle_discard",
+                    "label": "勾选/取消弃牌",
+                    "desc": f"切换指定手牌的弃牌勾选状态（当前已选 {sel_cnt}/{req_cnt}；手牌：{labels}）",
+                    "params": {"index": {"type": "enum", "values": idx_vals}},
+                }
+            )
+        can_confirm = discard_info.get("can_confirm") if "can_confirm" in discard_info else True
+        if can_confirm:
+            actions.append(
+                {
+                    "action": "confirm_discard",
+                    "label": "确认弃牌",
+                    "desc": "确认当前选中的溢出弃牌",
+                    "params": {},
+                }
+            )
         return actions
 
     if mode == "dialogue":
@@ -978,6 +1003,16 @@ def _build_frame(
         ),
         "ui": _sanitize_ui_for_view(raw.get("ui"), omniscient=omniscient, mode=mode) if not is_bartender else None,
     }
+    discard_raw = raw.get("discard")
+    if isinstance(discard_raw, dict) and (mode == "discard" or discard_raw.get("active")):
+        world["discard"] = {
+            "active": bool(discard_raw.get("active", mode == "discard")),
+            "required_count": int(discard_raw.get("required_count") or 0),
+            "selected_count": int(discard_raw.get("selected_count") or 0),
+            "can_confirm": bool(discard_raw.get("can_confirm")),
+            "message": str(discard_raw.get("message") or ""),
+            "selected_indices": list(discard_raw.get("selected_indices") or []),
+        }
 
     actions: list[dict[str, Any]] = [] if spectator else _build_available_actions(raw, seat_id)
 
@@ -1012,6 +1047,12 @@ def _build_frame(
                 if isinstance(d, dict)
             )
             summary = f"{base_duel_summary} | 本轮3杯: {dealt_desc or '发牌中'}"
+        elif mode == "discard":
+            d_info = world.get("discard") or {}
+            summary = (
+                f"{base_duel_summary} | 弃牌: 已选 {d_info.get('selected_count', 0)}/{d_info.get('required_count', 0)}"
+                + (" (可确认)" if d_info.get("can_confirm") else " (请先勾选手牌)")
+            )
         elif mode == "duel_waiting":
             summary = f"{base_duel_summary} | 杯: 过渡中"
         else:

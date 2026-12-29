@@ -581,6 +581,60 @@ async def test_8_v04_protocol_feedback_and_get_asset() -> None:
     print("[PASS] 8. GameJack v0.4 协议协商、settled_frame_id、feedback 回执与 get_asset 标准错误通过")
 
 
+def test_9_skill_descriptions_and_discard_flow() -> None:
+    base_raw = {
+        "mode": "discard",
+        "active_seat": "player_1",
+        "in_main_game": True,
+        "turn": 4,
+        "coins": 220,
+        "player": {"alcohol": 3, "alcohol_max": 15, "busted": False},
+        "bartender": {"alcohol": 5, "alcohol_max": 18, "busted": False},
+        "active_fam_rules": [
+            {"skill_id": 201, "name": "暴饮规则", "description": "每回合最后一杯酒精度+2"},
+        ],
+        "hand": [
+            {"index": 0, "skill_id": 101, "name": "查验", "description": "翻开1杯暗杯查看酒种", "discard_selected": False},
+            {"index": 1, "skill_id": 102, "name": "双杯双饮", "description": "本回合连续饮用两杯", "discard_selected": False},
+        ],
+        "discard": {
+            "active": True,
+            "required_count": 1,
+            "selected_count": 0,
+            "can_confirm": False,
+            "message": "请选择1张手牌丢弃",
+            "selected_indices": [],
+        },
+    }
+    f1 = _build_frame(base_raw, frame_id=1)
+    assert f1["self"]["private"]["hand"][0]["description"] == "翻开1杯暗杯查看酒种"
+    assert f1["world"]["active_fam_rules"][0]["description"] == "每回合最后一杯酒精度+2"
+    assert f1["world"]["discard"]["can_confirm"] is False
+    act_names_1 = [a["action"] for a in f1["available_actions"]]
+    assert act_names_1 == ["toggle_discard"], f"expected only toggle_discard before selection, got {act_names_1}"
+    assert f1["available_actions"][0]["params"]["index"]["values"] == [0, 1]
+
+    # Once required count is selected, confirm_discard becomes available.
+    raw_ready = json.loads(json.dumps(base_raw))
+    raw_ready["hand"][1]["discard_selected"] = True
+    raw_ready["discard"]["selected_count"] = 1
+    raw_ready["discard"]["can_confirm"] = True
+    raw_ready["discard"]["selected_indices"] = [1]
+    f2 = _build_frame(raw_ready, frame_id=2)
+    act_names_2 = [a["action"] for a in f2["available_actions"]]
+    assert act_names_2 == ["toggle_discard", "confirm_discard"], f"expected toggle+confirm, got {act_names_2}"
+    assert "已选 1/1 (可确认)" in f2["summary_text"]
+
+    # trick_phase includes card descriptions in use_trick desc.
+    trick_raw = json.loads(json.dumps(base_raw))
+    trick_raw["mode"] = "trick_phase"
+    trick_acts = _build_available_actions(trick_raw, "player_1")
+    use_act = next(a for a in trick_acts if a["action"] == "use_trick")
+    assert "翻开1杯暗杯查看酒种" in use_act["desc"]
+
+    print("[PASS] 9. 技能/恶魔规则描述透传与 discard 阶段 toggle_discard + confirm_discard 门控通过")
+
+
 async def main() -> None:
     print("PUKEY GODDESS SHOT TRICK — GameJack v0.4 Offline Test Suite")
     print("=" * 72)
@@ -592,8 +646,9 @@ async def main() -> None:
     await test_6_waiting_race_diff_events_and_stale_dialogue()
     await test_7_strict_isolation_and_canary_guards()
     await test_8_v04_protocol_feedback_and_get_asset()
+    test_9_skill_descriptions_and_discard_flow()
     print("=" * 72)
-    print("ALL 8/8 OFFLINE TEST SUITES PASSED!")
+    print("ALL 9/9 OFFLINE TEST SUITES PASSED!")
 
 
 if __name__ == "__main__":

@@ -885,6 +885,86 @@ local function build_snapshot()
             player_alc_max = math.floor(safe_get(pst, "AlcoholMax") or 0)
         end
     end
+    local skill_lib = nil
+    pcall(function()
+        local cand = StaticFindObject("/Script/Bacchus.Default__BCS_SkillDataFunctionLibrary")
+        if is_valid(cand) then skill_lib = cand end
+    end)
+    local world_ctx = is_valid(main_sub) and main_sub or prog_sub
+    local function extract_skill_desc(item)
+        if not is_valid(item) then return "", 1 end
+        local rank = 1
+        if is_valid(skill_lib) and is_valid(world_ctx) then
+            local r, ok_r = safe_call(skill_lib, "GetEffectiveTrickRank", world_ctx, item)
+            if ok_r and type(r) == "number" and r >= 1 then rank = math.floor(r) end
+        end
+        local best_desc = ""
+        local best_rank = -1
+        pcall(function()
+            local sdm = safe_get(item, "SkillDataMap")
+            if not sdm then return end
+            sdm:ForEach(function(_, sv)
+                local sd = nil
+                pcall(function() sd = sv:get() end)
+                if not sd then return end
+                if best_desc == "" and is_valid(skill_lib) then
+                    local d_lib, ok_dl = safe_call(skill_lib, "GetSkillDescriptionMain", sd, rank)
+                    if ok_dl then
+                        local t = safe_text(d_lib)
+                        if t ~= "" then
+                            best_desc = t
+                            best_rank = rank
+                        end
+                    end
+                end
+                local rdm = safe_get(sd, "RankDataMap")
+                if rdm then
+                    rdm:ForEach(function(rk, rv)
+                        local r_num = 1
+                        pcall(function() r_num = math.floor(tonumber(rk:get()) or 1) end)
+                        local rd = nil
+                        pcall(function() rd = rv:get() end)
+                        if not rd then return end
+                        local txt = safe_text(safe_get(rd, "SkillDescriptionMain"))
+                        if txt ~= "" then
+                            if r_num == rank then
+                                best_desc = txt
+                                best_rank = r_num
+                            elseif best_rank ~= rank and r_num <= rank and r_num > best_rank then
+                                best_desc = txt
+                                best_rank = r_num
+                            elseif best_desc == "" then
+                                best_desc = txt
+                                best_rank = r_num
+                            end
+                        end
+                    end)
+                end
+            end)
+        end)
+        best_desc = best_desc:gsub("\r\n", "\n"):gsub("%s+$", ""):gsub("^%s+", "")
+        return best_desc, rank
+    end
+
+    -- Discard mode selection state (UBCS_HandDiscardSelection).
+    local dsel = (discard_mode and is_valid(hand_widget)) and safe_get(hand_widget, "DiscardSelection") or nil
+    local discard_req = 0
+    local discard_sel_cnt = 0
+    local discard_can_confirm = false
+    local discard_msg = ""
+    local discard_sel_indices = json.array()
+    if discard_mode and is_valid(hand_widget) then
+        discard_msg = safe_text(safe_get(hand_widget, "DiscardMessage"))
+    end
+    if is_valid(dsel) then
+        local rc, ok_rc = safe_call(dsel, "GetRequiredCount")
+        if ok_rc and type(rc) == "number" then discard_req = math.floor(rc) end
+        local sc, ok_sc = safe_call(dsel, "GetSelectedCount")
+        if ok_sc and type(sc) == "number" then discard_sel_cnt = math.floor(sc) end
+        local cc, ok_cc = safe_call(dsel, "CanConfirm")
+        if ok_cc and type(cc) == "boolean" then discard_can_confirm = cc end
+    end
+
     local hand_out = json.array()
     if is_valid(prog_sub) then
         local idx = 0
@@ -931,6 +1011,7 @@ local function build_snapshot()
                     break
                 end
             end
+            local desc_txt, card_rank = extract_skill_desc(item)
             local card_obj = {
                 index = idx,
                 skill_id = sid_int,
@@ -940,8 +1021,22 @@ local function build_snapshot()
                 can_select = can_sel,
                 can_use = can_use,
             }
+            if card_rank > 1 then
+                card_obj.rank = card_rank
+            end
+            if desc_txt ~= "" then
+                card_obj.description = desc_txt
+            end
             if not can_use and deny_reason then
                 card_obj.deny_reason = deny_reason
+            end
+            if is_valid(dsel) then
+                local is_sel, ok_is = safe_call(dsel, "IsSelected", item)
+                local sel_flag = (ok_is and is_sel == true)
+                card_obj.discard_selected = sel_flag
+                if sel_flag then
+                    discard_sel_indices[#discard_sel_indices + 1] = idx
+                end
             end
             hand_out[#hand_out + 1] = json.object(card_obj)
             idx = idx + 1
@@ -955,10 +1050,15 @@ local function build_snapshot()
             if not is_valid(fa) then return end
             local sid = safe_get(fa, "SkillItemID")
             if type(sid) == "number" and sid > 0 then
-                rules_out[#rules_out + 1] = json.object({
+                local desc_txt = extract_skill_desc(fa)
+                local rule_obj = {
                     skill_id = math.floor(sid),
                     name = safe_text(safe_get(fa, "ItemName")),
-                })
+                }
+                if desc_txt ~= "" then
+                    rule_obj.description = desc_txt
+                end
+                rules_out[#rules_out + 1] = json.object(rule_obj)
             end
         end)
     end
@@ -1288,6 +1388,14 @@ local function build_snapshot()
         glasses = glasses_out,
         hand = hand_out,
         discard_mode = discard_mode,
+        discard = json.object({
+            active = discard_mode,
+            required_count = discard_req,
+            selected_count = discard_sel_cnt,
+            can_confirm = discard_can_confirm,
+            message = discard_msg,
+            selected_indices = discard_sel_indices,
+        }),
         search = json.object({
             active = search_active,
             in_event = search_in_event,
@@ -1827,11 +1935,61 @@ local function execute_command(cmd)
         end
         if not ok then err_msg = "WB_MainGame_BeforeStart_V2_C skip handler failed" end
 
+    elseif action == "toggle_discard" then
+        local idx = math.floor(tonumber(params.index) or -1)
+        local main_sub = find_subsystem("BCS_MainGameSubsystem")
+        local prog_sub = find_subsystem("BCS_PlayerProgressSubsystem")
+        local director = is_valid(main_sub) and safe_get(main_sub, "MainGameDirector") or nil
+        local hw = is_valid(director) and safe_get(director, "HandCardsWidget") or nil
+        local dsel = (is_valid(hw) and safe_get(hw, "bDiscardMode") == true) and safe_get(hw, "DiscardSelection") or nil
+        if not is_valid(dsel) then
+            write_ack(cmd_id, false, "illegal_action", "not in discard mode")
+            return
+        end
+        local target_item = nil
+        local cur = 0
+        foreach_tarray(safe_get(dsel, "AvailableItems"), function(_, it)
+            if is_valid(it) then
+                if cur == idx then target_item = it end
+                cur = cur + 1
+            end
+        end)
+        if not is_valid(target_item) and is_valid(prog_sub) then
+            cur = 0
+            foreach_tarray(safe_get(prog_sub, "CurrentSkillItems"), function(_, it)
+                if is_valid(it) and type(safe_get(it, "SkillItemID")) == "number" and safe_get(it, "SkillItemID") > 0 then
+                    if cur == idx then target_item = it end
+                    cur = cur + 1
+                end
+            end)
+        end
+        if not is_valid(target_item) then
+            write_ack(cmd_id, false, "invalid_params", "invalid discard card index " .. tostring(idx))
+            return
+        end
+        local _, ok_t = safe_call(dsel, "Toggle", target_item)
+        if ok_t then
+            safe_call(hw, "RefreshDiscardVisuals")
+            ok = true
+        else
+            err_msg = "DiscardSelection:Toggle failed for index " .. tostring(idx)
+        end
+
     elseif action == "confirm_discard" then
         local main_sub = find_subsystem("BCS_MainGameSubsystem")
         local director = is_valid(main_sub) and safe_get(main_sub, "MainGameDirector") or nil
         local hw = is_valid(director) and safe_get(director, "HandCardsWidget") or nil
         if is_valid(hw) then
+            local dsel = safe_get(hw, "DiscardSelection")
+            if is_valid(dsel) then
+                local cc, ok_cc = safe_call(dsel, "CanConfirm")
+                if ok_cc and cc == false then
+                    local sc = select(1, safe_call(dsel, "GetSelectedCount")) or 0
+                    local rc = select(1, safe_call(dsel, "GetRequiredCount")) or 0
+                    write_ack(cmd_id, false, "illegal_action", "discard selection incomplete (" .. tostring(sc) .. "/" .. tostring(rc) .. ")")
+                    return
+                end
+            end
             local _, ok_c = safe_call(hw, "ConfirmDiscard")
             ok = ok_c
         end

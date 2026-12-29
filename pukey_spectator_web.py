@@ -794,6 +794,8 @@ function formatExecution(act, params) {
     use_trick: p.index != null ? `使用酒诡卡 #${p.index}` : '使用酒诡卡',
     cancel_trick: '取消酒诡目标选择',
     skip_trick: '跳过酒诡卡',
+    toggle_discard: p.index != null ? `勾选/取消弃牌 #${p.index}` : '勾选/取消弃牌',
+    confirm_discard: '确认弃牌',
     search_interact: p.spot ? `调查：${p.spot}` : '调查地点',
     ui_back: '返回 / 关闭界面',
     open_game_menu: '打开菜单',
@@ -909,7 +911,7 @@ function renderFrame(f) {
   document.getElementById('frameMeta').textContent = `frame ${f.frame_id ?? '-'} · mode ${mode} · ${viewLabel}`;
   document.getElementById('stMode').textContent = mode;
   document.getElementById('stTurn').textContent = w.turn != null ? `T${w.turn}` : '-';
-  document.getElementById('stGold').textContent = sp.gold != null ? `${sp.gold}` : (w.gold != null ? `${w.gold}` : '-');
+  document.getElementById('stGold').textContent = w.coins != null ? `${w.coins}` : (sp.gold != null ? `${sp.gold}` : '-');
   document.getElementById('stView').textContent = viewLabel;
 
   const flagEl = document.getElementById('stFlag');
@@ -967,8 +969,10 @@ function renderFrame(f) {
     const tags = [];
     if (c.sealed) tags.push('封印');
     if (c.can_use === false) tags.push(c.required_alcohol != null ? `需酒精度≥${c.required_alcohol}` : '暂不可用');
-    const cls = (c.sealed || c.can_use === false) ? 'chip dim' : 'chip';
-    return `<span class="${cls}">${esc(c.index)}: ${esc(c.name)}${tags.length ? ' [' + esc(tags.join('·')) + ']' : ''}</span>`;
+    if (c.discard_selected) tags.push('已选弃');
+    const cls = c.discard_selected ? 'chip danger' : ((c.sealed || c.can_use === false) ? 'chip dim' : 'chip');
+    const tip = c.description ? ` title="${esc(c.description)}"` : '';
+    return `<span class="${cls}"${tip}>${esc(c.index)}: ${esc(c.name)}${tags.length ? ' [' + esc(tags.join('·')) + ']' : ''}</span>`;
   }).join('');
 
   const dlg = w.dialogue || {};
