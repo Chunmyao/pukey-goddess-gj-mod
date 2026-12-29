@@ -41,10 +41,22 @@ logging.basicConfig(
 )
 logger = logging.getLogger("pukey.gj")
 
-DEFAULT_IPC_DIR = Path(
-    r"C:\Program Files\Steam\steamapps\common\PUKEY_GODDESS_SHOT_TRICK"
-    r"\PUKEY_GODDESS_SHOT_TRICK\Binaries\Win64\ue4ss\Mods\GameJackBridge\ipc"
-)
+def _default_ipc_dir() -> Path:
+    try:
+        import mod_manager
+
+        detected = mod_manager.find_ipc_dir()
+        if detected is not None:
+            return detected
+    except Exception:
+        pass
+    return Path(
+        r"C:\Program Files\Steam\steamapps\common\PUKEY_GODDESS_SHOT_TRICK"
+        r"\PUKEY_GODDESS_SHOT_TRICK\Binaries\Win64\ue4ss\Mods\GameJackBridge\ipc"
+    )
+
+
+DEFAULT_IPC_DIR = _default_ipc_dir()
 
 PROTOCOL_VERSION = "0.4"
 SEAT_PLAYER = "player_1"

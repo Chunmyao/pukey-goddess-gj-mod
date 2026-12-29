@@ -19,10 +19,13 @@
 | :--- | :--- |
 | `ue4ss_mod/GameJackBridge/` | 放进游戏里的插件（Lua）：读取界面、酒桌、双方醉酒值、手牌、3D 探索房间交互点，并执行动作 |
 | `pukey_gj_server.py` | 对外服务（Python）：把插件数据转成标准 GameJack v0.4 接口（默认端口 `8767`，支持 `--players 1` 或 `2`、结算回执 `settled_frame_id` / `feedback` 与 `get_asset` 标准错误响应） |
-| `pukey_spectator_web.py` | 旁观与人类指挥台网页 UI：支持普通/上帝视角切换、SSE 实时状态流、人类指令下发与回放导出 |
-| `start_suite.ps1` / `start_suite.bat` | 一键启动套件：同时拉起 `pukey_gj_server.py`（8767）、`pukey_spectator_web.py`（8780）与 `mcp_http_gateway.py`（8781），Ctrl+C 自动清理后台进程 |
+| `pukey_spectator_web.py` | 旁观与人类指挥台网页 UI：支持普通/上帝视角切换、Mod 管理与内置 AI 驱动、SSE 实时状态流、人类指令下发与回放导出 |
+| `mod_manager.py` / `install_mod.bat` / `uninstall_mod.bat` | Steam 游戏目录自动探测与 UE4SS Mod 一键安装/卸载/启动 |
+| `builtin_ai_driver.py` | 内置多模型 AI 玩家驱动（支持 DeepSeek / OpenAI / Gemini / Anthropic Claude / OpenRouter / 自定义 OpenAI 兼容端点，API Key 仅驻留内存） |
+| `start.bat` | 玩家向一键启动器：自动准备虚拟环境、检测并更新 Mod、同时拉起 GameJack 服务（`8767`）与网页指挥台（`8780`） |
+| `start_suite.ps1` / `start_suite.bat` | MCP 套件启动器：同时拉起 `pukey_gj_server.py`（8767）、`pukey_spectator_web.py`（8780）与 `mcp_http_gateway.py`（8781），Ctrl+C 自动清理后台进程 |
 | `test_pukey_server.py` | 离线测试脚本：不用开游戏也能验证酒桌防剧透、3D 探索点位、双座位隔离、v0.4 结算回执与黑盒体检 |
-| `deploy.ps1` | 一键部署脚本：把 `GameJackBridge` 复制到游戏目录并启用 |
+| `deploy.ps1` | 开发期快速部署脚本：把 `GameJackBridge` 复制到游戏目录并启用 |
 | `dump/` | 之前导出的游戏结构文件（不提交到 Git） |
 | `third_party/` | 调研时下载的 3 个参考项目（不提交到 Git） |
 
@@ -54,9 +57,16 @@ AI **不需要**像人一样搓方向键、转镜头。插件直接把 3D 酒吧
 
 ---
 
-## 以后开游戏怎么用
+## 玩家一键启动（内置 AI 模式）
 
-1. 如果改过 `ue4ss_mod/GameJackBridge/` 里的文件，先运行一次 `.\deploy.ps1`。
+1. 确保游戏目录 `Binaries\Win64\` 下已安装 RE-UE4SS。
+2. 直接双击 `start.bat`（会首次自动创建本地 `.venv`、更新 `GameJackBridge` Mod、启动 `8767` 服务并自动打开本地 `8780` 端口的网页指挥台）。
+3. 在网页右上展开 **「Mod 管理 & 内置 AI 驱动」**，点击 **「启动游戏」**，选择模型服务商并填入 API Key（仅驻留当前进程内存，不落盘），点击 **「启动内置 AI」** 即可开始观战与实时发指令。
+4. 如需单独安装或卸载 Mod，可分别双击 `install_mod.bat` / `uninstall_mod.bat`。
+
+## 外部 MCP 客户端模式（如 Muse / Claude Code）
+
+1. 如果改过 `ue4ss_mod/GameJackBridge/` 里的文件，先运行一次 `.\deploy.ps1` 或双击 `install_mod.bat`。
 2. 从 **Steam** 正常启动《酒鬼女神的酒诡》。
 3. 双击 `start_suite.bat` 或运行 `.\start_suite.ps1` 一键拉起服务端（`8767`）、旁观网页（`8780`）和 MCP 网关（`8781`，令牌保存在 `mcp_token.txt`）。
 4. 让支持 GameJack 的 AI 客户端连接本地 `8767` 端口（WS）或 `8781` 端口的 `/mcp` 端点即可；按 `Ctrl+C` 会自动收尾关闭后台进程。
@@ -66,5 +76,6 @@ AI **不需要**像人一样搓方向键、转镜头。插件直接把 3D 酒吧
 ## 当前状态
 
 - ✅ 已升级至 GameJack `v0.4`（兼容 `0.2`/`0.3`）：新增 `action_ack.settled_frame_id`、`action_ack.feedback` 结算反馈枚举与 `get_asset` 标准响应。
-- ✅ 游戏内插件已更新并部署启用，支持酒桌、菜单/对话、3D 探索地点列表，并预留了恶魔位数据结构。
-- ⏳ 实机操作验证和第二步“拦截并接管恶魔行动”等你想开游戏的时候再推进。
+- ✅ `player_1` 实机全链路已验证通过（标题/菜单防误触、酒桌决斗、洗牌暗杯与事件防剧透、酒诡卡查验选杯与可用性门控、3D 酒吧探索）。
+- ✅ 已对齐玩家向开箱体验：提供 `mod_manager.py`、`builtin_ai_driver.py`、`start.bat` / `install_mod.bat` / `uninstall_mod.bat` 与网页内置 AI 控制台。
+- ⏳ 第二步“拦截并接管恶魔行动（`player_2`）”预留结构已就绪，待后续推进。

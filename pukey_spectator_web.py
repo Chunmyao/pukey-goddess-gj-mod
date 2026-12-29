@@ -30,6 +30,9 @@ from typing import Any
 
 import websockets
 
+import builtin_ai_driver
+import mod_manager
+
 HTML_PAGE = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -149,11 +152,23 @@ HTML_PAGE = r"""<!doctype html>
     display: flex; flex-direction: column; gap: 8px;
   }
   .ctrl-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  .ctrl-row input[type=text] {
-    flex: 1; min-width: 160px; padding: 7px 10px; border-radius: 8px;
-    background: var(--bg); border: 1px solid var(--border); color: var(--text); font-size: 12.5px;
+  .ctrl-row input[type=text], .ctrl-row input[type=password], .ctrl-row select {
+    flex: 1; min-width: 120px; padding: 6px 9px; border-radius: 8px;
+    background: var(--bg); border: 1px solid var(--border); color: var(--text); font-size: 12px;
   }
   label.chk { display: flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--muted); cursor: pointer; }
+  details.setup-drawer {
+    border: 1px solid var(--border); border-radius: 9px; background: var(--panel); padding: 7px 10px;
+  }
+  details.setup-drawer > summary {
+    cursor: pointer; font-size: 12px; font-weight: 700; color: #d8b4fe; user-select: none;
+  }
+  .setup-body { margin-top: 9px; display: flex; flex-direction: column; gap: 8px; }
+  .setup-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .setup-field { display: flex; flex-direction: column; gap: 3px; }
+  .setup-field label { font-size: 11px; color: var(--muted); }
+  .setup-status { font-size: 11.5px; color: var(--muted); font-family: var(--mono); word-break: break-word; }
+  .setup-status.err { color: #fecdd3; }
   .feed { flex: 1; overflow: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; min-height: 0; }
   .item {
     padding: 9px 11px; border-radius: 9px; background: var(--panel-2); border: 1px solid var(--border);
@@ -271,12 +286,48 @@ HTML_PAGE = r"""<!doctype html>
       <span class="sub" id="dirMeta">持久指令 0 条</span>
     </div>
     <div class="ctrl-box">
+      <details class="setup-drawer" id="setupDrawer">
+        <summary>Mod 管理 &amp; 内置 AI 驱动 <span class="sub" id="aiMiniBadge" style="margin-left:6px;font-weight:400;color:var(--muted)">未启动</span></summary>
+        <div class="setup-body">
+          <div class="ctrl-row">
+            <span class="badge" id="modBadge">检测 Mod 中…</span>
+            <button class="btn" onclick="modAction('/mod/install')">安装/更新 Mod</button>
+            <button class="btn resume" onclick="modAction('/mod/launch')">启动游戏</button>
+            <button class="btn" onclick="refreshModStatus()">刷新</button>
+          </div>
+          <div class="setup-status" id="modDetail"></div>
+          <div class="setup-grid">
+            <div class="setup-field">
+              <label for="aiProvider">模型服务商</label>
+              <select id="aiProvider" onchange="onProviderChange()"></select>
+            </div>
+            <div class="setup-field">
+              <label for="aiModel">模型名称</label>
+              <input type="text" id="aiModel" list="aiModelList" placeholder="例如 deepseek-chat">
+              <datalist id="aiModelList"></datalist>
+            </div>
+            <div class="setup-field">
+              <label for="aiBaseUrl">API 地址</label>
+              <input type="text" id="aiBaseUrl" placeholder="https://api.deepseek.com/v1">
+            </div>
+            <div class="setup-field">
+              <label for="aiApiKey">API Key（仅驻留内存）</label>
+              <input type="password" id="aiApiKey" placeholder="sk-..." autocomplete="off">
+            </div>
+          </div>
+          <div class="ctrl-row">
+            <button class="btn primary" id="btnAiStart" onclick="startAI()">启动内置 AI</button>
+            <button class="btn danger" id="btnAiStop" onclick="stopAI()">停止内置 AI</button>
+            <span class="setup-status" id="aiStatusText">未运行</span>
+          </div>
+        </div>
+      </details>
       <div class="ctrl-row">
-        <button class="btn danger" id="btnPause" onclick="togglePause()">暂停 Muse</button>
+        <button class="btn danger" id="btnPause" onclick="togglePause()">暂停 AI</button>
         <button class="btn" onclick="clearDirectives()">清空指令</button>
       </div>
       <div class="ctrl-row">
-        <input type="text" id="dirInput" placeholder="给 Muse 发一句指令（例如：先点新游戏选普通难度）" onkeydown="if(event.key==='Enter')sendDirective()">
+        <input type="text" id="dirInput" placeholder="给 AI 发一句指令（例如：先点新游戏选普通难度）" onkeydown="if(event.key==='Enter')sendDirective()">
         <label class="chk"><input type="checkbox" id="dirPersist"> 持久</label>
         <button class="btn primary" onclick="sendDirective()">发送</button>
       </div>
@@ -538,6 +589,159 @@ es.onmessage = (ev) => {
     addFeed('directive', `人类指令 #${d.id}${d.persistent ? '（持久）' : '（单次）'}`, d.text);
   }
 };
+
+let aiPresets = {};
+
+async function refreshModStatus() {
+  try {
+    const r = await fetch('/mod/status');
+    const st = await r.json();
+    renderModStatus(st);
+  } catch (e) {
+    document.getElementById('modDetail').textContent = 'Mod 状态读取失败: ' + e;
+  }
+}
+
+function renderModStatus(st) {
+  const b = document.getElementById('modBadge');
+  const d = document.getElementById('modDetail');
+  d.className = 'setup-status';
+  if (!st || !st.game_dir) {
+    b.textContent = '未检测到游戏';
+    b.className = 'badge warn';
+    d.textContent = '未自动检测到 Steam《酒鬼女神的酒诡》目录';
+  } else if (!st.ue4ss_installed) {
+    b.textContent = '缺少 UE4SS';
+    b.className = 'badge warn';
+    d.textContent = '游戏已找到，但未检测到 UE4SS Mods 目录：' + (st.ue4ss_mods_dir || '');
+  } else if (st.installed) {
+    b.textContent = st.game_running ? 'Mod 已安装 · 游戏运行中' : 'Mod 已安装';
+    b.className = 'badge ok';
+    d.textContent = st.game_dir;
+  } else {
+    b.textContent = 'Mod 未安装';
+    b.className = 'badge warn';
+    d.textContent = st.game_dir;
+  }
+}
+
+async function modAction(endpoint) {
+  const d = document.getElementById('modDetail');
+  d.className = 'setup-status';
+  d.textContent = '执行中…';
+  try {
+    const r = await fetch(endpoint, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: '{}'
+    });
+    const data = await r.json();
+    if (!r.ok || !data.ok) {
+      d.className = 'setup-status err';
+      d.textContent = data.error || '操作失败';
+      return;
+    }
+    if (data.status) renderModStatus(data.status);
+  } catch (e) {
+    d.className = 'setup-status err';
+    d.textContent = '请求失败: ' + e;
+  }
+}
+
+function onProviderChange() {
+  const pKey = document.getElementById('aiProvider').value;
+  const preset = aiPresets[pKey] || {};
+  document.getElementById('aiBaseUrl').value = preset.base_url || '';
+  document.getElementById('aiModel').value = preset.model || '';
+  const dl = document.getElementById('aiModelList');
+  dl.innerHTML = (preset.models || []).map(m => `<option value="${esc(m)}"></option>`).join('');
+}
+
+function renderAIStatus(st) {
+  const el = document.getElementById('aiStatusText');
+  const mini = document.getElementById('aiMiniBadge');
+  if (!st) return;
+  if (st.running) {
+    const txt = `运行中 · ${st.model} · 回合 ${st.turns} · Token ${st.in_tokens}/${st.out_tokens}`;
+    el.className = 'setup-status';
+    el.textContent = txt;
+    mini.textContent = `运行中 (${st.model})`;
+  } else if (st.last_error) {
+    el.className = 'setup-status err';
+    el.textContent = '已停止 · 错误: ' + st.last_error;
+    mini.textContent = '异常停止';
+  } else {
+    el.className = 'setup-status';
+    el.textContent = st.turns > 0 ? `已停止 · 累计回合 ${st.turns}` : '未运行（也可使用外部 MCP 客户端）';
+    mini.textContent = '未启动';
+  }
+}
+
+async function initAI() {
+  try {
+    const r = await fetch('/ai/status');
+    const data = await r.json();
+    aiPresets = data.presets || {};
+    const sel = document.getElementById('aiProvider');
+    sel.innerHTML = Object.entries(aiPresets).map(([k, v]) => `<option value="${esc(k)}">${esc(v.label || k)}</option>`).join('');
+    if (data.status && data.status.provider && aiPresets[data.status.provider]) {
+      sel.value = data.status.provider;
+    }
+    onProviderChange();
+    if (data.status && data.status.model) document.getElementById('aiModel').value = data.status.model;
+    if (data.status && data.status.base_url) document.getElementById('aiBaseUrl').value = data.status.base_url;
+    renderAIStatus(data.status);
+  } catch {}
+}
+
+async function refreshAIStatus() {
+  try {
+    const r = await fetch('/ai/status');
+    const data = await r.json();
+    renderAIStatus(data.status);
+  } catch {}
+}
+
+async function startAI() {
+  const el = document.getElementById('aiStatusText');
+  el.className = 'setup-status';
+  el.textContent = '正在启动内置 AI…';
+  try {
+    const payload = {
+      provider: document.getElementById('aiProvider').value,
+      model: document.getElementById('aiModel').value.trim(),
+      base_url: document.getElementById('aiBaseUrl').value.trim(),
+      api_key: document.getElementById('aiApiKey').value.trim(),
+    };
+    const r = await fetch('/ai/start', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    });
+    const data = await r.json();
+    if (!r.ok || !data.ok) {
+      el.className = 'setup-status err';
+      el.textContent = data.error || '启动失败';
+      return;
+    }
+    renderAIStatus(data.status);
+  } catch (e) {
+    el.className = 'setup-status err';
+    el.textContent = '启动失败: ' + e;
+  }
+}
+
+async function stopAI() {
+  try {
+    const r = await fetch('/ai/stop', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+    const data = await r.json();
+    renderAIStatus(data.status);
+  } catch {}
+}
+
+refreshModStatus();
+initAI();
+setInterval(refreshAIStatus, 3000);
 </script>
 </body>
 </html>
@@ -677,6 +881,7 @@ class Hub:
 
 HUB = Hub()
 GJ_URI = "ws://127.0.0.1:8767"
+AI_DRIVER = builtin_ai_driver.BuiltinAIDriver(HUB)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -721,6 +926,14 @@ class Handler(BaseHTTPRequestHandler):
                     "record_path": str(HUB.record_path) if HUB.record_path else "",
                 }
             self._send_json(cfg)
+            return
+
+        if self.path == "/ai/status":
+            self._send_json({"presets": builtin_ai_driver.PROVIDER_PRESETS, "status": AI_DRIVER.status()})
+            return
+
+        if self.path == "/mod/status":
+            self._send_json(mod_manager.mod_status())
             return
 
         if self.path == "/export-replay":
@@ -824,6 +1037,54 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(b'{"ok":true}')
             return
 
+        if self.path == "/ai/start":
+            try:
+                payload = self._read_json()
+                payload["ws_uri"] = str(payload.get("ws_uri") or GJ_URI)
+                st = AI_DRIVER.start(payload)
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"ok": True, "status": st})
+            return
+
+        if self.path == "/ai/stop":
+            self._send_json({"ok": True, "status": AI_DRIVER.stop()})
+            return
+
+        if self.path == "/mod/install":
+            try:
+                payload = self._read_json()
+                st = mod_manager.install_mod(payload.get("game_dir") or None)
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"ok": True, "status": st})
+            return
+
+        if self.path == "/mod/uninstall":
+            try:
+                payload = self._read_json()
+                st = mod_manager.uninstall_mod(payload.get("game_dir") or None)
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"ok": True, "status": st})
+            return
+
+        if self.path == "/mod/launch":
+            try:
+                payload = self._read_json()
+                st = mod_manager.launch_game(
+                    payload.get("game_dir") or None,
+                    auto_install=bool(payload.get("auto_install", True)),
+                )
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"ok": True, "status": st})
+            return
+
         self.send_error(HTTPStatus.NOT_FOUND)
 
 
@@ -867,11 +1128,48 @@ async def spectator_loop(uri: str) -> None:
             await asyncio.sleep(2.0)
 
 
+def _start_embedded_gj_server(
+    ws_host: str,
+    ws_port: int,
+    ipc_dir: str,
+    mock: bool,
+    scenario: str,
+) -> threading.Thread:
+    import pukey_gj_server
+
+    ipc_path = Path(ipc_dir) if ipc_dir else (mod_manager.find_ipc_dir() or pukey_gj_server.DEFAULT_IPC_DIR)
+
+    def _runner() -> None:
+        asyncio.run(
+            pukey_gj_server._serve(
+                ws_host,
+                ws_port,
+                ipc_path,
+                mock,
+                1,
+                scenario,
+                allow_omniscient=True,
+            )
+        )
+
+    th = threading.Thread(target=_runner, name="pukey-gj-server", daemon=True)
+    th.start()
+    return th
+
+
 def main() -> None:
+    global GJ_URI
     parser = argparse.ArgumentParser(description="GameJack Spectator & Human Directive Web UI for PUKEY GODDESS")
-    parser.add_argument("--uri", default=GJ_URI, help="GameJack WebSocket URI (default: ws://127.0.0.1:8767)")
+    parser.add_argument("--uri", default="", help="GameJack WebSocket URI (default: ws://127.0.0.1:8767)")
     parser.add_argument("--host", default="127.0.0.1", help="HTTP bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8780, help="HTTP bind port (default: 8780)")
+    parser.add_argument("--with-server", action="store_true", help="Also run pukey_gj_server in a background thread")
+    parser.add_argument("--auto-install", action="store_true", help="Best-effort install/update GameJackBridge mod on startup")
+    parser.add_argument("--ws-host", default="127.0.0.1", help="Embedded GameJack WS host (default: 127.0.0.1)")
+    parser.add_argument("--ws-port", type=int, default=8767, help="Embedded GameJack WS port (default: 8767)")
+    parser.add_argument("--ipc-dir", default="", help="Optional override for GameJackBridge/ipc path")
+    parser.add_argument("--mock", action="store_true", help="Run embedded GameJack server in mock mode")
+    parser.add_argument("--scenario", choices=["duel", "search"], default="duel", help="Mock scenario for --with-server --mock")
     parser.add_argument(
         "--mcp-url",
         default=os.environ.get("PGST_MCP_URL", "http://127.0.0.1:8781/mcp"),
@@ -890,6 +1188,20 @@ def main() -> None:
     parser.add_argument("--open-browser", action="store_true", help="Open the spectator dashboard in the default browser")
     args = parser.parse_args()
 
+    if args.auto_install:
+        try:
+            st = mod_manager.install_mod()
+            print(f"[mod] GameJackBridge ready at {st.get('ue4ss_mods_dir')}", flush=True)
+        except Exception as exc:
+            print(f"[mod] 自动安装跳过: {exc}", flush=True)
+
+    ws_uri = args.uri or f"ws://{args.ws_host}:{args.ws_port}"
+    GJ_URI = ws_uri
+
+    if args.with_server:
+        _start_embedded_gj_server(args.ws_host, args.ws_port, args.ipc_dir, args.mock, args.scenario)
+        time.sleep(0.3)
+
     HUB.set_mcp_info(args.mcp_url, args.token_file)
     if args.record_jsonl:
         HUB.set_record_path(args.record_jsonl)
@@ -899,12 +1211,13 @@ def main() -> None:
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
     url = f"http://{args.host}:{args.port}"
-    print(f"Pukey Spectator Web running at {url} -> {args.uri}", flush=True)
+    print(f"Pukey Spectator Web running at {url} -> {ws_uri}", flush=True)
     if args.open_browser:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()
     try:
-        asyncio.run(spectator_loop(args.uri))
+        asyncio.run(spectator_loop(ws_uri))
     except KeyboardInterrupt:
+        AI_DRIVER.stop()
         server.shutdown()
 
 
