@@ -688,6 +688,173 @@ async def test_10_error_recovery_legal_list() -> None:
     print("[PASS] 10. v0.4 error_recovery=legal_list 能力声明与失败回执附带合法动作表通过")
 
 
+async def test_11_builtin_ai_driver_mock_llm() -> None:
+    """End-to-end offline test of BuiltinAIDriver against a local mock Anthropic HTTP endpoint."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import builtin_ai_driver
+
+    # 1) Unit check: history trimming & consecutive-user dedupe (prevents Anthropic 400).
+    hist: list[dict[str, object]] = []
+    for i in range(20):
+        hist = builtin_ai_driver._append_user_history(hist, f"u{i}", max_len=16)
+        if i % 5 == 0:
+            # Simulate pause before assistant reply -> consecutive user message.
+            hist = builtin_ai_driver._append_user_history(hist, f"u{i}_retry", max_len=16)
+        hist.append({"role": "assistant", "content": f"a{i}"})
+    hist = builtin_ai_driver._append_user_history(hist, "u_final", max_len=16)
+    assert len(hist) <= 16 and hist[0]["role"] == "user"
+    for idx in range(len(hist)):
+        expected_role = "user" if idx % 2 == 0 else "assistant"
+        assert hist[idx]["role"] == expected_role, f"role broken at {idx}: {hist}"
+
+    # 2) Mock Anthropic server enforcing strict message role rules + testing legal_list recovery.
+    mock_errors: list[str] = []
+    llm_calls: list[dict[str, object]] = []
+    done_ev = threading.Event()
+
+    class _MockAnthropicHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8", "replace"))
+            if self.headers.get("x-api-key") != "secret-test-key":
+                mock_errors.append("missing or wrong x-api-key")
+            msgs = body.get("messages") or []
+            if not msgs or msgs[0].get("role") != "user":
+                mock_errors.append(f"first message must be user, got: {msgs[:1]}")
+            for idx in range(1, len(msgs)):
+                if msgs[idx].get("role") == msgs[idx - 1].get("role"):
+                    mock_errors.append(f"consecutive {msgs[idx].get('role')} at index {idx}")
+
+            call_no = len(llm_calls) + 1
+            llm_calls.append(body)
+
+            if call_no == 1:
+                tool_input = {
+                    "action": "bogus_invalid_action",
+                    "params": {},
+                    "intent": "故意触发拒单测试",
+                    "thought": "先提交非法动作验证 legal_list 反馈",
+                }
+            else:
+                last_user = str(msgs[-1].get("content") or "")
+                if "PREVIOUS ACTION REJECTED" not in last_user:
+                    mock_errors.append("call 2 missing PREVIOUS ACTION REJECTED feedback")
+                if "CURRENT LEGAL ACTIONS:" not in last_user:
+                    mock_errors.append("call 2 missing CURRENT LEGAL ACTIONS legal_list")
+                tool_input = {
+                    "action": "search_interact",
+                    "params": {"spot": "Gramophone"},
+                    "intent": "按合法表自纠交互留声机",
+                    "thought": "收到合法表后改选 Gramophone",
+                }
+                done_ev.set()
+
+            resp = {
+                "id": f"msg_mock_{call_no}",
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": f"tu_{call_no}",
+                        "name": "gamejack_act",
+                        "input": tool_input,
+                    }
+                ],
+                "usage": {"input_tokens": 120, "output_tokens": 40},
+            }
+            raw = json.dumps(resp, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    class _MockHub:
+        def __init__(self) -> None:
+            self.ai_paused = False
+            self.events: list[dict[str, object]] = []
+
+        def pop_directives_since(self, cursor: int) -> dict[str, object]:
+            return {"latest_id": cursor, "one_shot": [], "persistent": []}
+
+        def emit(self, payload: dict[str, object]) -> None:
+            self.events.append(payload)
+
+    http_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockAnthropicHandler)
+    http_port = http_srv.server_address[1]
+    http_thread = threading.Thread(target=http_srv.serve_forever, daemon=True)
+    http_thread.start()
+
+    hub = _MockHub()
+    driver = builtin_ai_driver.BuiltinAIDriver(hub)
+    try:
+        async with _run_mock_server(players=1, scenario="search") as uri:
+            driver.start(
+                {
+                    "provider": "anthropic",
+                    "api_type": "anthropic",
+                    "base_url": f"http://127.0.0.1:{http_port}",
+                    "model": "mock-claude",
+                    "api_key": "secret-test-key",
+                    "ws_uri": uri,
+                }
+            )
+            deadline = asyncio.get_running_loop().time() + 8.0
+            while asyncio.get_running_loop().time() < deadline:
+                ok_thoughts = [
+                    e
+                    for e in hub.events
+                    if isinstance(e, dict)
+                    and e.get("type") == "thought"
+                    and isinstance(e.get("data"), dict)
+                    and e["data"].get("action") == "search_interact"
+                    and (e["data"].get("outcome") or {}).get("status") == "ok"
+                ]
+                if done_ev.is_set() and ok_thoughts:
+                    break
+                await asyncio.sleep(0.1)
+
+            st = driver.status()
+            driver.stop()
+
+            assert not mock_errors, f"mock Anthropic validation errors: {mock_errors}"
+            assert len(llm_calls) >= 2, f"expected >=2 LLM calls, got {len(llm_calls)}"
+            assert st["turns"] >= 2 and st["in_tokens"] >= 240 and st["out_tokens"] >= 80, st
+            assert "secret-test-key" not in json.dumps(st), "API key leaked into status!"
+            fail_thoughts = [
+                e["data"]
+                for e in hub.events
+                if isinstance(e, dict)
+                and e.get("type") == "thought"
+                and isinstance(e.get("data"), dict)
+                and e["data"].get("action") == "bogus_invalid_action"
+                and (e["data"].get("outcome") or {}).get("status") == "fail"
+            ]
+            assert fail_thoughts, "expected rejected action thought to be recorded"
+            ok_thoughts = [
+                e["data"]
+                for e in hub.events
+                if isinstance(e, dict)
+                and e.get("type") == "thought"
+                and isinstance(e.get("data"), dict)
+                and e["data"].get("action") == "search_interact"
+                and (e["data"].get("outcome") or {}).get("status") == "ok"
+            ]
+            assert ok_thoughts, "expected self-corrected search_interact thought to succeed"
+    finally:
+        driver.stop()
+        http_srv.shutdown()
+        http_srv.server_close()
+
+    print("[PASS] 11. BuiltinAIDriver 本地假 LLM 闭环：历史交替、API Key 不外泄、legal_list 拒单自纠通过")
+
+
 async def main() -> None:
     print("PUKEY GODDESS SHOT TRICK — GameJack v0.4 Offline Test Suite")
     print("=" * 72)
@@ -701,8 +868,9 @@ async def main() -> None:
     await test_8_v04_protocol_feedback_and_get_asset()
     test_9_skill_descriptions_and_discard_flow()
     await test_10_error_recovery_legal_list()
+    await test_11_builtin_ai_driver_mock_llm()
     print("=" * 72)
-    print("ALL 10/10 OFFLINE TEST SUITES PASSED!")
+    print("ALL 11/11 OFFLINE TEST SUITES PASSED!")
 
 
 if __name__ == "__main__":

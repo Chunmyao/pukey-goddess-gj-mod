@@ -710,5 +710,5 @@ class BuiltinAIDriver:
                 recv_task.cancel()
                 try:
                     await recv_task
-                except Exception:
+                except (asyncio.CancelledError, Exception):
                     pass
