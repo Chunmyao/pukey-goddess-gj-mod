@@ -587,6 +587,24 @@ local function extract_widget_text(w)
             end
         end
     end
+    if #parts == 0 then
+        local tree = safe_get(w, "WidgetTree")
+        if is_valid(tree) then
+            local seen_txt = {}
+            foreach_tarray(safe_get(tree, "AllWidgets"), function(_, child)
+                if #parts >= 3 or not is_valid(child) then return end
+                local cname = safe_class_short(child)
+                if cname:find("TextBlock", 1, true) and widget_is_visible(child) then
+                    local tv, ok = safe_call(child, "GetText")
+                    local s = ok and safe_text(tv) or safe_text(safe_get(child, "Text"))
+                    if s ~= "" and #s >= 6 and not seen_txt[s] then
+                        seen_txt[s] = true
+                        parts[#parts + 1] = s
+                    end
+                end
+            end)
+        end
+    end
     return table.concat(parts, " | ")
 end
 

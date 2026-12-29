@@ -584,12 +584,21 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
     if mode in UI_MODES:
         if mode == "comic_event":
             dlg = raw.get("dialogue") if isinstance(raw.get("dialogue"), dict) else {}
-            if dlg.get("visible") and (dlg.get("waiting_for_next") or str(dlg.get("text") or "").strip()):
+            if dlg.get("visible") and dlg.get("waiting_for_next"):
                 actions.append(
                     {
                         "action": "dialogue_next",
                         "label": "继续对话",
                         "desc": "推进当前剧情对话到下一句",
+                        "params": {},
+                    }
+                )
+            else:
+                actions.append(
+                    {
+                        "action": "wait",
+                        "label": "等待演出",
+                        "desc": "等待当前漫画/过场演出自动推进（不想跳过时使用）",
                         "params": {},
                     }
                 )
@@ -1744,7 +1753,7 @@ class PukeyGameJackServer:
                                 continue
                             if (
                                 _state_fingerprint(latest) != start_fp
-                                or str(latest.get("mode") or "") not in ("duel_waiting", "idle")
+                                or str(latest.get("mode") or "") not in ("duel_waiting", "idle", "comic_event")
                             ):
                                 break
                         after_wait = self._current_raw()
