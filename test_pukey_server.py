@@ -635,6 +635,59 @@ def test_9_skill_descriptions_and_discard_flow() -> None:
     print("[PASS] 9. 技能/恶魔规则描述透传与 discard 阶段 toggle_discard + confirm_discard 门控通过")
 
 
+async def test_10_error_recovery_legal_list() -> None:
+    """Verify v0.4 optional error_recovery=legal_list capability and ack available_actions."""
+    async with _run_mock_server(players=1, scenario="search") as uri:
+        async with websockets.connect(uri, proxy=None) as ws:
+            await ws.send(json.dumps({"type": "join", "protocol": "0.4", "name": "ErrRecAgent"}))
+            joined = json.loads(await ws.recv())
+            assert joined["type"] == "joined"
+            caps = joined.get("capabilities") or {}
+            assert caps.get("error_recovery") == "legal_list", f"unexpected capabilities: {caps}"
+            tok = joined["seat_token"]
+
+            frame = json.loads(await ws.recv())
+            fid = frame["frame_id"]
+            expected_acts = frame["available_actions"]
+            assert expected_acts
+
+            # 1) illegal_action returns available_actions matching current frame
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "semantic_action",
+                        "seat_token": tok,
+                        "action_id": "err_rec_illegal",
+                        "frame_id": fid,
+                        "action": "nonexistent_move",
+                        "params": {},
+                    }
+                )
+            )
+            ack1 = json.loads(await ws.recv())
+            assert ack1["ok"] is False and ack1["error"] == "illegal_action"
+            assert ack1.get("available_actions") == expected_acts
+
+            # 2) invalid_params returns available_actions matching current frame
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "semantic_action",
+                        "seat_token": tok,
+                        "action_id": "err_rec_bad_params",
+                        "frame_id": fid,
+                        "action": "search_interact",
+                        "params": {"spot": "NONEXISTENT_SPOT"},
+                    }
+                )
+            )
+            ack2 = json.loads(await ws.recv())
+            assert ack2["ok"] is False and ack2["error"] == "invalid_params"
+            assert ack2.get("available_actions") == expected_acts
+
+    print("[PASS] 10. v0.4 error_recovery=legal_list 能力声明与失败回执附带合法动作表通过")
+
+
 async def main() -> None:
     print("PUKEY GODDESS SHOT TRICK — GameJack v0.4 Offline Test Suite")
     print("=" * 72)
@@ -647,8 +700,9 @@ async def main() -> None:
     await test_7_strict_isolation_and_canary_guards()
     await test_8_v04_protocol_feedback_and_get_asset()
     test_9_skill_descriptions_and_discard_flow()
+    await test_10_error_recovery_legal_list()
     print("=" * 72)
-    print("ALL 9/9 OFFLINE TEST SUITES PASSED!")
+    print("ALL 10/10 OFFLINE TEST SUITES PASSED!")
 
 
 if __name__ == "__main__":

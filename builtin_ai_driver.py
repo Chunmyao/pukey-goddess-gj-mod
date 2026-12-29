@@ -305,6 +305,18 @@ def _is_actionable(frame: dict[str, Any] | None) -> bool:
     return bool(frame.get("available_actions"))
 
 
+def _append_user_history(history: list[dict[str, Any]], content: str, max_len: int = 16) -> list[dict[str, Any]]:
+    if history and history[-1].get("role") == "user":
+        history[-1] = {"role": "user", "content": content}
+    else:
+        history.append({"role": "user", "content": content})
+    if len(history) > max_len:
+        history = history[-max_len:]
+    while history and history[0].get("role") != "user":
+        history.pop(0)
+    return history
+
+
 class BuiltinAIDriver:
     def __init__(self, hub: Any) -> None:
         self._hub = hub
@@ -542,6 +554,7 @@ class BuiltinAIDriver:
                     }
                 )
 
+                pending_error_feedback = ""
                 while not stop_ev.is_set() and not ws_closed:
                     if self._hub.ai_paused:
                         await asyncio.sleep(0.25)
@@ -579,9 +592,10 @@ class BuiltinAIDriver:
                     before_fid = frame.get("frame_id")
                     before_mode = str((frame.get("world") or {}).get("mode") or "")
                     user_text = _compact_frame_for_llm(frame, evs, directives)
-                    history.append({"role": "user", "content": user_text})
-                    if len(history) > 16:
-                        history = history[-16:]
+                    if pending_error_feedback:
+                        user_text += "\n\n" + pending_error_feedback
+                        pending_error_feedback = ""
+                    history = _append_user_history(history, user_text, max_len=16)
 
                     t0 = time.time()
                     if cfg["api_type"] == "anthropic":
@@ -663,6 +677,17 @@ class BuiltinAIDriver:
                     else:
                         status = "fail"
                         summary = f"失败: {err_txt or 'rejected'}" + (f" ({detail_txt})" if detail_txt else "")
+                        err_lines = [
+                            f"PREVIOUS ACTION REJECTED: action={act!r}, error={err_txt or 'rejected'}"
+                            + (f", detail={detail_txt}" if detail_txt else "")
+                        ]
+                        if isinstance(ack, dict) and isinstance(ack.get("available_actions"), list):
+                            err_lines.append(
+                                "CURRENT LEGAL ACTIONS: "
+                                + json.dumps(ack["available_actions"], ensure_ascii=False, separators=(",", ":"))
+                            )
+                        err_lines.append("Choose a different valid action and parameters from available_actions.")
+                        pending_error_feedback = "\n".join(err_lines)
 
                     self._emit_thought(
                         {
@@ -680,7 +705,7 @@ class BuiltinAIDriver:
                             "reason": thought or intent or act,
                         }
                     )
-                    await asyncio.sleep(0.15)
+                    await asyncio.sleep(0.15 if ok else 0.6)
             finally:
                 recv_task.cancel()
                 try:

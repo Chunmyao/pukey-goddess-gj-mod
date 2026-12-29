@@ -152,7 +152,7 @@ def _set_mods_txt_entry(mods_txt: Path, enabled: bool) -> None:
     if not found and enabled:
         updated.append(f"{MOD_NAME} : 1")
     mods_txt.parent.mkdir(parents=True, exist_ok=True)
-    mods_txt.write_text("\n".join(updated) + "\n", encoding="ascii", errors="ignore")
+    mods_txt.write_text("\n".join(updated) + "\n", encoding="utf-8")
 
 
 def _is_game_running() -> bool:

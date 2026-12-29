@@ -1514,6 +1514,7 @@ class PukeyGameJackServer:
                             "seat_id": sid,
                             "seat_token": existing.seat_token,
                             "rules_summary": rules,
+                            "capabilities": {"error_recovery": "legal_list"},
                         },
                         ensure_ascii=False,
                     )
@@ -1552,6 +1553,7 @@ class PukeyGameJackServer:
                             "seat_id": next_sid,
                             "seat_token": tok,
                             "rules_summary": rules,
+                            "capabilities": {"error_recovery": "legal_list"},
                         },
                         ensure_ascii=False,
                     )
@@ -1703,7 +1705,9 @@ class PukeyGameJackServer:
                                     "ok": False,
                                     "error": "illegal_action",
                                     "detail": f"Action {act_name!r} not in current available_actions",
-                                }
+                                    "available_actions": avail,
+                                },
+                                ensure_ascii=False,
                             )
                         )
                         continue
@@ -1718,7 +1722,9 @@ class PukeyGameJackServer:
                                     "ok": False,
                                     "error": "invalid_params",
                                     "detail": p_err,
-                                }
+                                    "available_actions": avail,
+                                },
+                                ensure_ascii=False,
                             )
                         )
                         continue
@@ -1775,7 +1781,9 @@ class PukeyGameJackServer:
                                         "ok": False,
                                         "error": "invalid_params",
                                         "detail": f"Unknown spot name {spot!r}",
-                                    }
+                                        "available_actions": avail,
+                                    },
+                                    ensure_ascii=False,
                                 )
                             )
                             continue
@@ -1790,6 +1798,7 @@ class PukeyGameJackServer:
                                     "error": "illegal_action",
                                     "detail": f"Spot {spot!r} is locked or not currently interactable",
                                     "feedback": {"outcome": "blocked", "reason": "spot_not_interactable"},
+                                    "available_actions": avail,
                                 }
                                 if aid:
                                     self.ack_cache[aid] = ack
@@ -1811,6 +1820,7 @@ class PukeyGameJackServer:
                                     "error": "illegal_action",
                                     "detail": f"Button {target_idx} is disabled/locked ({reason})",
                                     "feedback": {"outcome": "blocked", "reason": reason},
+                                    "available_actions": avail,
                                 }
                                 if aid:
                                     self.ack_cache[aid] = ack
@@ -1826,12 +1836,14 @@ class PukeyGameJackServer:
                         if str(after_raw.get("mode") or "") not in ("dialogue", "comic_event"):
                             ok = True
                     if not ok:
+                        latest_avail = _build_available_actions(self._current_raw() or raw_state, assigned_seat.seat_id)
                         ack = {
                             "type": "action_ack",
                             "action_id": aid,
                             "ok": False,
                             "error": err_code or "illegal_action",
                             "detail": detail,
+                            "available_actions": latest_avail,
                         }
                         if aid:
                             self.ack_cache[aid] = ack
