@@ -35,9 +35,22 @@ from pukey_gj_server import (
 
 
 @asynccontextmanager
-async def _run_mock_server(players: int = 1, scenario: str = "duel") -> AsyncIterator[str]:
-    gj = PukeyGameJackServer(MockStateBackend(players=players, scenario=scenario), players=players)
-    server = await websockets.serve(gj.handle_ws, "127.0.0.1", 0)
+async def _run_mock_server(
+    players: int = 1,
+    scenario: str = "duel",
+    *,
+    allow_omniscient: bool = False,
+    spectator_token: str | None = None,
+    control_token: str | None = None,
+) -> AsyncIterator[str]:
+    gj = PukeyGameJackServer(
+        MockStateBackend(players=players, scenario=scenario),
+        players=players,
+        allow_omniscient=allow_omniscient,
+        spectator_token=spectator_token,
+        control_token=control_token,
+    )
+    server = await websockets.serve(gj.handle_ws, "127.0.0.1", 0, process_request=gj.process_request)
     port = server.sockets[0].getsockname()[1]
     try:
         yield f"ws://127.0.0.1:{port}"
@@ -47,7 +60,7 @@ async def _run_mock_server(players: int = 1, scenario: str = "duel") -> AsyncIte
 
 
 async def test_1_single_player_anti_spoiler() -> None:
-    async with _run_mock_server(players=1, scenario="duel") as uri:
+    async with _run_mock_server(players=1, scenario="duel", allow_omniscient=True, spectator_token="god_tok") as uri:
         async with websockets.connect(uri, proxy=None) as ws_p:
             await ws_p.send(json.dumps({"type": "join", "protocol": "0.2", "name": "TestAI"}))
             joined = json.loads(await ws_p.recv())
@@ -76,9 +89,16 @@ async def test_1_single_player_anti_spoiler() -> None:
             assert frame_pub["world"]["glasses"][2]["drink"] is None
             assert "omniscient_drink" not in raw_pub and "bartender_drink" not in raw_pub
 
+        async with websockets.connect(uri, proxy=None) as ws_no_tok:
+            await ws_no_tok.send(
+                json.dumps({"type": "spectate", "protocol": "0.2", "name": "NoTok", "spectator_view": "omniscient"})
+            )
+            ack_nt = json.loads(await ws_no_tok.recv())
+            assert ack_nt["type"] == "spectating" and ack_nt["spectator_view"] == "public"
+
         async with websockets.connect(uri, proxy=None) as ws_god:
             await ws_god.send(
-                json.dumps({"type": "spectate", "protocol": "0.2", "name": "God", "spectator_view": "omniscient"})
+                json.dumps({"type": "spectate", "protocol": "0.2", "name": "God", "spectator_view": "omniscient", "spectator_token": "god_tok"})
             )
             ack = json.loads(await ws_god.recv())
             assert ack["type"] == "spectating" and ack["spectator_view"] == "omniscient"
@@ -98,10 +118,10 @@ async def test_2_single_player_blackbox_conformance() -> None:
 
 
 async def test_3_search_mode_hotspots_and_anti_spoiler() -> None:
-    async with _run_mock_server(players=1, scenario="search") as uri:
+    async with _run_mock_server(players=1, scenario="search", allow_omniscient=True) as uri:
         async with websockets.connect(uri, proxy=None) as ws_p, websockets.connect(uri, proxy=None) as ws_god:
             await ws_p.send(json.dumps({"type": "join", "protocol": "0.2", "name": "Explorer"}))
-            _ = json.loads(await ws_p.recv())
+            j1 = json.loads(await ws_p.recv())
             fp = json.loads(await ws_p.recv())
 
             await ws_god.send(
@@ -125,10 +145,16 @@ async def test_3_search_mode_hotspots_and_anti_spoiler() -> None:
             assert god_map["CounterShelf"] == "Soul_Blessed"
             assert god_map["DoorToBar"] is None
 
-            # Verify search_interact translates spot name -> point_id and updates state.
+            # Verify unauthenticated takeover while active seat is online is rejected with seat_occupied.
+            async with websockets.connect(uri, proxy=None) as ws_unauth:
+                await ws_unauth.send(json.dumps({"type": "join", "protocol": "0.2", "name": "Intruder"}))
+                err_occ = json.loads(await ws_unauth.recv())
+                assert err_occ["type"] == "error" and err_occ["error"] == "seat_occupied", err_occ
+
+            # Verify authenticated reconnect with seat_token succeeds and search_interact works.
             tok = None
             async with websockets.connect(uri, proxy=None) as ws_act:
-                await ws_act.send(json.dumps({"type": "join", "protocol": "0.2", "name": "Explorer2"}))
+                await ws_act.send(json.dumps({"type": "join", "protocol": "0.2", "name": "Explorer2", "seat_token": j1["seat_token"]}))
                 j2 = json.loads(await ws_act.recv())
                 tok = j2["seat_token"]
                 f2 = json.loads(await ws_act.recv())

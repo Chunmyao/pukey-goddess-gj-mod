@@ -23,16 +23,20 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hmac
 import json
 import logging
 import os
 import secrets
+import urllib.parse
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import websockets
+from websockets.datastructures import Headers
+from websockets.http11 import Response
 
 logging.basicConfig(
     level=logging.INFO,
@@ -1315,13 +1319,17 @@ class PukeyGameJackServer:
         self,
         backend: FileIPCBackend | MockStateBackend,
         players: int = 1,
-        allow_omniscient: bool = True,
+        allow_omniscient: bool = False,
         error_recovery: str = "legal_list",
         destructive_guard: bool = True,
+        spectator_token: str | None = None,
+        control_token: str | None = None,
     ) -> None:
         self.backend = backend
         self.num_players = max(1, min(2, players))
-        self.allow_omniscient = allow_omniscient
+        self.allow_omniscient = bool(allow_omniscient)
+        self.spectator_token = (spectator_token or "").strip() or None
+        self.control_token = (control_token or "").strip() or None
         self.error_recovery = error_recovery if error_recovery in ("legal_list", "stop", "silent") else "legal_list"
         self.destructive_guard = bool(destructive_guard)
         self.seat_order = [SEAT_PLAYER] if self.num_players == 1 else [SEAT_PLAYER, SEAT_BARTENDER]
@@ -1448,6 +1456,21 @@ class PukeyGameJackServer:
                     w.get("button_count"),
                 )
 
+    async def process_request(self, _connection: Any, request: Any) -> Response | None:
+        """Guard WebSocket upgrades against cross-origin browser pages."""
+        if request.headers.get("Upgrade", "").lower() == "websocket":
+            origin = (request.headers.get("Origin") or "").strip()
+            if origin:
+                parsed = urllib.parse.urlparse(origin)
+                if parsed.scheme != "http" or (parsed.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
+                    return Response(
+                        403,
+                        "Forbidden",
+                        Headers([("Content-Type", "text/plain; charset=utf-8")]),
+                        b"Forbidden Origin",
+                    )
+        return None
+
     async def handle_ws(self, ws: Any) -> None:
         is_spectator = False
         spec_view = "public"
@@ -1471,6 +1494,14 @@ class PukeyGameJackServer:
                 await ws.send(json.dumps({"type": "error", "error": "loopback_only"}))
                 return
             if mtype == "set_server_options":
+                if self.control_token is not None:
+                    prov_ctrl = str(first.get("control_token") or "").strip()
+                    prov_seat = str(first.get("seat_token") or "").strip()
+                    ctrl_ok = bool(prov_ctrl) and hmac.compare_digest(prov_ctrl, self.control_token)
+                    seat_ok = bool(prov_seat) and prov_seat in self.token_to_seat
+                    if not (ctrl_ok or seat_ok):
+                        await ws.send(json.dumps({"type": "error", "error": "unauthorized"}))
+                        return
                 er = str(first.get("error_recovery") or "").strip()
                 if er in ("legal_list", "stop", "silent"):
                     self.error_recovery = er
@@ -1491,7 +1522,7 @@ class PukeyGameJackServer:
         if not _is_v0_version(proto):
             await ws.send(
                 json.dumps(
-                    {"type": "error", "error": "unsupported_protocol", "detail": f"Unsupported protocol: {proto!r}"}
+                    {"type": "error", "error": "version_mismatch", "detail": f"Unsupported protocol: {proto!r}"}
                 )
             )
             return
@@ -1499,7 +1530,12 @@ class PukeyGameJackServer:
         if mtype == "spectate":
             is_spectator = True
             req_view = first.get("spectator_view")
-            if req_view == "omniscient" and self.allow_omniscient:
+            req_spec_tok = str(first.get("spectator_token") or "").strip()
+            token_ok = (
+                self.spectator_token is None
+                or (bool(req_spec_tok) and hmac.compare_digest(req_spec_tok, self.spectator_token))
+            )
+            if req_view == "omniscient" and self.allow_omniscient and token_ok:
                 spec_view = "omniscient"
             else:
                 spec_view = "public"
@@ -1560,16 +1596,22 @@ class PukeyGameJackServer:
                 next_sid = next((s for s in self.seat_order if s not in self.seats), None)
                 if next_sid is None:
                     if self.num_players == 1:
-                        # Single-player convenience: reclaim player_1 on fresh join.
                         old = self.seats[SEAT_PLAYER]
                         old_ws = old.ws
+                        # Refuse unauthenticated takeover while the active player connection is still online.
+                        if old_ws is not None and old_ws is not ws and getattr(old_ws, "close_code", None) is None:
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "error",
+                                        "error": "seat_occupied",
+                                        "detail": "Seat is occupied; provide valid seat_token to reconnect.",
+                                    }
+                                )
+                            )
+                            return
                         self.token_to_seat.pop(old.seat_token, None)
                         next_sid = SEAT_PLAYER
-                        if old_ws is not None and old_ws is not ws:
-                            try:
-                                await old_ws.close(code=4002, reason="reclaimed")
-                            except Exception:
-                                pass
                     else:
                         await ws.send(json.dumps({"type": "error", "error": "room_full"}))
                         return
@@ -1954,7 +1996,9 @@ async def _serve(
     mock: bool,
     players: int,
     scenario: str,
-    allow_omniscient: bool = True,
+    allow_omniscient: bool = False,
+    spectator_token: str | None = None,
+    control_token: str | None = None,
 ) -> None:
     backend: FileIPCBackend | MockStateBackend = (
         MockStateBackend(players=players, scenario=scenario) if mock else FileIPCBackend(ipc_dir)
@@ -1969,9 +2013,15 @@ async def _serve(
                 omni_flag.unlink(missing_ok=True)
         except OSError as exc:
             logger.warning("Failed to update %s: %s", omni_flag, exc)
-    gj = PukeyGameJackServer(backend, players=players, allow_omniscient=allow_omniscient)
+    gj = PukeyGameJackServer(
+        backend,
+        players=players,
+        allow_omniscient=allow_omniscient,
+        spectator_token=spectator_token,
+        control_token=control_token,
+    )
     mode_label = f"MOCK({scenario})" if mock else f"IPC({ipc_dir})"
-    iso_label = "strict" if not allow_omniscient else "standard"
+    iso_label = "strict" if not allow_omniscient else "omniscient"
     logger.info(
         "Starting GameJack v0.4 server for PUKEY GODDESS SHOT TRICK on ws://%s:%d [players=%d, %s, isolation=%s]",
         host,
@@ -1980,7 +2030,7 @@ async def _serve(
         mode_label,
         iso_label,
     )
-    async with websockets.serve(gj.handle_ws, host, port):
+    async with websockets.serve(gj.handle_ws, host, port, process_request=gj.process_request):
         watcher = None if mock else asyncio.create_task(gj.watch_ipc_loop())
         try:
             await asyncio.Future()
@@ -2007,11 +2057,27 @@ def main() -> None:
     parser.add_argument("--mock", action="store_true", help="Run with offline mock state")
     parser.add_argument("--scenario", choices=["duel", "search"], default="duel", help="Mock scenario")
     parser.add_argument(
+        "--allow-omniscient",
+        action="store_true",
+        help="Explicitly enable omniscient spectator view and IPC hidden-field dump (disabled by default)",
+    )
+    parser.add_argument(
         "--strict-isolation",
         action="store_true",
-        help="Disable omniscient spectator view and omit hidden omniscient fields from IPC state.json",
+        help="(Default behavior, kept for compatibility) Disable omniscient spectator view and IPC hidden-field dump",
+    )
+    parser.add_argument(
+        "--spectator-token",
+        default=os.environ.get("PGST_SPECTATOR_TOKEN", ""),
+        help="Require this token for omniscient spectator connections",
+    )
+    parser.add_argument(
+        "--control-token",
+        default=os.environ.get("PGST_CONTROL_TOKEN", ""),
+        help="Require this token (or active seat_token) for set_server_options",
     )
     args = parser.parse_args()
+    allow_omni = bool(args.allow_omniscient) and not bool(args.strict_isolation)
     try:
         asyncio.run(
             _serve(
@@ -2021,7 +2087,9 @@ def main() -> None:
                 args.mock,
                 args.players,
                 args.scenario,
-                allow_omniscient=not args.strict_isolation,
+                allow_omniscient=allow_omni,
+                spectator_token=args.spectator_token or None,
+                control_token=args.control_token or None,
             )
         )
     except KeyboardInterrupt:

@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import collections
+import hmac
 import json
 import os
 import queue
@@ -35,6 +36,7 @@ import secrets
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 import webbrowser
 from http import HTTPStatus
@@ -1959,11 +1961,43 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("Expected JSON object")
         return payload
 
+    def _validate_host_and_origin(self) -> tuple[bool, str]:
+        allowed_hosts = {"127.0.0.1", "localhost", "::1"}
+        host_hdr = (self.headers.get("Host") or "").strip()
+        if host_hdr:
+            ph = urllib.parse.urlparse(f"http://{host_hdr}")
+            if (ph.hostname or "").lower() not in allowed_hosts:
+                return False, "invalid_host"
+        origin_hdr = (self.headers.get("Origin") or "").strip()
+        if origin_hdr:
+            po = urllib.parse.urlparse(origin_hdr)
+            srv_port = int(self.server.server_address[1])
+            if po.scheme != "http" or (po.hostname or "").lower() not in allowed_hosts or po.port != srv_port:
+                return False, "invalid_origin"
+        return True, ""
+
+    def _check_web_token(self) -> bool:
+        provided = (self.headers.get("X-GJ-Token") or "").strip()
+        return bool(provided) and hmac.compare_digest(provided, WEB_API_TOKEN)
+
     def do_GET(self) -> None:
+        ok_ho, err_ho = self._validate_host_and_origin()
+        if not ok_ho:
+            self._send_json({"ok": False, "error": err_ho}, HTTPStatus.FORBIDDEN)
+            return
         if self.path == "/" or self.path.startswith("/?"):
-            body = HTML_PAGE.encode("utf-8")
+            inject = (
+                f'<meta name="gj-web-token" content="{WEB_API_TOKEN}" />'
+                '<script>(function(){const t=document.querySelector(\'meta[name="gj-web-token"]\')?.content||"";'
+                'const _f=window.fetch.bind(window);window.fetch=function(u,o){o=Object.assign({},o||{});'
+                'const h=new Headers(o.headers||{});if(t&&!h.has("X-GJ-Token"))h.set("X-GJ-Token",t);'
+                'o.headers=h;return _f(u,o);};})();</script>'
+            )
+            page = HTML_PAGE.replace("</head>", f"{inject}\n</head>", 1) if "</head>" in HTML_PAGE else inject + HTML_PAGE
+            body = page.encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -2110,6 +2144,21 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
+        ok_ho, err_ho = self._validate_host_and_origin()
+        if not ok_ho:
+            self._send_json({"ok": False, "error": err_ho}, HTTPStatus.FORBIDDEN)
+            return
+        if self.path == "/thought":
+            if not self._is_loopback():
+                self._send_json({"ok": False, "error": "loopback_only"}, HTTPStatus.FORBIDDEN)
+                return
+            if (self.headers.get("Origin") or "").strip() and not self._check_web_token():
+                self._send_json({"ok": False, "error": "unauthorized"}, HTTPStatus.UNAUTHORIZED)
+                return
+        elif not self._check_web_token():
+            self._send_json({"ok": False, "error": "unauthorized"}, HTTPStatus.UNAUTHORIZED)
+            return
+
         if self.path == "/pause":
             try:
                 payload = self._read_json()
@@ -2187,6 +2236,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 payload = self._read_json()
                 req: dict[str, Any] = {"type": "set_server_options"}
+                if EMBEDDED_CONTROL_TOKEN:
+                    req["control_token"] = EMBEDDED_CONTROL_TOKEN
                 if "error_recovery" in payload:
                     req["error_recovery"] = str(payload["error_recovery"])
                 if "destructive_guard" in payload:
@@ -2299,12 +2350,17 @@ def _ws_server_options(req: dict[str, Any]) -> dict[str, Any]:
     return asyncio.run(_exchange())
 
 
+WEB_API_TOKEN = secrets.token_urlsafe(32)
+EMBEDDED_CONTROL_TOKEN = secrets.token_urlsafe(24)
+
+
 def _start_embedded_gj_server(
     ws_host: str,
     ws_port: int,
     ipc_dir: str,
     mock: bool,
     scenario: str,
+    allow_omniscient: bool = False,
 ) -> threading.Thread:
     import pukey_gj_server
 
@@ -2319,7 +2375,8 @@ def _start_embedded_gj_server(
                 mock,
                 1,
                 scenario,
-                allow_omniscient=True,
+                allow_omniscient=allow_omniscient,
+                control_token=EMBEDDED_CONTROL_TOKEN,
             )
         )
 
@@ -2358,6 +2415,7 @@ def main() -> None:
         default=os.environ.get("PGST_SPECTATOR_RECORD_JSONL", ""),
         help="Optional JSONL path to stream-record state/thought/directive/pause/view_mode events",
     )
+    parser.add_argument("--allow-omniscient", action="store_true", help="Explicitly enable omniscient spectator mode on embedded server (off by default)")
     parser.add_argument("--open-browser", action="store_true", help="Open the spectator dashboard in the default browser")
     parser.add_argument("--no-browser", action="store_true", help="Do not open browser automatically (even in frozen exe)")
     args = parser.parse_args()
@@ -2382,7 +2440,14 @@ def main() -> None:
     MCP_CFG["token_file"] = tok_file
 
     if do_with_server:
-        _start_embedded_gj_server(args.ws_host, args.ws_port, args.ipc_dir, args.mock, args.scenario)
+        _start_embedded_gj_server(
+            args.ws_host,
+            args.ws_port,
+            args.ipc_dir,
+            args.mock,
+            args.scenario,
+            allow_omniscient=bool(args.allow_omniscient),
+        )
         time.sleep(0.3)
 
     HUB.set_mcp_info(args.mcp_url, tok_file)
