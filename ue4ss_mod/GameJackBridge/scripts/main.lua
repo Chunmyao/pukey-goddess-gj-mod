@@ -492,17 +492,21 @@ local function collect_nav_buttons_from_widget(w, kind)
             collect_choise_buttons(w, false)
         else
             -- WB_GameOver_C (UBCS_GrowthScreenWidget) nests its choice buttons inside child WB_Choise_C.
-            local tree = safe_get(w, "WidgetTree")
-            if is_valid(tree) then
-                foreach_tarray(safe_get(tree, "AllWidgets"), function(_, child)
-                    if not is_valid(child) then return end
-                    local cname = safe_class_short(child)
-                    if cname:find("Choise", 1, true) or is_valid(safe_get(child, "NavButtonLeft")) then
-                        if widget_is_visible(child) then
+            -- UUserWidget.WidgetTree is not reflected in UE 5.8, so match via FindAllOf + object path prefix.
+            local parent_path = safe_full_name(w):match("%s(.+)$") or ""
+            local ok_c, clist = pcall(FindAllOf, "BCS_HandChoiceWidget")
+            if ok_c and type(clist) == "table" then
+                for _, child in ipairs(clist) do
+                    if is_valid(child) then
+                        local fn = safe_full_name(child)
+                        if not fn:find("Default__", 1, true)
+                            and (parent_path == "" or fn:find(parent_path .. ".", 1, true))
+                            and widget_is_visible(child)
+                        then
                             collect_choise_buttons(child, true)
                         end
                     end
-                end)
+                end
             end
             if #buttons == 0 then
                 push_btn(safe_get(w, "OkButton"), "确定", "Confirm", { use_widget_confirm = true })
@@ -588,21 +592,30 @@ local function extract_widget_text(w)
         end
     end
     if #parts == 0 then
-        local tree = safe_get(w, "WidgetTree")
-        if is_valid(tree) then
-            local seen_txt = {}
-            foreach_tarray(safe_get(tree, "AllWidgets"), function(_, child)
-                if #parts >= 3 or not is_valid(child) then return end
-                local cname = safe_class_short(child)
-                if cname:find("TextBlock", 1, true) and widget_is_visible(child) then
-                    local tv, ok = safe_call(child, "GetText")
-                    local s = ok and safe_text(tv) or safe_text(safe_get(child, "Text"))
-                    if s ~= "" and #s >= 6 and not seen_txt[s] then
-                        seen_txt[s] = true
-                        parts[#parts + 1] = s
+        local parent_path = safe_full_name(w):match("%s(.+)$") or ""
+        if parent_path ~= "" then
+            local ok_tb, tblist = pcall(FindAllOf, "TextBlock")
+            if ok_tb and type(tblist) == "table" then
+                local seen_txt = {}
+                for _, child in ipairs(tblist) do
+                    if #parts >= 5 then break end
+                    if is_valid(child) then
+                        local fn = safe_full_name(child)
+                        if not fn:find("Default__", 1, true)
+                            and fn:find(parent_path .. ".", 1, true)
+                            and not fn:find("WB_Choise_C", 1, true)
+                            and widget_is_visible(child)
+                        then
+                            local tv, ok_t = safe_call(child, "GetText")
+                            local s = ok_t and safe_text(tv) or safe_text(safe_get(child, "Text"))
+                            if s ~= "" and #s >= 4 and not seen_txt[s] then
+                                seen_txt[s] = true
+                                parts[#parts + 1] = s
+                            end
+                        end
                     end
                 end
-            end)
+            end
         end
     end
     return table.concat(parts, " | ")
