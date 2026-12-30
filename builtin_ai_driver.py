@@ -1,6 +1,6 @@
-"""Built-in multi-provider AI player driver for PUKEY GODDESS SHOT TRICK (GameJack v0.4).
+"""Built-in multi-provider AI player driver for PUKEY GODDESS SHOT TRICK (GameJack v1.0).
 
-Connects directly to `pukey_gj_server.py` (default ws://127.0.0.1:8767) as `player_1`,
+Connects directly to `pukey_gj_server.py` (default ws://127.0.0.1:8767) via GameJackClient,
 calls an OpenAI-compatible or Anthropic Messages API using Python stdlib (`urllib.request`),
 respects the Spectator Hub's pause gate and human directives, and streams structured
 thought/action/token telemetry to the Spectator dashboard.
@@ -13,15 +13,16 @@ from __future__ import annotations
 
 import asyncio
 import json
-import secrets
+import os
 import threading
 import time
 import urllib.error
 import urllib.request
-from collections import deque
+from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
-import websockets
+from gamejack import GameJackClient
 
 PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     "deepseek": {
@@ -79,12 +80,12 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 DEFAULT_SYSTEM_PROMPT = (
-    "你正在游玩《酒鬼女神的酒诡》(PUKEY GODDESS SHOT TRICK，GameJack v0.4 纯语义接口)。\n"
+    "你正在游玩《酒鬼女神的酒诡》(PUKEY GODDESS SHOT TRICK，GameJack v1.0 纯语义接口)。\n"
     "规则与决策要点：\n"
-    "1. 你只能依据当前帧的 self、private.hand、world、events 和 available_actions 做决策。\n"
+    "1. 你只能依据当前帧的 self.private.hand、self.public、state、events 和 actions 做决策。\n"
     "2. 酒桌决斗：每轮发 3 杯酒，先在 board_reroll 决定接受(board_accept)或花金币重随(board_reroll)；"
     "洗牌后暗杯对你隐藏，你可以在 trick_phase 使用可用酒诡卡(use_trick)或跳过(skip_trick)，"
-    "若进入 trick_target 则选择目标酒杯(select_glass)或取消(cancel_trick)；最后在 select_glass 选 1 杯饮用。\n"
+    "若进入 trick_target 则选择目标酒杯(pick_cup)或取消(cancel_trick)；最后使用 pick_cup 选 1 杯饮用（参数 cup 为 left、mid 或 right）。\n"
     "3. 达到或超过酒精度上限(alcohol_max)即 Bust 判负，注意把高酒精度留给对手或用技能规避。\n"
     "4. 菜单与对话框(click_nav / dialogue_next)：严禁点击带 destructive=true 的危险按钮（如「删除存档」）。\n"
     "5. 每次调用 gamejack_act 时请填写简短中文 intent（当前目标）和 thought（判断依据）。\n"
@@ -119,17 +120,17 @@ OPENAI_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "gamejack_act",
-            "description": "执行单个游戏语义动作（必须来自当前帧 available_actions）。",
+            "description": "执行单个游戏语义动作（必须来自当前帧 actions）。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {
+                    "name": {
                         "type": "string",
-                        "description": "动作名，必须来自当前帧 available_actions",
+                        "description": "动作名，必须来自当前帧 actions",
                     },
                     "params": {
                         "type": "object",
-                        "description": "动作参数对象（无参数传 {}），严格符合 available_actions 中的参数定义",
+                        "description": "动作参数对象（无参数传 {}），严格符合 actions 中的参数定义",
                     },
                     "intent": {
                         "type": "string",
@@ -140,7 +141,7 @@ OPENAI_TOOLS: list[dict[str, Any]] = [
                         "description": "本步判断依据（简短中文）",
                     },
                 },
-                "required": ["action"],
+                "required": ["name"],
             },
         },
     }
@@ -161,15 +162,15 @@ def _compact_frame_for_llm(
     recent_events: list[dict[str, Any]],
     directives: list[str],
 ) -> str:
-    world = dict(frame.get("world") or {})
-    if world.get("mode") != "search_mode":
-        srch = world.get("search")
+    state = dict(frame.get("state") or {})
+    if state.get("mode") != "search_mode":
+        srch = state.get("search")
         if isinstance(srch, dict) and not srch.get("active"):
-            world.pop("search", None)
+            state.pop("search", None)
     else:
-        srch = world.get("search")
+        srch = state.get("search")
         if isinstance(srch, dict) and isinstance(srch.get("spots"), list):
-            world["search"] = {
+            state["search"] = {
                 **srch,
                 "spots": [
                     {
@@ -184,32 +185,16 @@ def _compact_frame_for_llm(
                 ],
             }
 
-    dlg = world.get("dialogue")
+    dlg = state.get("dialogue")
     if isinstance(dlg, dict) and not dlg.get("visible") and not dlg.get("text"):
-        world.pop("dialogue", None)
+        state.pop("dialogue", None)
 
-    acts = []
-    for a in frame.get("available_actions") or []:
-        if not isinstance(a, dict):
-            continue
-        entry: dict[str, Any] = {"action": a.get("action")}
-        if a.get("params"):
-            entry["params"] = a.get("params")
-        if a.get("desc"):
-            entry["desc"] = a.get("desc")
-        acts.append(entry)
-
-    self_block = frame.get("self") or {}
-    payload: dict[str, Any] = {
-        "frame_id": frame.get("frame_id"),
-        "summary": frame.get("summary_text"),
-        "self": self_block.get("public") or {},
-        "world": world,
-        "available_actions": acts,
+    payload = {
+        "seq": frame["seq"],
+        "self": frame.get("self") or {},
+        "state": state,
+        "actions": frame["actions"],
     }
-    priv = self_block.get("private") or {}
-    if priv:
-        payload["private"] = priv
     if recent_events:
         payload["events"] = [
             str(e.get("text") or "").strip()
@@ -231,11 +216,16 @@ def _http_post_json(
     raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=raw, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if urlsplit(url).hostname in ("localhost", "127.0.0.1", "::1"):
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+        else:
+            opener = urllib.request.urlopen
+        with opener(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:400]
-        raise RuntimeError(f"HTTP {exc.code}: {detail}") from exc
+        # Provider errors can echo credentials. Never forward their bodies to the UI.
+        exc.close()
+        raise RuntimeError(f"模型服务 HTTP {exc.code}") from exc
 
 
 def _call_openai_compat(
@@ -264,7 +254,7 @@ def _call_openai_compat(
     out_tok = int(usage.get("completion_tokens") or 0)
     choices = data.get("choices") or []
     if not choices:
-        raise RuntimeError(f"Empty choices in API response: {str(data)[:240]}")
+        raise RuntimeError("模型未返回候选结果")
     msg = choices[0].get("message") or {}
     content = str(msg.get("content") or "").strip()
     tool_calls = msg.get("tool_calls") or []
@@ -321,12 +311,6 @@ def _call_anthropic(
     return "", None, "\n".join(text_parts).strip(), in_tok, out_tok
 
 
-def _is_actionable(frame: dict[str, Any] | None) -> bool:
-    if not isinstance(frame, dict):
-        return False
-    return bool(frame.get("available_actions"))
-
-
 def _append_user_history(history: list[dict[str, Any]], content: str, max_len: int = 16) -> list[dict[str, Any]]:
     if history and history[-1].get("role") == "user":
         history[-1] = {"role": "user", "content": content}
@@ -339,35 +323,60 @@ def _append_user_history(history: list[dict[str, Any]], content: str, max_len: i
     return history
 
 
+@dataclass
+class _Run:
+    run_id: int
+    stop: threading.Event = field(default_factory=threading.Event)
+    released: threading.Event = field(default_factory=threading.Event)
+    loop: asyncio.AbstractEventLoop | None = None
+    task: asyncio.Task | None = None
+
+    def cancel(self) -> None:
+        # Runs in the WS event loop. Don't interrupt join (the token must be
+        # retained) or close. An in-flight model call can be abandoned safely.
+        if self.task is not None:
+            self.task.cancel()
+
+
 class BuiltinAIDriver:
+    """One active GameJack client per dashboard, with a persistent seat and cursor."""
+
     def __init__(self, hub: Any) -> None:
         self._hub = hub
         self._lock = threading.Lock()
-        self._thread: threading.Thread | None = None
-        self._stop_event = threading.Event()
-        self._running = False
-        self._provider = ""
-        self._model = ""
-        self._turns = 0
-        self._in_tokens = 0
-        self._out_tokens = 0
-        self._last_error = ""
-        self._last_frame_id: int | None = None
-        self._ws_uri = ""
+        self._control = threading.Lock()
+        self._run: _Run | None = None
+        self._seat_uri = ""
+        self._seat_token: str | None = None
+        self._directive_cursor = 0
+        self._status = self._idle_status(0)
+
+    @staticmethod
+    def _idle_status(run_id: int) -> dict[str, Any]:
+        return {
+            "run_id": run_id, "running": False, "provider": "", "model": "", "ws_uri": "",
+            "turns": 0, "in_tokens": 0, "out_tokens": 0, "last_seq": None,
+            "last_error": "", "pause_reason": "", "failures": 0, "max_failures": 5,
+            "error_recovery": "",
+        }
 
     def status(self) -> dict[str, Any]:
         with self._lock:
-            return {
-                "running": self._running,
-                "provider": self._provider,
-                "model": self._model,
-                "ws_uri": self._ws_uri,
-                "turns": self._turns,
-                "in_tokens": self._in_tokens,
-                "out_tokens": self._out_tokens,
-                "last_error": self._last_error,
-                "last_frame_id": self._last_frame_id,
-            }
+            result = self._status.copy()
+        result["paused"] = bool(result["running"] and self._hub.ai_paused)
+        return result
+
+    def _update(self, run: _Run, **fields: Any) -> None:
+        with self._lock:
+            if self._status["run_id"] != run.run_id:
+                return
+            self._status.update(fields)
+        self._hub.emit({"type": "driver_status", "data": self.status()})
+
+    def _report(self, run: _Run, **fields: Any) -> None:
+        if self._run is run and not run.stop.is_set():
+            fields["ts"] = time.strftime("%H:%M:%S")
+            self._hub.emit({"type": "thought", "data": fields})
 
     def start(self, config: dict[str, Any]) -> dict[str, Any]:
         provider = str(config.get("provider") or "deepseek").strip()
@@ -375,17 +384,17 @@ class BuiltinAIDriver:
         base_url = str(config.get("base_url") or "").strip()
         model = str(config.get("model") or "").strip()
         api_key = str(config.get("api_key") or "").strip()
-        ws_uri = str(config.get("ws_uri") or "ws://127.0.0.1:8767").strip()
+        ws_uri = str(config.get("ws_uri") or f"ws://127.0.0.1:{os.getenv('GJ_PORT') or 8767}").strip()
         persona = str(config.get("persona") or "default").strip()
         default_p = (PERSONA_PRESETS.get(persona) or {}).get("prompt") or DEFAULT_SYSTEM_PROMPT
         system_prompt = str(config.get("system_prompt") or "").strip() or default_p
         try:
             step_delay = max(0.05, min(10.0, float(config.get("step_delay", 0.15))))
-        except Exception:
+        except (TypeError, ValueError, OverflowError):
             step_delay = 0.15
         try:
             history_turns = max(2, min(32, int(config.get("history_turns", 8))))
-        except Exception:
+        except (TypeError, ValueError, OverflowError):
             history_turns = 8
 
         if api_type not in ("openai", "anthropic"):
@@ -396,355 +405,263 @@ class BuiltinAIDriver:
             raise ValueError("请填写模型名称 (Model)")
         preset = PROVIDER_PRESETS.get(provider)
         needs_key = preset.get("needs_key", True) if preset else True
-        if needs_key and not api_key and not base_url.startswith(("http://127.0.0.1", "http://localhost")):
+        if needs_key and not api_key and urlsplit(base_url).hostname not in ("127.0.0.1", "::1", "localhost"):
             raise ValueError("请填写 API Key")
 
-        self.stop()
-        with self._lock:
-            self._stop_event = threading.Event()
-            self._running = True
-            self._provider = provider
-            self._model = model
-            self._ws_uri = ws_uri
-            self._turns = 0
-            self._in_tokens = 0
-            self._out_tokens = 0
-            self._last_error = ""
-            self._last_frame_id = None
-            stop_ev = self._stop_event
-            cfg = {
-                "provider": provider,
-                "api_type": api_type,
-                "base_url": base_url,
-                "model": model,
-                "api_key": api_key,
-                "ws_uri": ws_uri,
-                "persona": persona,
-                "system_prompt": system_prompt,
-                "step_delay": step_delay,
-                "history_turns": history_turns,
-            }
-            self._thread = threading.Thread(target=self._run_thread, args=(cfg, stop_ev), daemon=True)
-            self._thread.start()
-        return self.status()
+        max_failures = config.get("max_failures", 5)
+        if type(max_failures) is not int or not 1 <= max_failures <= 100:
+            raise ValueError("连续失败上限必须是 1 至 100 的整数")
+
+        cfg = {
+            "provider": provider, "api_type": api_type, "base_url": base_url,
+            "model": model, "api_key": api_key, "ws_uri": ws_uri,
+            "system_prompt": system_prompt, "step_delay": step_delay,
+            "history_turns": history_turns, "max_failures": max_failures,
+        }
+        with self._control:
+            self._stop_locked()
+            self._hub.set_paused(False)
+            with self._lock:
+                run = self._run = _Run(self._status["run_id"] + 1)
+                self._status.update(
+                    run_id=run.run_id, running=True, provider=provider, model=model,
+                    turns=0, in_tokens=0, out_tokens=0, last_error="", last_seq=None,
+                    ws_uri=ws_uri, pause_reason="", failures=0, max_failures=max_failures,
+                    error_recovery="",
+                )
+            thread = threading.Thread(target=asyncio.run, args=(self._session(run, cfg),), daemon=True)
+            thread.start()
+            return self.status()
+
+    def _stop_locked(self) -> None:
+        run = self._run
+        if run is None or run.released.is_set():
+            return
+        run.stop.set()
+        if run.loop is not None:
+            run.loop.call_soon_threadsafe(run.cancel)
+        # asyncio.run may wait for a blocking HTTP worker after WS closure.
+        # The socket, not that worker, is the resource needed by the next run.
+        if not run.released.wait(timeout=12):
+            raise RuntimeError("内置 AI 尚未释放游戏连接，暂不能重启")
 
     def stop(self) -> dict[str, Any]:
-        with self._lock:
-            stop_ev = self._stop_event
-            th = self._thread
-            stop_ev.set()
-        if th is not None and th.is_alive() and th is not threading.current_thread():
-            th.join(timeout=3.0)
-        with self._lock:
-            self._running = False
-            self._thread = None
-        return self.status()
+        with self._control:
+            self._stop_locked()
+            return self.status()
 
-    def _emit_thought(self, data: dict[str, Any]) -> None:
-        data.setdefault("ts", time.strftime("%H:%M:%S"))
-        self._hub.emit({"type": "thought", "data": data})
+    def reset_session(self) -> dict[str, Any]:
+        """Forget a recycled room. Ordinary stop/start retains its seat and cursor."""
+        with self._control:
+            self._stop_locked()
+            self._seat_token = None
+            self._seat_uri = ""
+            self._directive_cursor = 0
+            self._hub.clear_directives()
+            self._hub.set_paused(False)
+            with self._lock:
+                self._run = None
+                self._status = self._idle_status(self._status["run_id"])
+            status = self.status()
+            self._hub.emit({"type": "driver_status", "data": status})
+            return status
 
-    def _run_thread(self, cfg: dict[str, Any], stop_ev: threading.Event) -> None:
+    async def _session(self, run: _Run, cfg: dict[str, Any]) -> None:
+        run.loop = asyncio.get_running_loop()
+        agent = f"{cfg['provider']}:{cfg['model']}"
+        error = ""
         try:
-            asyncio.run(self._run_async(cfg, stop_ev))
-        except Exception as exc:
-            msg = str(exc)
-            with self._lock:
-                self._last_error = msg
-            self._emit_thought(
-                {
-                    "agent": f"Builtin({cfg['model']})",
-                    "action": "driver_error",
-                    "params": {},
-                    "intent": "内置 AI 运行异常",
-                    "thought": msg,
-                    "outcome": {"status": "fail", "summary": msg[:120]},
-                    "reason": msg,
-                }
-            )
-        finally:
-            with self._lock:
-                if self._stop_event is stop_ev:
-                    self._running = False
-
-    async def _run_async(self, cfg: dict[str, Any], stop_ev: threading.Event) -> None:
-        agent_name = f"{cfg['provider']}:{cfg['model']}"
-        directive_cursor = 0
-        latest_frame: dict[str, Any] | None = None
-        frame_seq = 0
-        ack_by_id: dict[str, tuple[dict[str, Any], int]] = {}
-        unread_events: deque[dict[str, Any]] = deque(maxlen=40)
-        cond = asyncio.Condition()
-        ws_closed = False
-        history: list[dict[str, Any]] = []
-
-        async def recv_loop(ws: Any) -> None:
-            nonlocal latest_frame, frame_seq, ws_closed
-            try:
-                async for raw in ws:
-                    msg = json.loads(raw)
-                    mtype = msg.get("type")
-                    if mtype == "semantic_frame":
-                        async with cond:
-                            latest_frame = msg
-                            for ev in msg.get("events") or []:
-                                unread_events.append(ev)
-                            frame_seq += 1
-                            cond.notify_all()
-                    elif mtype == "action_ack":
-                        async with cond:
-                            aid = msg.get("action_id")
-                            if isinstance(aid, str) and aid:
-                                if len(ack_by_id) >= 64:
-                                    ack_by_id.clear()
-                                ack_by_id[aid] = (msg, frame_seq)
-                            cond.notify_all()
-            except Exception:
-                pass
-            finally:
-                async with cond:
-                    ws_closed = True
-                    cond.notify_all()
-
-        async def wait_actionable(timeout: float = 10.0) -> dict[str, Any] | None:
-            async def _inner() -> dict[str, Any] | None:
-                async with cond:
-                    await cond.wait_for(lambda: _is_actionable(latest_frame) or ws_closed or stop_ev.is_set())
-                    return latest_frame
-
-            try:
-                return await asyncio.wait_for(_inner(), timeout=timeout)
-            except asyncio.TimeoutError:
-                return latest_frame
-
-        async def send_action(
-            ws: Any,
-            seat_token: str,
-            action: str,
-            params: dict[str, Any],
-        ) -> tuple[bool, dict[str, Any] | None, dict[str, Any] | None]:
-            if latest_frame is None:
-                return False, None, None
-            aid = f"bai_{secrets.token_hex(6)}"
-            outbound = {
-                "type": "semantic_action",
-                "seat_token": seat_token,
-                "action_id": aid,
-                "frame_id": latest_frame.get("frame_id"),
-                "action": action,
-                "params": params or {},
-            }
-            await ws.send(json.dumps(outbound, ensure_ascii=False))
-
-            async def _wait_ack() -> tuple[dict[str, Any] | None, int]:
-                async with cond:
-                    await cond.wait_for(lambda: aid in ack_by_id or ws_closed or stop_ev.is_set())
-                    if aid in ack_by_id:
-                        return ack_by_id.pop(aid)
-                    return None, frame_seq
-
-            try:
-                ack, seq_at_ack = await asyncio.wait_for(_wait_ack(), timeout=8.0)
-            except asyncio.TimeoutError:
-                return False, latest_frame, {"ok": False, "error": "ack_timeout"}
-            if ack is None:
-                return False, latest_frame, None
-            if ack.get("ok") is False:
-                return False, latest_frame, ack
-
-            async def _wait_frame() -> dict[str, Any] | None:
-                async with cond:
-                    await cond.wait_for(lambda: frame_seq > seq_at_ack or ws_closed or stop_ev.is_set())
-                    return latest_frame
-
-            try:
-                nxt = await asyncio.wait_for(_wait_frame(), timeout=3.0)
-            except asyncio.TimeoutError:
-                nxt = latest_frame
-            return True, nxt, ack
-
-        async with websockets.connect(cfg["ws_uri"], proxy=None) as ws:
-            await ws.send(json.dumps({"type": "join", "protocol": "0.4", "name": agent_name}, ensure_ascii=False))
-            joined = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
-            if joined.get("type") != "joined":
-                raise RuntimeError(f"加入游戏失败: {joined}")
-            seat_token = str(joined["seat_token"])
-            rules = str(joined.get("rules_summary") or "").strip()
-            sys_prompt = cfg["system_prompt"] + (f"\n\n游戏规则：{rules}" if rules else "")
-
-            recv_task = asyncio.create_task(recv_loop(ws))
-            try:
-                self._emit_thought(
-                    {
-                        "agent": agent_name,
-                        "frame_id": None,
-                        "latency_ms": 0,
-                        "in_tokens": 0,
-                        "out_tokens": 0,
-                        "action": "builtin_joined",
-                        "params": {},
-                        "intent": "内置 AI 已入座",
-                        "thought": f"已连接 {cfg['ws_uri']}，模型：{cfg['model']}",
-                        "outcome": {"status": "ok", "summary": "成功入座"},
-                    }
-                )
-
-                pending_error_feedback = ""
-                while not stop_ev.is_set() and not ws_closed:
-                    if self._hub.ai_paused:
-                        await asyncio.sleep(0.25)
-                        continue
-
-                    frame = await wait_actionable(timeout=5.0)
-                    if stop_ev.is_set() or ws_closed:
-                        break
-                    if not _is_actionable(frame) or frame is None:
-                        continue
-
-                    # Fast-path: if only `wait` is available, wait automatically without burning LLM tokens.
-                    avail_names = [
-                        str(a.get("action") or "")
-                        for a in (frame.get("available_actions") or [])
-                        if isinstance(a, dict)
-                    ]
-                    if avail_names == ["wait"]:
-                        await send_action(ws, seat_token, "wait", {})
-                        await asyncio.sleep(0.2)
-                        continue
-
-                    dinfo = self._hub.pop_directives_since(directive_cursor)
-                    directive_cursor = int(dinfo.get("latest_id", directive_cursor) or directive_cursor)
-                    directives: list[str] = []
-                    for d in dinfo.get("one_shot") or []:
-                        if isinstance(d, dict) and d.get("text"):
-                            directives.append(f"[one-shot] {d['text']}")
-                    for d in dinfo.get("persistent") or []:
-                        if isinstance(d, dict) and d.get("text"):
-                            directives.append(f"[persistent] {d['text']}")
-
-                    evs = list(unread_events)
-                    unread_events.clear()
-                    before_fid = frame.get("frame_id")
-                    before_mode = str((frame.get("world") or {}).get("mode") or "")
-                    user_text = _compact_frame_for_llm(frame, evs, directives)
-                    if pending_error_feedback:
-                        user_text += "\n\n" + pending_error_feedback
-                        pending_error_feedback = ""
-                    history = _append_user_history(history, user_text, max_len=int(cfg.get("history_turns", 8)) * 2)
-
-                    t0 = time.time()
-                    if cfg["api_type"] == "anthropic":
-                        tool_name, tool_args, text_out, in_tok, out_tok = await asyncio.to_thread(
-                            _call_anthropic,
-                            cfg["base_url"],
-                            cfg["api_key"],
-                            cfg["model"],
-                            sys_prompt,
-                            list(history),
-                        )
-                    else:
-                        tool_name, tool_args, text_out, in_tok, out_tok = await asyncio.to_thread(
-                            _call_openai_compat,
-                            cfg["base_url"],
-                            cfg["api_key"],
-                            cfg["model"],
-                            sys_prompt,
-                            list(history),
-                        )
-                    latency_ms = int((time.time() - t0) * 1000)
-
-                    with self._lock:
-                        self._turns += 1
-                        self._in_tokens += in_tok
-                        self._out_tokens += out_tok
-                        self._last_frame_id = before_fid
-
-                    if stop_ev.is_set() or ws_closed:
-                        break
-                    if self._hub.ai_paused:
-                        continue
-
-                    if tool_name != "gamejack_act" or not isinstance(tool_args, dict):
-                        history.append({"role": "assistant", "content": text_out or "(no action)"})
-                        self._emit_thought(
-                            {
-                                "agent": agent_name,
-                                "frame_id": before_fid,
-                                "before_frame_id": before_fid,
-                                "latency_ms": latency_ms,
-                                "in_tokens": in_tok,
-                                "out_tokens": out_tok,
-                                "action": "text_only",
-                                "params": {},
-                                "intent": "未调用动作工具",
-                                "thought": text_out or "模型未返回工具调用，稍后重试。",
-                                "outcome": {"status": "warn", "summary": "未执行动作"},
-                            }
-                        )
-                        await asyncio.sleep(0.5)
-                        continue
-
-                    intent = str(tool_args.get("intent") or "").strip()
-                    thought = str(tool_args.get("thought") or text_out or "").strip()
-                    act = str(tool_args.get("action") or "wait").strip()
-                    params = tool_args.get("params") if isinstance(tool_args.get("params"), dict) else {}
-                    history.append(
-                        {
-                            "role": "assistant",
-                            "content": json.dumps({"action": act, "params": params, "intent": intent}, ensure_ascii=False)[:500],
-                        }
-                    )
-
-                    ok, after_frame, ack = await send_action(ws, seat_token, act, params)
-                    after_fid = (after_frame or {}).get("frame_id")
-                    after_mode = str(((after_frame or {}).get("world") or {}).get("mode") or "")
-                    fb = (ack or {}).get("feedback") if isinstance(ack, dict) else None
-                    err_txt = (ack or {}).get("error") if isinstance(ack, dict) and not ok else ""
-                    detail_txt = (ack or {}).get("detail") if isinstance(ack, dict) and not ok else ""
-                    if ok:
-                        status = "ok"
-                        if isinstance(fb, dict) and fb.get("summary"):
-                            summary = str(fb["summary"])
-                        elif before_mode and after_mode and before_mode != after_mode:
-                            summary = f"模式 {before_mode} → {after_mode}"
-                        else:
-                            summary = f"已执行 {act}"
-                    else:
-                        status = "fail"
-                        summary = f"失败: {err_txt or 'rejected'}" + (f" ({detail_txt})" if detail_txt else "")
-                        err_lines = [
-                            f"PREVIOUS ACTION REJECTED: action={act!r}, error={err_txt or 'rejected'}"
-                            + (f", detail={detail_txt}" if detail_txt else "")
-                        ]
-                        if isinstance(ack, dict) and isinstance(ack.get("available_actions"), list):
-                            err_lines.append(
-                                "CURRENT LEGAL ACTIONS: "
-                                + json.dumps(ack["available_actions"], ensure_ascii=False, separators=(",", ":"))
-                            )
-                        err_lines.append("Choose a different valid action and parameters from available_actions.")
-                        pending_error_feedback = "\n".join(err_lines)
-
-                    self._emit_thought(
-                        {
-                            "agent": agent_name,
-                            "before_frame_id": before_fid,
-                            "frame_id": after_fid,
-                            "latency_ms": latency_ms,
-                            "in_tokens": in_tok,
-                            "out_tokens": out_tok,
-                            "action": act,
-                            "params": params,
-                            "intent": intent,
-                            "thought": thought,
-                            "outcome": {"status": status, "summary": summary},
-                            "reason": thought or intent or act,
-                        }
-                    )
-                    step_delay = float(cfg.get("step_delay", 0.15))
-                    await asyncio.sleep(step_delay if ok else max(0.6, step_delay))
-            finally:
-                recv_task.cancel()
+            if run.stop.is_set():
+                return
+            uri = cfg["ws_uri"]
+            async with GameJackClient(uri) as client:
+                # SDK keeps an occupied seat after a playing client disconnects.
+                # A room reset invalidates the token, so retry a fresh join once.
+                token = self._seat_token if self._seat_uri == uri else None
+                joined = await client.connect(name=agent[:64], token=token)
+                if token and joined.get("code") == "seat_invalid" and not run.stop.is_set():
+                    self._seat_token = None
+                    joined = await client.connect(name=agent[:64])
+                if joined.get("type") != "joined":
+                    raise RuntimeError(f"加入游戏失败 ({joined.get('code')})")
+                self._seat_token, self._seat_uri = client.token, uri
+                if run.stop.is_set():
+                    return
+                recovery = joined.get("capabilities", {}).get("error_recovery", "legal_list")
+                self._update(run, error_recovery=recovery)
+                self._report(run, agent=agent, action="builtin_joined", intent="内置 AI 已入座",
+                             outcome={"status": "ok", "summary": f"{client.seat} · {recovery}"})
+                run.task = asyncio.current_task()
                 try:
-                    await recv_task
-                except (asyncio.CancelledError, Exception):
+                    await self._play(run, cfg, client, agent, recovery)
+                finally:
+                    run.task = None
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            if not run.stop.is_set():
+                error = str(exc) or type(exc).__name__
+                if cfg["api_key"]:
+                    error = error.replace(cfg["api_key"], "***")
+                self._report(run, agent=agent, action="driver_error", intent="内置 AI 已停止",
+                             outcome={"status": "fail", "summary": error})
+        finally:
+            try:
+                self._update(run, running=False, last_error=error, pause_reason="")
+            finally:
+                run.released.set()
+
+    def _read_directives(self) -> list[str]:
+        info = self._hub.pop_directives_since(self._directive_cursor)
+        # Single-use means handed to the model once, even across driver restarts.
+        self._directive_cursor = int(info["latest_id"])
+        return [
+            f"[{key.replace('_', '-')}] {entry['text']}"
+            for key in ("one_shot", "persistent") for entry in info.get(key, [])
+            if entry.get("text")
+        ]
+
+    async def _decide(
+        self, client: GameJackClient, cfg: dict[str, Any], prompt: str, history: list[dict[str, Any]]
+    ) -> tuple[str, dict[str, Any] | None, str, int, int]:
+        call = _call_anthropic if cfg["api_type"] == "anthropic" else _call_openai_compat
+        job = asyncio.create_task(asyncio.to_thread(
+            call, cfg["base_url"], cfg["api_key"], cfg["model"], prompt, history,
+        ))
+        try:
+            # Exactly one SDK reader. Receive unsolicited UI changes while the
+            # provider is busy, then relinquish the reader before client.act().
+            while not job.done():
+                try:
+                    await client.recv_frame(timeout=0.08)
+                except asyncio.TimeoutError:
+                    continue
+                if client.last_frame.get("phase") == "waiting" and client.last_seq == 0:
+                    raise RuntimeError("房间已重置，请重新接入内置 AI")
+            await client.drain_frames()
+            return job.result()
+        finally:
+            if not job.done():
+                job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
+
+    async def _play(
+        self, run: _Run, cfg: dict[str, Any], client: GameJackClient, agent: str, recovery: str,
+    ) -> None:
+        prompt = cfg["system_prompt"] + ("\n\n游戏规则：" + client.rules if client.rules else "")
+        history: list[dict[str, Any]] = []
+        turns = in_tokens = out_tokens = failures = 0
+        feedback = ""
+        while not run.stop.is_set():
+            if self._hub.ai_paused:
+                await asyncio.sleep(0.1)
+                continue
+            if failures >= cfg["max_failures"]:
+                failures = 0
+                self._update(run, failures=0, pause_reason="")
+
+            await client.drain_frames()
+            frame = client.last_frame
+            if frame and frame.get("phase") == "waiting" and frame["seq"] == 0:
+                self._seat_token = None
+                return
+            if frame and frame.get("phase") == "finished" and not frame["actions"]:
+                return
+            if not frame or not frame["actions"]:
+                # This includes multiplayer waiting and non-active seats.
+                try:
+                    await client.recv_frame(timeout=1.0)
+                except asyncio.TimeoutError:
                     pass
+                continue
+            before_seq = frame["seq"]
+            before_mode = frame["state"].get("mode")
+            intent = thought = ""
+            name = "wait"
+            params: dict[str, Any] = {}
+            failure = ""
+            discarded = False
+            latency = 0
+            if [a["name"] for a in frame["actions"]] == ["wait"]:
+                # Animation and opponent turns are push-driven. Request a fresh
+                # snapshot only if the game has not sent a change in four seconds.
+                try:
+                    await client.recv_frame(timeout=4.0)
+                    continue
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                text = _compact_frame_for_llm(frame, frame.get("events", []), self._read_directives())
+                history = _append_user_history(history, text + feedback, cfg["history_turns"] * 2)
+                feedback = ""
+                start = time.monotonic()
+                tool, args, explanation, inputs, outputs = await self._decide(client, cfg, prompt, history)
+                if run.stop.is_set() or self._run is not run:
+                    return
+                latency = int((time.monotonic() - start) * 1000)
+                turns += 1
+                in_tokens += inputs
+                out_tokens += outputs
+                self._update(run, turns=turns, in_tokens=in_tokens, out_tokens=out_tokens, last_seq=before_seq)
+                if self._hub.ai_paused:
+                    continue
+                latest_frame = client.last_frame
+                if (latest_frame["seq"] != before_seq or latest_frame["actions"] != frame["actions"]
+                        or latest_frame["state"] != frame["state"]):
+                    # This result belongs to an old menu, even if button indexes still match.
+                    discarded = True
+                    name, failure = "stale_frame", "画面已变化，已丢弃过期决定并重新读取画面"
+                elif tool != "gamejack_act" or not isinstance(args, dict) or not (args.get("name") or args.get("action")):
+                    name, failure = "text_only", "模型未返回有效动作"
+                else:
+                    name = str(args.get("name") or args.get("action")).strip()
+                    params = args.get("params", {})
+                    intent = str(args.get("intent") or "").strip()
+                    thought = str(args.get("thought") or explanation).strip()
+                    history.append({"role": "assistant", "content": json.dumps(
+                        {"name": name, "params": params, "intent": intent}, ensure_ascii=False
+                    )[:500]})
+
+            if run.stop.is_set() or self._hub.ai_paused:
+                continue
+            if not failure:
+                ack = await client.act(name, params, seq=before_seq,
+                                       thought=thought or None, intent=intent or None, timeout=12)
+                if ack["ok"]:
+                    # The SDK may have consumed a push before the ack. Never
+                    # decide on the previous snapshot after an accepted action.
+                    target = ack.get("seq", before_seq + 1)
+                    while client.last_seq < target:
+                        await client.recv_frame(timeout=5)
+                else:
+                    failure = f"{ack['code']} {ack.get('message', '')}".strip()
+                    feedback = f"\n\nPREVIOUS ACTION REJECTED: {name} {failure}"
+                    if recovery == "legal_list" and "actions" in ack:
+                        feedback += "\nCURRENT LEGAL ACTIONS: " + json.dumps(ack["actions"], ensure_ascii=False)
+                    if ack["code"] == "stale_frame" and recovery != "stop":
+                        await client.sync()
+
+            after_mode = client.last_frame["state"].get("mode")
+            summary = f"模式 {before_mode} → {after_mode}" if after_mode != before_mode else f"已执行 {name}"
+            self._report(
+                run, agent=agent, before_seq=before_seq, seq=client.last_seq, latency_ms=latency,
+                action=name, params=params, intent=intent, thought=thought,
+                outcome={"status": "fail" if failure else "ok", "summary": failure or summary},
+            )
+            if failure:
+                failures += 1
+                self._update(run, failures=failures)
+                if recovery == "stop" and not discarded:
+                    raise RuntimeError(f"严格模式已停止内置 AI，原因是 {failure}")
+                if failures >= cfg["max_failures"]:
+                    reason = f"连续失败 {failures} 次，内置 AI 已自动暂停。最近一次失败为 {failure}"
+                    self._hub.set_paused(True)
+                    self._update(run, pause_reason=reason)
+                    self._report(run, agent=agent, action="driver_paused",
+                                 outcome={"status": "warn", "summary": reason})
+                    continue
+            elif failures:
+                failures = 0
+                self._update(run, failures=0)
+            if not discarded:
+                await asyncio.sleep(max(0.5, cfg["step_delay"]) if failure else cfg["step_delay"])

@@ -6,7 +6,7 @@ $ErrorActionPreference = "Stop"
 $modDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 
 if ($PythonExe -eq "") {
-    $venvPy = Join-Path $modDir "..\gamejack-protocol\.venv\Scripts\python.exe"
+    $venvPy = Join-Path $modDir ".venv\Scripts\python.exe"
     if (Test-Path $venvPy) {
         $PythonExe = (Resolve-Path $venvPy).Path
     } else {
@@ -26,6 +26,8 @@ try {
         --console `
         --name "PukeyGoddess-AI-Windows" `
         --add-data "ue4ss_mod/GameJackBridge/scripts;ue4ss_mod/GameJackBridge/scripts" `
+        --collect-data "gamejack" `
+        --hidden-import "websockets.asyncio.client" `
         --hidden-import "pukey_gj_server" `
         --hidden-import "builtin_ai_driver" `
         --hidden-import "mod_manager" `

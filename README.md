@@ -1,108 +1,104 @@
-# 《酒鬼女神的酒诡》GameJack 桥接插件
+# 《酒鬼女神的酒诡》GameJack 1.0 桥接插件
 
-这是一个给《酒鬼女神的酒诡》（*PUKEY GODDESS SHOT TRICK*）准备的 **GameJack v0.4** 接口（向后兼容 `0.2` / `0.3` 同主版本族），用来把游戏画面背后的数据翻译给 AI，并把 AI 的操作传回游戏里。
+把 [PUKEY GODDESS SHOT TRICK](https://store.steampowered.com/app/4150720/PUKEY_GODDESS_SHOT_TRICK/) 的菜单、酒桌、手牌和酒吧调查地点变成 AI 可以读取的状态与合法动作。Windows 实机通过 UE4SS 文件桥交互。macOS、Linux 和 Windows 均可运行离线模拟。仓库不含游戏、音画素材或反编译文件。
 
-## 相关链接
+**模拟酒桌仅用于接入与流程演示，不代表实机完整胜负结算。** 演示使用固定酒杯组合和简化规则，达到酒量上限或没有后续动作时结束。双席轮流选杯用于 Mock 联调，实机目前由桥接脚本控制 `player_1`，尚未接管恶魔酒保。
 
-- **原版游戏（Steam）**：[PUKEY GODDESS SHOT TRICK](https://store.steampowered.com/app/4150720/PUKEY_GODDESS_SHOT_TRICK/)
-- **协议主仓库**：[Chunmyao/gamejack-protocol](https://github.com/Chunmyao/gamejack-protocol)
-- **前置依赖**：[UE4SS-RE/RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS)（安装于游戏目录 `PUKEY_GODDESS_SHOT_TRICK\Binaries\Win64\`）
-- **Windows 单文件版下载**：[GitHub Releases](https://github.com/Chunmyao/pukey-goddess-gj-mod/releases)
+## 本机试玩
 
-> **免责声明**：本仓库仅提供开源桥接插件与协议适配器，不包含任何游戏本体、美术/音频素材或反编译文件；请先通过 [Steam](https://store.steampowered.com/app/4150720/PUKEY_GODDESS_SHOT_TRICK/) 支持正版游戏。
+需要 Python 3.10 及以上版本。在仓库根目录执行下列命令。使用刚创建的虚拟环境，首次安装需要联网。
 
-## 开发路线（两步走）
-
-1. **第一步（当前）**：先把**人类玩家位（`player_1`）**跑通——菜单/开局、酒桌对决、以及 3D 酒吧探索房间。
-2. **第二步（已预留结构）**：再把**恶魔酒保位（`player_2`）**接进来，实现「真人 vs AI 恶魔」或「两个 AI 互灌」。
-
-> **防作弊原则**：
-> - 洗牌后没翻开的酒杯、以及探索房里没调查过的点位，**绝不会提前透露给 AI 或普通观众**；只有上帝视角观战者能看到全部真相。
-> - 双座位模式下，人类和恶魔各自只能看到自己知道的信息（恶魔看不到玩家手牌，也看不到只对玩家翻开的酒杯）。
-
----
-
-## 里面有什么
-
-| 文件 / 目录 | 作用 |
-| :--- | :--- |
-| `ue4ss_mod/GameJackBridge/` | 放进游戏里的插件（Lua）：读取界面、酒桌、双方醉酒值、手牌、3D 探索房间交互点，并执行动作 |
-| `pukey_gj_server.py` | 对外服务（Python）：把插件数据转成标准 GameJack v0.4 接口（默认端口 `8767`，支持 `--players 1` 或 `2`、结算回执 `settled_frame_id` / `feedback`、`get_asset` 标准响应与 `capabilities.error_recovery: "legal_list"`） |
-| `pukey_spectator_web.py` | 旁观与人类指挥台网页 UI：支持 AI/上帝视角切换、同屏对比、回放时间轴/导入导出、人类导演指令与「接入 AI」统一弹窗（API Key 直玩 / MCP 配置 / Mod 管理） |
-| `mod_manager.py` / `install_mod.bat` / `uninstall_mod.bat` | Steam 游戏目录自动探测与 UE4SS Mod 一键安装/卸载/启动 |
-| `builtin_ai_driver.py` | 内置多模型 AI 玩家驱动（支持 DeepSeek / OpenAI / Gemini / Anthropic Claude / OpenRouter / 自定义 OpenAI 兼容端点，API Key 仅驻留内存，支持 `legal_list` 拒单自纠） |
-| `start.bat` | 玩家向一键启动器：自动准备虚拟环境、检测并更新 Mod、同时拉起 GameJack 服务（`8767`）与网页指挥台（`8780`） |
-| `start_suite.ps1` / `start_suite.bat` | MCP 套件启动器：同时拉起 `pukey_gj_server.py`（8767）、`pukey_spectator_web.py`（8780）与 `mcp_http_gateway.py`（8781），Ctrl+C 自动清理后台进程 |
-| `test_pukey_server.py` | 11 组离线测试套件：覆盖防剧透、双座位黑盒体检、3D 探索、技能/规则描述与弃牌门控、v0.4 `error_recovery` 与内置 AI 假 LLM 端到端闭环 |
-| `deploy.ps1` | 开发期快速部署脚本：把 `GameJackBridge` 复制到游戏目录并启用 |
-| `.github/workflows/release.yml` | GitHub Actions 自动测试与打包流程：推送 `v*` 标签时构建 Windows 单文件版（`PukeyGoddess-AI-Windows.exe`）与脚本压缩包 |
-| `LICENSE` | MIT 开源协议 |
-| `dump/` | 之前导出的游戏结构文件（不提交到 Git） |
-| `third_party/` | 调研时下载的 3 个参考项目（不提交到 Git） |
-
----
-
-## 3D 探索房间怎么处理
-
-AI **不需要**像人一样搓方向键、转镜头。插件直接把 3D 酒吧房间翻译成一个**可调查地点列表**（比如留声机、酒架、返回吧台的门，以及剩余可调查次数），AI 只需要发一条 `search_interact(spot)` 指令，插件就会帮它前往并触发调查。
-
----
-
-## 不用开游戏也能测试
-
-在 `pukey-goddess-gj-mod/` 目录下运行全部 11 组离线测试（含单人 & 双人黑盒体检与内置 AI 假 LLM 闭环）：
-
-```powershell
-..\gamejack-protocol\.venv\Scripts\python.exe test_pukey_server.py
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+python pukey_spectator_web.py --mock --scenario duel --open-browser
 ```
 
-也可以一键启动整套模拟服务 + 旁观网页 + MCP 网关试玩：
+Windows 可用 `start.bat -Mock`，或在 PowerShell 运行 `.\start_suite.ps1 -Mock -Scenario search`。启动器会在本项目的 `.venv` 安装 SDK。模拟模式不会安装 Mod 或启动游戏。默认网页在 [127.0.0.1:8780](http://127.0.0.1:8780/)，游戏服务为 `ws://127.0.0.1:8767`。端口占用时用 `--port` 调整网页，用 `--ws-port` 调整游戏服务。
 
-```powershell
-# 一键模拟酒桌对决（自动打开旁观网页）
-.\start_suite.ps1 -Mock -Scenario duel
+网页先以观众身份连接，玩家入座后才出现酒桌。要在没有 API Key 的情况下看一次选杯，可另开终端，进入同一目录并激活虚拟环境，执行下列 Python 代码。此示例使用默认端口和空的单人模拟房间。
 
-# 一键模拟 3D 探索房间
-.\start_suite.ps1 -Mock -Scenario search
+```python
+import asyncio
+from gamejack import GameJackClient
+
+async def demo():
+    async with GameJackClient("ws://127.0.0.1:8767") as p:
+        joined = await p.connect(name="demo")
+        assert joined["type"] == "joined", joined.get("code")
+        first = await p.recv_frame()
+        print(first["state"]["summary"])
+        ack = await p.act("pick_cup", {"cup": "mid"}, seq=first["seq"])
+        assert ack["ok"], ack.get("code")
+        last = await p.recv_frame()
+        assert last["seq"] == ack["seq"]
+        print(last["state"]["summary"])
+
+asyncio.run(demo())
 ```
 
----
+观察酒量从 4/15 变成 9/15。点「时间轴」后从末尾播放，应先显示 4/15。点「重置模拟酒桌」后，观众留在原连接，画面清空并等待新玩家入座。断开普通玩家连接后，SDK 会暂时保留席位。要立刻换玩家或改用内置 AI，请先重置模拟房间。
 
-## 玩家一键启动（内置 AI 模式）
+- `--scenario search` 切换模拟酒吧。使用 `search_interact` 和动作表中的 `spot` 名称调查地点。
+- `--players 2` 需要两个独立玩家连接。第二位酒保用 `bartender_pick_cup`。控制台自带一个 AI 驱动。
+- 仅启动游戏服务可运行 `python pukey_gj_server.py --mock --port 8767`。旁观现有服务可运行 `python pukey_spectator_web.py --uri ws://127.0.0.1:8767 --open-browser`。独立观战页不能管理另一进程的服务选项或重置房间。
+- 外部 MCP 客户端使用同一环境中的 `gj mcp --uri ws://127.0.0.1:8767 --session-file ""`。这是 SDK 的标准输入输出接口，省略会话文件选项时 SDK 可能保存重连凭据。控制台「接入 AI」里可复制配置。旧版 8781 HTTP 网关已移除。
 
-1. 确保游戏目录 `PUKEY_GODDESS_SHOT_TRICK\Binaries\Win64\` 下已安装 [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS)。
-2. 选择以下任一方式启动：
-   - **免 Python 单文件版（推荐）**：前往 [GitHub Releases](https://github.com/Chunmyao/pukey-goddess-gj-mod/releases) 下载 `PukeyGoddess-AI-Windows.exe`，直接双击运行（自动更新 Mod、启动内嵌 GameJack 服务并打开观战控制台）。
-   - **源码/脚本版**：直接双击 `start.bat`（会首次自动创建本地 `.venv`、更新 `GameJackBridge` Mod、启动 `8767` 服务并自动打开本地 `8780` 端口的网页指挥台）。
-3. 在网页顶部点击 **「接入 AI」**，在 **「API Key 直玩」** 页签下可一键 **「启动游戏」**、选择模型服务商并填入 API Key（仅驻留当前进程内存，不落盘），点击 **「启动内置 AI」** 即可开始观战与实时发指令。
-4. 如需单独安装或卸载 Mod，可分别双击 `install_mod.bat` / `uninstall_mod.bat`。
+## Windows 实机
 
-## 外部 MCP 客户端模式（如 Muse / Claude Code）
+1. 退出游戏，在 Steam 游戏目录 `PUKEY_GODDESS_SHOT_TRICK\Binaries\Win64\` 安装 [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS)。备份存档。
+2. 双击 `start.bat`，或运行 `.\start_suite.ps1`。默认检测 Steam、安装或更新 `GameJackBridge`，启动服务并打开网页。也可通过 `install_mod.bat` 手动安装，再运行 `python pukey_spectator_web.py --with-server --open-browser`。自定义路径用 `--ipc-dir` 指向实际 Mod 的 `ipc` 目录。
+3. 从 Steam 或「接入 AI」启动游戏。进入可交互界面后用内置 AI 或自己的 v1 客户端入座。关闭服务用 Ctrl+C。移除插件可使用 `uninstall_mod.bat`。
+4. **必须同时升级 Lua、服务端及驱动**。旧脚本缺少 `state_seq`，服务端会拒绝过期或缺序号的快照。
 
-1. 如果改过 `ue4ss_mod/GameJackBridge/` 里的文件，先运行一次 `.\deploy.ps1` 或双击 `install_mod.bat`。
-2. 从 **Steam** 正常启动《酒鬼女神的酒诡》。
-3. 双击 `start_suite.bat` 或运行 `.\start_suite.ps1` 一键拉起服务端（`8767`）、旁观网页（`8780`）和 MCP 网关（`8781`，令牌保存在 `mcp_token.txt`）。
-4. 让支持 GameJack 的 AI 客户端连接本地 `8767` 端口（WS）或 `8781` 端口的 `/mcp` 端点即可；按 `Ctrl+C` 会自动收尾关闭后台进程。
+桌面安装和发布打包为 Windows 专用。构建用现有的 PyInstaller 工具链执行 `tools/build_exe.ps1`。发布流程会跑离线测试、双模式 `gj check` 和 Windows 可执行文件启动检查。
 
----
+## 内置 AI
 
-## 当前状态
+「接入 AI」支持 OpenAI 兼容接口与 Anthropic Messages。发送给模型的内容包含规则、当前玩家可见信息和手动指令。使用付费服务会产生用量。密钥只用于当前驱动请求，请勿把密钥写进提示词、指令或录制文件。
 
-- ✅ 已升级至 GameJack `v0.4`（兼容 `0.2`/`0.3`）：落地 `action_ack.settled_frame_id`、`action_ack.feedback`、`get_asset` 标准响应及 `capabilities.error_recovery: "legal_list"` 拒单合法表自纠。
-- ✅ `player_1` 完整单人实机闭环已跑通（标题/菜单防误触 → 3D 酒吧探索 → 酒桌决斗与洗牌防剧透 → 手牌/恶魔规则中文描述与弃牌门控 → 败北过场与确认弹窗 → 成长结算与返回标题），离线测试 11/11 全过。
-- ✅ 已对齐玩家向开箱体验：提供 `mod_manager.py`、`builtin_ai_driver.py`、`start.bat` / `install_mod.bat` / `uninstall_mod.bat` 与对齐 `wordgame-gj-mod` 的旁观/回放/接入 AI 控制台。
-- ⏳ 第二步“拦截并接管恶魔行动（`player_2`）”预留结构已就绪，暂缓推进。
+- 驱动从 `joined.capabilities.error_recovery` 读取恢复模式。网页修改恢复模式在下次入座时生效。`stop` 首次拒绝即终止并显示错误。`legal_list` 按回执中的动作表纠正，`silent` 不附动作表。连续失败上限默认为 5，可在高级设置调为 1 到 100，达到后暂停。
+- 决策期间持续接收推帧。帧号、状态或动作表变化时丢弃旧决定。仅需等待动画时优先等待推帧，4 秒未变化再用 `wait` 刷新，不请求模型。
+- 重启先关闭旧连接，用原席位凭证重连。旧 HTTP 请求可能仍在模型供应商处完成，其返回值不会出招或改写新批次统计。单次指令首次交给模型即消费，持久指令保留到清空或重置模拟房间。
+- 顶部「未接入」「运行中」「已暂停」「异常」反映内置驱动。外部 MCP 玩家单独运行，不受此暂停开关控制。默认从合法动作中移除标记为高危的菜单按钮。
 
----
+## 1.0 协议与权限
 
-## 安全与隐私默认值
+目标为 [v1 RFC 草案](https://github.com/Chunmyao/gamejack-protocol/blob/03e612f00a6cafa3dca11b505ac4c33f6d848fd5/spec/RFC-1.0.zh-CN.md) 和[同版 Schema](https://github.com/Chunmyao/gamejack-protocol/blob/03e612f00a6cafa3dca11b505ac4c33f6d848fd5/spec/gamejack-1.0.schema.json)。`requirements.txt` 固定该提交的 Python SDK，运行时只有 SDK 和标准库，WebSocket 库由 SDK 管理。也可安装同级 v1 检出的版本 `python -m pip install ../gamejack-protocol/sdk/python`。参考实现见该提交的 `examples/game_2048.py`、`examples/ai_driver_2048.py` 与 `examples/mini_poker.py`。
 
-- 服务端默认仅监听本机回环地址 `127.0.0.1`，WebSocket 与网页控制台默认校验 `Host` / `Origin`；网页 `POST` 控制接口校验 `X-GJ-Token`。
-- 全知观战（`omniscient`）默认关闭，在线座位默认拦截无凭证顶号（`seat_occupied` / `room_full`）。
-- 内置 AI 填入的 API Key 仅保存在当前进程内存中，不写入磁盘、不进入回放文件。
+| 文件 | 责任 |
+| --- | --- |
+| `pukey_game.py` | `GameAdapter`、可见性、动作、事件、演示后端。共享状态使用 `player` 和 `bartender`，给 SDK 的全知投影保留 `state.players`。 |
+| `pukey_gj_server.py` | `GameJackServer` 子类与无参游戏类工厂，管理房间、IPC 变化和回环检查。使用的 SDK 内部推帧接口随版本固定。 |
+| `pukey_ipc.py`、`ue4ss_mod/GameJackBridge/scripts/main.lua` | 文件桥、命令有效期、菜单二次核对和结算同步。Lua 保留明确返回的不可交互状态。 |
+| `builtin_ai_driver.py`、`pukey_spectator_web.py` | 通过 `GameJackClient` 入座或观战，提供本地控制台、回放、指令和重置。 |
 
----
+仅接受 v1 消息。以 `{"type":"join","v":"1.0"}` 入座，`joined` 返回规则、能力和个人凭证。`frame` 包含 `seq`、`state`、`actions`，可附 `self`、`events`、`phase`。仅在动作表非空时发送 `action`，使用决策时的 `seq` 和唯一 `id`。选杯参数为 `{"cup":{"type":"enum","values":["left","mid","right"]}}`，实际可选值由当前动作表决定。桥接层将 `mid` 映射到游戏槽位 `center`。对象参数用 `properties`。
 
-## 开源协议
+`ack.seq` 指向结算帧，重发相同成功动作可得到 `duplicate`。局内拒绝码限定为 `stale_frame`、`illegal_action`、`invalid_params`、`not_your_turn`、`seat_invalid`，控制错误走 `error`。`sync` 只读。模拟局内 WS `reset` 保留玩家并递增帧号。控制台 `POST /mock/reset` 会停止驱动，清空指令、回放和旧席位凭证，替换房间并推送 `phase="waiting", seq=0`。
 
-本项目基于 [MIT License](LICENSE) 开源。
+Lua 先写完整临时文件并重命名为 `state.json`，再写入同一 `state_seq` 的 `ack.json`。Windows 的重命名不允许覆盖时，先保留完整的 `.previous`，再换入新文件。主路径在两次重命名之间可能短暂缺失，Python 会读取完整备用文件并复查序号。选杯还需观察到游戏状态变化。4 秒内未等到符合条件的快照会返回失败，不能据此认定游戏内操作没有发生，重试前先检查当前状态。
+
+### 本机与 Hub 配置
+
+- 默认只监听回环地址并检查 Host 和 Origin。游戏与网页端口分别设置。支持 `GJ_HOST`、`GJ_PORT`、`GJ_PLAYERS`、`GJ_MOCK=1`、`GJ_SCENARIO`、`GJ_IPC_DIR` 和 `GJ_ERROR_RECOVERY`。
+- 默认公开观战。Hub 注入独立的 `GJ_SPECTATOR_TOKEN` 后，可用 `join.token` 申请 `view="seat"`（另需 `seat`）或 `"omniscient"`，均只读。内嵌网页可用 `--allow-omniscient` 生成临时凭证。界面以服务确认的 `joined.view` 为准。仅 `--expose-thoughts restricted` 允许受限观众接收 `thoughts` 和 `intents`。`--strict-isolation` 禁用受限观战与思考公开。
+- 游戏服务的 `GET /health` 为无凭证探活。其余数据接口用 `Authorization: Bearer <token>`，拒绝 URL 令牌，默认无 CORS。`GET /query/state` 返回对应视角，`GET /query/hand` 仅玩家一可用，未知 `/assets/` 资源返回 404，模拟局结束后可访问 `GET /replay`。
+- 独立模拟服务只有同时设置 `--allow-debug`（或 `GJ_ALLOW_DEBUG=1`）和独立的 `GJ_DEBUG_TOKEN` 才启用 `POST /debug/state`，仅接受有界整数 `coins`、`player_alc` 和 `bartender_alc`。调试凭证不得与观战凭证相同。
+- 网页只在本机使用，首页提供该进程控制台的独立 Bearer 凭证。请勿端口转发。导出的回放和 `--record-jsonl` 文件可能包含指令、手牌与受限视角信息。切换视角会清空内存时间轴，已经写到磁盘的文件不会清除。
+
+## 离线验证
+
+```sh
+python test_pukey_server.py
+python check_mock.py
+```
+
+第一个命令发现所有 `test_*.py`。原测试 1–10 位于 `test_pukey_server.py`，原第 11 组假模型测试在 `test_driver_v1.py`。驱动测试覆盖审查 #1、#2、#4、#5，`test_ipc_v1.py` 覆盖 #1、#3、#11，服务端和 `test_web_v1.py` 覆盖 #6–10。测试只使用回环地址、临时 IPC 和本地假模型。
+
+`schema_checks.py` 用标准库执行固定 Schema 中出现的校验关键字，并检查 SDK 发出的协议消息。存在同级 `gamejack-protocol` 时还会比对 SDK 内置 Schema 与规范源文件，运行正反例。第二个命令使用动态端口，分别对单人和双人新房间运行独立的 `gj check ws://127.0.0.1:<port> --players N`，保留 Origin 与 HTTP 检查。不要在正在使用的房间上运行黑盒验收。
+
+已有 Node.js 时可额外运行 `python test_web_v1.py --smoke-js | node`，验证实际网页脚本的回放、视角清理和四态展示。Windows 游戏与 UE4SS 实机还需单独验证。
+
+[MIT License](LICENSE)
