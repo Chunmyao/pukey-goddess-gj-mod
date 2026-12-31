@@ -1929,6 +1929,18 @@ local function execute_command(cmd)
             end
         end
         if not call_ok and bridge.active_ui_kind == "settings_menu" and is_valid(entry.widget) then
+            local lang_idx = { English = 0, ["日本語"] = 1, ["简体中文"] = 2, ["繁體中文"] = 3, ["한국어"] = 4, ["Русский"] = 5, ["Français"] = 6, Deutsch = 7, ["Español (España)"] = 8, ["Español (Latinoamérica)"] = 9, Italiano = 10, ["Português (Brasil)"] = 11, Polski = 12, ["Türkçe"] = 13, ["ไทย"] = 14 }
+            if entry.label and lang_idx[entry.label] ~= nil then
+                local vm = safe_get(bridge.active_ui_widget, "ViewModel")
+                if is_valid(vm) then
+                    local _, ok_set = safe_call(vm, "SetSelectedIndex", 9, lang_idx[entry.label])
+                    local vt, _ = safe_call(vm, "GetValueText", 9)
+                    local _, ok_commit = safe_call(vm, "Commit")
+                    local _, ok_decide = safe_call(bridge.active_ui_widget, "Decide")
+                    log("settings SetLanguage " .. entry.label .. " ok=" .. tostring(ok_set) .. " val=" .. safe_text(vt) .. " commit=" .. tostring(ok_commit) .. " decide=" .. tostring(ok_decide))
+                    if ok_set then call_ok = true end
+                end
+            end
             local item_v = safe_get(entry.widget, "Item")
             if type(item_v) == "number" then
                 local vm = safe_get(bridge.active_ui_widget, "ViewModel")
