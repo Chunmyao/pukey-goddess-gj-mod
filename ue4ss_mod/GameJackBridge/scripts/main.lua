@@ -930,11 +930,11 @@ local function build_snapshot()
         local top_w_m, top_kind_m, nav_btns_m = detect_top_ui()
         local ui_m = json.null
         local mode_m = "dialogue"
-        if top_kind_m == "hand_choice" and is_valid(top_w_m) then
+        if (top_kind_m == "hand_choice" or top_kind_m == "choice_list") and is_valid(top_w_m) then
             bridge.active_ui_widget = top_w_m
             bridge.active_ui_kind = top_kind_m
             bridge.active_nav_buttons = nav_btns_m
-            mode_m = "hand_choice"
+            mode_m = top_kind_m
             local btns_m = json.array()
             for i, b in ipairs(nav_btns_m) do
                 btns_m[i] = json.object({
@@ -944,7 +944,7 @@ local function build_snapshot()
                 })
             end
             ui_m = json.object({
-                kind = "hand_choice",
+                kind = top_kind_m,
                 text = extract_widget_text(top_w_m),
                 buttons = btns_m,
             })
@@ -2504,6 +2504,18 @@ local function execute_command(cmd)
                     return
                 end
             end
+        end
+        do
+            local pd = safe_get(target, "InteractPointData")
+            local fields = {}
+            if pd ~= nil then
+                for _, fn in ipairs({"ChoiceRejectText","ChoiceAcceptText","bIsOneTime","IsOneTime","InteractCount","MaxInteractCount","bConsumed","SoulId","AssignedSoul","RewardId","ItemId","KeyItemId"}) do
+                    local v = safe_get(pd, fn)
+                    if v ~= nil then fields[#fields + 1] = fn .. "=" .. tostring(v) end
+                end
+            end
+            log("search_interact guard pid=" .. pid .. " interacted=" .. tostring(safe_get(target, "bIsInteracted"))
+                .. " pdata=" .. table.concat(fields, ","))
         end
         local can_input, ok_input = safe_call(target, "CanAcceptInteractInput")
         local can_i, ok_ci = safe_call(target, "CanInteract")
