@@ -1,5 +1,5 @@
 -- GameJackBridge: Original RE-UE4SS Lua bridge for PUKEY GODDESS SHOT TRICK (UE 5.8).
--- Uses atomic file IPC under <mod_root>/ipc/ so an external Python GameJack v0.2 server
+-- Uses atomic file IPC under <mod_root>/ipc/ so an external Python GameJack v1.0 server
 -- can expose standard WebSocket / MCP interfaces without touching the game binary.
 
 local function normalize_dir(path)
@@ -18,6 +18,7 @@ local IPC_DIR = MOD_ROOT .. "ipc/"
 local STATE_TMP = IPC_DIR .. "state.tmp"
 local STATE_PATH = IPC_DIR .. "state.json"
 local CMD_PATH = IPC_DIR .. "cmd.json"
+local CLAIMED_PATH = IPC_DIR .. "cmd.claimed"
 local ACK_TMP = IPC_DIR .. "ack.tmp"
 local ACK_PATH = IPC_DIR .. "ack.json"
 local OMNI_FLAG_PATH = IPC_DIR .. "enable_omniscient"
@@ -44,7 +45,8 @@ end
 
 -- Internal state tracked strictly from live UE5 objects & hooks.
 local bridge = {
-    seq = 0,
+    state_seq = 0,
+    initial_seq = 0,
     is_shuffled = false,
     opened_after_shuffle = {}, -- set of glass full_name explicitly re-opened via OpenToPlayer after Shuffle
     pre_shuffle_drinks = nil, -- sorted array of {id, name, alcohol} captured before shuffle
@@ -185,22 +187,29 @@ local function write_atomic_json(tmp_path, dst_path, tbl)
     if not f then
         return false, err
     end
-    f:write(encoded)
-    f:close()
-    local ok_mv = os.rename(tmp_path, dst_path)
-    if not ok_mv then
-        -- On Windows, C rename() fails if destination already exists.
-        pcall(os.remove, dst_path)
-        ok_mv = os.rename(tmp_path, dst_path)
+    local written, write_err = f:write(encoded)
+    local closed, close_err = f:close()
+    if not written or not closed then
+        os.remove(tmp_path)
+        return false, write_err or close_err
     end
+    local ok_mv, mv_err = os.rename(tmp_path, dst_path)
+    if ok_mv then return true end
+
+    -- Windows CRT rename cannot replace an existing file. Keep a complete
+    -- fallback for readers during the swap. Never truncate the live JSON.
+    local previous = dst_path .. ".previous"
+    if not file_exists(dst_path) then return false, mv_err end
+    os.remove(previous)
+    local saved, save_err = os.rename(dst_path, previous)
+    if not saved then return false, save_err end
+    ok_mv, mv_err = os.rename(tmp_path, dst_path)
     if not ok_mv then
-        local f2, err2 = io.open(dst_path, "wb")
-        if not f2 then return false, err2 end
-        f2:write(encoded)
-        f2:close()
-        pcall(os.remove, tmp_path)
+        os.rename(previous, dst_path)
+        return false, mv_err
     end
-    return true, nil
+    os.remove(previous)
+    return true
 end
 
 local function read_file_all(path)
@@ -768,8 +777,6 @@ local function read_drinker_status(drinker)
 end
 
 local function build_snapshot()
-    bridge.seq = bridge.seq + 1
-
     local main_sub   = find_subsystem("BCS_MainGameSubsystem")
     local prog_sub   = find_subsystem("BCS_PlayerProgressSubsystem")
     local dlg_sub    = find_subsystem("BCS_DialogueSubsystem")
@@ -1161,7 +1168,12 @@ local function build_snapshot()
 
             local interacted = safe_get(obj, "bIsInteracted") == true
             local can_res, ok_can = safe_call(obj, "CanAcceptInteractInput")
-            local can_interact = (ok_can and type(can_res) == "boolean") and can_res or (not interacted)
+            local can_interact
+            if ok_can and type(can_res) == "boolean" then
+                can_interact = can_res
+            else
+                can_interact = not interacted
+            end
             local inside_fam_room = safe_get(obj, "bInsideFamRoom") == true
             local focused = safe_get(obj, "bIsFocused") == true
 
@@ -1426,7 +1438,7 @@ local function build_snapshot()
     end
 
     return json.object({
-        seq = bridge.seq,
+        state_seq = bridge.state_seq + 1,
         mode = mode,
         active_seat = "player_1",
         in_main_game = main_active,
@@ -1488,18 +1500,44 @@ local function build_snapshot()
     })
 end
 
-local function write_ack(cmd_id, ok, err_code, detail)
-    write_atomic_json(ACK_TMP, ACK_PATH, json.object({
+local function publish_snapshot()
+    local snap = build_snapshot()
+    local ok, err = write_atomic_json(STATE_TMP, STATE_PATH, snap)
+    if not ok then return nil, err end
+    bridge.state_seq = snap.state_seq
+    return snap.state_seq
+end
+
+local function write_ack(cmd_id, ok, err_code, detail, state_seq)
+    local written, err = write_atomic_json(ACK_TMP, ACK_PATH, json.object({
         cmd_id = cmd_id,
         ok = ok == true,
+        state_seq = state_seq,
         error = err_code or json.null,
         detail = detail or "",
     }))
+    if not written then log("Failed writing ack.json: " .. tostring(err)) end
+end
+
+local function same_menu(expected, current)
+    if type(expected) ~= "table" or not current or current == json.null then return false end
+    if expected.kind ~= current.kind or expected.text ~= current.text
+       or expected.class_name ~= current.class_name then return false end
+    local buttons = expected.buttons
+    if type(buttons) ~= "table" or #buttons ~= #current.buttons then return false end
+    for i, before in ipairs(buttons) do
+        local now = current.buttons[i]
+        if before.index ~= now.index or before.label ~= now.label or before.class_name ~= now.class_name
+           or before.enabled ~= now.enabled or before.destructive ~= now.destructive then
+            return false
+        end
+    end
+    return true
 end
 
 local function execute_command(cmd)
     local cmd_id = cmd.cmd_id or ""
-    if cmd_id ~= "" and cmd_id == bridge.last_cmd_id then
+    if cmd_id == "" or cmd_id == bridge.last_cmd_id then
         return
     end
     bridge.last_cmd_id = cmd_id
@@ -1508,6 +1546,22 @@ local function execute_command(cmd)
     local params = type(cmd.params) == "table" and cmd.params or {}
     local ok, err_msg = false, ""
 
+    -- A file surviving a crash or timeout must not be replayed in a new game.
+    if type(cmd.expected_state_seq) ~= "number" or cmd.expected_state_seq <= bridge.initial_seq
+       or cmd.expected_state_seq > bridge.state_seq
+       or type(cmd.expires_at) ~= "number" or os.time() >= cmd.expires_at then
+        write_ack(cmd_id, false, "stale_frame", "Expired command or previous game session")
+        return
+    end
+    -- Check the live widget tree on the game thread, even if the widget
+    -- cached by the previous tick is still valid.
+    local current = build_snapshot()
+    if os.time() >= cmd.expires_at or cmd.expected_mode ~= current.mode
+       or ((action == "click_nav" or cmd.expected_ui) and not same_menu(cmd.expected_ui, current.ui)) then
+        write_ack(cmd_id, false, "stale_frame", "Game mode or menu changed")
+        return
+    end
+
     if action == "click_nav" then
         local idx = tonumber(params.button_index)
         if not idx then
@@ -1515,11 +1569,6 @@ local function execute_command(cmd)
             return
         end
         local entry = bridge.active_nav_buttons[math.floor(idx) + 1]
-        if not entry or not is_valid(entry.widget) then
-            -- Refresh UI buttons once before failing.
-            build_snapshot()
-            entry = bridge.active_nav_buttons[math.floor(idx) + 1]
-        end
         if not entry or not is_valid(entry.widget) then
             write_ack(cmd_id, false, "illegal_action", "button_index not available: " .. tostring(idx))
             return
@@ -2178,8 +2227,9 @@ local function execute_command(cmd)
             write_ack(cmd_id, false, "illegal_action", "InteractObject not found for point_id=" .. tostring(pid))
             return
         end
+        local can_input, ok_input = safe_call(target, "CanAcceptInteractInput")
         local can_i, ok_ci = safe_call(target, "CanInteract")
-        if ok_ci and can_i == false then
+        if (ok_input and can_input == false) or (ok_ci and can_i == false) then
             write_ack(cmd_id, false, "illegal_action", "spot not currently interactable for point_id=" .. tostring(pid))
             return
         end
@@ -2274,12 +2324,14 @@ local function execute_command(cmd)
     end
 
     if ok then
-        write_ack(cmd_id, true, nil, "")
-        -- Push an immediate refreshed snapshot after action execution.
-        local ok_s, snap = pcall(build_snapshot)
-        if ok_s and snap then
-            write_atomic_json(STATE_TMP, STATE_PATH, snap)
+        -- An acknowledgement cannot refer to a state that failed to publish.
+        local state_seq, err = publish_snapshot()
+        if not state_seq then
+            write_ack(cmd_id, false, "illegal_action", "State publish failed: " .. tostring(err))
+            return
         end
+        write_ack(cmd_id, true, nil, "", state_seq)
+        return true
     else
         write_ack(cmd_id, false, "illegal_action", err_msg)
     end
@@ -2345,14 +2397,20 @@ local function install_hooks()
 end
 
 local function poll_tick()
-    -- Handle pending command first (if any).
-    local raw_cmd = read_file_all(CMD_PATH)
+    -- Claim a command before reading it. A timeout and subsequent send from
+    -- Python must never make us remove a different command at CMD_PATH.
+    local raw_cmd
+    if os.rename(CMD_PATH, CLAIMED_PATH) then
+        raw_cmd = read_file_all(CLAIMED_PATH)
+        os.remove(CLAIMED_PATH)
+    end
     if raw_cmd and raw_cmd ~= "" then
-        pcall(os.remove, CMD_PATH)
         local cmd, dec_err = json.decode(raw_cmd)
         if cmd and type(cmd) == "table" then
             local ok_exec, exec_err = pcall(execute_command, cmd)
-            if not ok_exec then
+            if ok_exec and exec_err == true then
+                return -- execute_command already published the post-action snapshot.
+            elseif not ok_exec then
                 log("Command execution error: " .. tostring(exec_err))
                 write_ack(cmd.cmd_id or "", false, "illegal_action", tostring(exec_err))
             end
@@ -2362,21 +2420,22 @@ local function poll_tick()
     end
 
     -- Write fresh snapshot.
-    local ok_s, snap = pcall(build_snapshot)
-    if ok_s and snap then
-        local ok_w, err_w = write_atomic_json(STATE_TMP, STATE_PATH, snap)
-        if not ok_w and bridge.last_state_write_ok then
-            bridge.last_state_write_ok = false
-            log("Failed writing state.json: " .. tostring(err_w))
-        elseif ok_w then
-            bridge.last_state_write_ok = true
-        end
-    elseif not ok_s then
-        log("Snapshot error: " .. tostring(snap))
+    local ok_s, state_seq, err = pcall(publish_snapshot)
+    if ok_s and state_seq then
+        bridge.last_state_write_ok = true
+    elseif bridge.last_state_write_ok then
+        bridge.last_state_write_ok = false
+        log("Failed writing state.json: " .. tostring(err or state_seq))
     end
 end
 
 local function start_bridge()
+    os.remove(CLAIMED_PATH)
+    local previous = json.decode(read_file_all(STATE_PATH) or read_file_all(STATE_PATH .. ".previous"))
+    if type(previous) == "table" and type(previous.state_seq) == "number" then
+        bridge.state_seq = previous.state_seq
+    end
+    bridge.initial_seq = bridge.state_seq
     install_hooks()
     log("GameJackBridge loaded. IPC dir: " .. IPC_DIR)
     if LoopAsync ~= nil and ExecuteInGameThread ~= nil then

@@ -1,26 +1,9 @@
-"""Pure-semantic read-only Spectator & Human Directive Web UI for PUKEY GODDESS SHOT TRICK.
+"""Local GameJack 1.0 dashboard for PUKEY GODDESS SHOT TRICK.
 
-Connects to `pukey_gj_server.py` (default ws://127.0.0.1:8767) as a GameJack v0.4 spectator
-and provides the HTTP sideband endpoints used by `gamejack-protocol/mcp_http_gateway.py`,
-plus built-in multi-provider AI driver controls and UE4SS Mod management:
-- GET  /                    Dashboard HTML (AI perspective vs Omniscient god view, replay timeline, AI modal)
-- GET  /events              Server-Sent Events stream (hello/status/state/thought/directive/pause/view_mode)
-- GET  /directives?after=N  Human directives & pause flag polled by mcp_http_gateway.py
-- POST /directive           Add one-shot or persistent human directive (or {"clear": true})
-- POST /pause               Toggle human pause gate ({"paused": bool})
-- POST /thought             Receive AI thought/action telemetry from mcp_http_gateway.py or built-in driver
-- POST /view                Switch spectator view between "public" and "omniscient"
-- GET  /config              Metadata endpoint (mcp_url, token_file, recording)
-- GET  /mcp-config          Loopback-only live MCP connection status & copyable config values
-- GET  /replay-data         In-memory semantic_frame + thought timeline for live replay scrubber
-- GET  /export-replay       Download collected semantic_frame + thought history as JSON replay
-- GET  /ai/status           Loopback-only built-in AI driver status & provider presets
-- POST /ai/start            Loopback-only start built-in AI driver (API key kept in memory only)
-- POST /ai/stop             Loopback-only stop built-in AI driver
-- GET  /mod/status          Loopback-only Steam/UE4SS/GameJackBridge mod status
-- POST /mod/install         Loopback-only install/update GameJackBridge mod
-- POST /mod/uninstall       Loopback-only uninstall GameJackBridge mod
-- POST /mod/launch          Loopback-only launch PUKEY GODDESS SHOT TRICK
+The SDK owns the protocol server and read-only spectator connection. The
+separate dashboard port serves a loopback-only UI and authenticated controls.
+The dashboard credential is independent of the player, spectator and debug
+credentials. Browser replay archives are local recordings, not GET /replay.
 """
 
 from __future__ import annotations
@@ -33,28 +16,27 @@ import json
 import os
 import queue
 import secrets
+import socket
 import sys
 import threading
 import time
 import urllib.parse
-import urllib.request
 import webbrowser
-from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-import websockets
+from gamejack.client import GameJackClient
+from gamejack.protocol import ALLOWED_THOUGHT_EXPOSURE
 
 import builtin_ai_driver
 import mod_manager
-
-BASE_DIR = Path(sys.executable).resolve().parent if mod_manager.is_frozen() else Path(__file__).resolve().parent
 
 HTML_PAGE = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<meta name="gj-web-token" content="__DASHBOARD_BEARER__" />
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>酒鬼女神的酒诡 — GameJack 旁观与人类指挥台</title>
 <style>
@@ -307,7 +289,7 @@ HTML_PAGE = r"""<!doctype html>
   }
   .feed { flex: 1; overflow: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; min-height: 0; }
   .feed:empty::before {
-    content: "等待 AI 思考与操作流…";
+    content: "等待 AI 操作…";
     display: block; text-align: center; color: #4f5f7a; font-size: 12px;
     padding: 36px 12px; font-family: var(--mono);
   }
@@ -450,15 +432,16 @@ HTML_PAGE = r"""<!doctype html>
     <div class="logo">酒</div>
     <div>
       <h1>酒鬼女神的酒诡 — GameJack 旁观与人类指挥台</h1>
-      <small>UE5 纯语义实时观战（Information Parity · 零图像）</small>
+      <small>GameJack 1.0 · 仅传递游戏数据，无画面上传</small>
     </div>
   </div>
   <span class="badge" id="connBadge">连接中…</span>
-  <span class="badge ok" id="pauseBadge">AI 运行中</span>
+  <span class="badge" id="pauseBadge">AI 未接入</span>
   <button class="btn primary" id="btnConnectAi" onclick="openAiModal()">接入 AI</button>
   <div class="btn-group">
     <span class="grp-lbl">视角</span>
-    <button class="btn active" id="tabPublic" onclick="switchView('public')">AI 视角</button>
+    <button class="btn active" id="tabPublic" onclick="switchView('public')">公开观战</button>
+    <button class="btn" id="tabSeat" onclick="switchView('seat')">玩家视角</button>
     <button class="btn" id="tabGod" onclick="switchView('omniscient')">上帝视角</button>
   </div>
   <div class="btn-group">
@@ -470,9 +453,14 @@ HTML_PAGE = r"""<!doctype html>
     <button class="btn" id="btnReplayToggle" onclick="toggleReplayMode()">时间轴</button>
     <button class="btn" onclick="document.getElementById('replayFileInput').click()">导入</button>
     <input type="file" id="replayFileInput" accept=".json,.jsonl" style="display:none" onchange="importReplayFile(this)">
-    <button class="btn" onclick="location.href='/export-replay'">导出</button>
+    <button class="btn" onclick="exportReplay()">导出</button>
   </div>
 </header>
+<div id="mockNotice" hidden style="padding:8px 16px;background:var(--panel-2);color:var(--warn)">
+  <span id="mockText">模拟酒桌仅用于接入与流程演示，不代表实机完整胜负结算</span>
+  <button class="btn" id="resetRoom" onclick="resetMock()">重置模拟酒桌</button>
+  <span id="resetHint" role="status"></span>
+</div>
 
 <main>
   <section class="card">
@@ -485,7 +473,7 @@ HTML_PAGE = r"""<!doctype html>
         <span class="kv"><span class="k">模式</span><span class="v" id="stMode">-</span></span>
         <span class="kv"><span class="k">回合</span><span class="v" id="stTurn">-</span></span>
         <span class="kv"><span class="k">金币</span><span class="v" id="stGold">-</span></span>
-        <span class="kv"><span class="k">视角</span><span class="v" id="stView">AI 视角</span></span>
+        <span class="kv"><span class="k">视角</span><span class="v" id="stView">公开观战</span></span>
         <span class="badge info" id="stFlag" style="display:none;margin-left:auto"></span>
       </div>
 
@@ -497,7 +485,7 @@ HTML_PAGE = r"""<!doctype html>
           </div>
 
           <div class="pane ai-pane" id="aiPane">
-            <div class="pane-label"><span>AI 纯语义视角</span><span id="aiPaneMeta">Information Parity</span></div>
+            <div class="pane-label"><span>观战数据</span><span id="aiPaneMeta">Information Parity</span></div>
             <div class="semantic-scroll">
               <div class="summary-bar" id="summaryText">等待连接游戏服务…（点击右上角「接入 AI」可启动游戏、管理 Mod 或直连模型）</div>
 
@@ -547,7 +535,7 @@ HTML_PAGE = r"""<!doctype html>
 
         <div class="json-drawer" id="rawJsonDrawer">
           <div class="json-drawer-hd">
-            <span>semantic_frame JSON</span>
+            <span>GameJack 1.0 frame JSON</span>
             <button class="btn" onclick="copyRawJson()" id="btnCopyJson">复制</button>
             <button class="btn" onclick="toggleRawJson(false)">关闭</button>
           </div>
@@ -584,12 +572,12 @@ HTML_PAGE = r"""<!doctype html>
 
   <section class="card">
     <div class="card-hd">
-      <span>AI 思考流 &amp; 人类指挥</span>
+      <span>AI 操作与指挥 · <span id="thoughtBadge">等待连接</span></span>
       <span class="sub" id="dirMeta">持久指令 0 条</span>
     </div>
     <div class="ctrl-box">
       <div class="ctrl-row">
-        <button class="btn danger" id="btnPause" onclick="togglePause()">暂停 AI</button>
+        <button class="btn danger" id="btnPause" disabled onclick="togglePause()">暂停 AI</button>
         <button class="btn" onclick="clearDirectives()">清空指令</button>
       </div>
       <div class="ctrl-row">
@@ -612,8 +600,6 @@ HTML_PAGE = r"""<!doctype html>
     <div class="modal-bd">
       <div class="modal-status">
         <span class="badge" id="aiGameStatus">游戏 WS 检测中…</span>
-        <span class="badge" id="aiGwStatus">MCP 网关检测中…</span>
-        <span class="badge info" id="aiTokStatus">Token 读取中…</span>
         <span class="badge" id="aiModStatus">Mod 检测中…</span>
       </div>
       <div class="modal-row" style="justify-content:flex-end">
@@ -624,7 +610,6 @@ HTML_PAGE = r"""<!doctype html>
       </div>
       <div class="modal-tabs">
         <button class="tab active" id="tabDirect" onclick="selectAiTab('direct')">API Key 直玩</button>
-        <button class="tab" id="tabHttp" onclick="selectAiTab('http')">HTTP JSON</button>
         <button class="tab" id="tabCodex" onclick="selectAiTab('codex')">Codex TOML</button>
         <button class="tab" id="tabStdio" onclick="selectAiTab('stdio')">stdio JSON</button>
         <button class="tab" id="tabPrompt" onclick="selectAiTab('prompt')">Prompt</button>
@@ -682,6 +667,17 @@ HTML_PAGE = r"""<!doctype html>
             <button class="btn" id="btnToggleApiKey" onclick="toggleAiApiKey()">显示</button>
           </div>
         </div>
+        <div class="modal-field">
+          <label for="srvThoughts">AI 思考与意图（入座前设置）</label>
+          <div class="modal-row">
+            <select id="srvThoughts" disabled onchange="saveThoughtPolicy()">
+              <option value="off">关闭（默认）</option>
+              <option value="restricted" id="restrictedThoughts">仅授权观众</option>
+              <option value="public">所有观众可见（含未认证观众）</option>
+            </select>
+          </div>
+          <small id="thoughtHint" role="status">正在读取展示设置…</small>
+        </div>
         <details id="aiAdvDetails" style="border:1px solid var(--border);border-radius:8px;padding:8px 10px;background:rgba(15,23,42,.35)">
           <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--muted);user-select:none">高级设置（协议容错 / 高危保护 / AI 性格与观战节奏）</summary>
           <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px">
@@ -732,6 +728,10 @@ HTML_PAGE = r"""<!doctype html>
               </div>
             </div>
             <div class="modal-field">
+              <label for="aiMaxFailures">连续失败后自动暂停（严格模式首次出错即停）</label>
+              <input type="number" id="aiMaxFailures" min="1" max="100" value="5">
+            </div>
+            <div class="modal-field">
               <label for="aiSystemPrompt">自定义系统提示词（留空则沿用上方性格预设）</label>
               <textarea id="aiSystemPrompt" rows="2" placeholder="可选：自定义 AI 性格、解说口吻或策略偏好…" style="width:100%;resize:vertical;background:#090d16;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-size:12px;font-family:inherit"></textarea>
             </div>
@@ -739,7 +739,7 @@ HTML_PAGE = r"""<!doctype html>
           </div>
         </details>
         <div class="modal-ft">
-          <span>直连游戏 WebSocket，右侧实时显示思考流/Token，支持网页暂停与人类指令。</span>
+          <span>右侧显示动作和用量。开启思考展示后，观众还可查看 AI 提供的简短说明。</span>
           <div style="display:flex;gap:6px;flex-shrink:0">
             <button class="btn danger" id="btnStopBuiltinAi" onclick="stopBuiltinAi()" style="display:none">停止 AI</button>
             <button class="btn primary" id="btnStartBuiltinAi" onclick="startBuiltinAi()">启动内置 AI</button>
@@ -748,21 +748,7 @@ HTML_PAGE = r"""<!doctype html>
       </div>
 
       <div class="mcp-pane" id="mcpAiPane">
-        <div class="modal-field">
-          <label for="aiMcpUrl">MCP HTTP 端点（远程访问可填 Funnel / 反代域名，自动保存）</label>
-          <div class="modal-row">
-            <input type="text" id="aiMcpUrl" placeholder="http://127.0.0.1:8781/mcp" oninput="onAiMcpUrlInput()">
-            <button class="btn" onclick="resetAiMcpUrl()">恢复默认</button>
-          </div>
-        </div>
-        <div class="modal-field">
-          <label for="aiTokenVal">Bearer Token（仅本机回环可读，请勿公开分享）</label>
-          <div class="modal-row">
-            <input type="text" id="aiTokenVal" readonly value="">
-            <button class="btn" id="btnToggleToken" onclick="toggleAiToken()">显示</button>
-            <button class="btn" id="btnCopyToken" onclick="copyAiToken()">复制 Token</button>
-          </div>
-        </div>
+        <p>外部客户端通过 GameJack 1.0 SDK 的 stdio 工具接入。请先停止内置 AI，避免占用同一席位。网页指令与暂停仅控制内置 AI。</p>
         <div class="modal-code">
           <pre id="aiConfigCode"></pre>
         </div>
@@ -776,6 +762,15 @@ HTML_PAGE = r"""<!doctype html>
 </div>
 
 <script>
+const webToken = document.querySelector('meta[name="gj-web-token"]').content;
+async function webFetch(url, options = {}) {
+  const dest = new URL(url, location.href);
+  if (dest.origin !== location.origin) throw new Error('只允许访问本机控制台');
+  const headers = new Headers(options.headers);
+  headers.set('Authorization', 'Bearer ' + webToken);
+  return fetch(dest, {...options, headers, redirect: 'error', credentials: 'omit', mode: 'same-origin'});
+}
+
 let isPaused = false;
 let currentView = 'public';
 let persistCount = 0;
@@ -848,6 +843,7 @@ function formatExecution(act, params) {
     dialogue_next: '推进对话',
     board_accept: '锁定当前酒组合',
     board_reroll: '重随酒组合',
+    pick_cup: '选杯 ' + ({left:'左',mid:'中',right:'右'}[p.cup] || p.cup || ''),
     select_glass: p.slot ? `选杯：${p.slot}` : '选杯',
     use_trick: p.index != null ? `使用酒诡卡 #${p.index}` : '使用酒诡卡',
     cancel_trick: '取消酒诡目标选择',
@@ -894,43 +890,59 @@ function addFeed(cls, meta, body, intent = '', execText = '', sameIntent = false
 }
 
 async function switchView(mode) {
-  await fetch('/view', {
+  await webFetch('/view', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({view: mode})
   });
 }
 
+const viewNames = {public:'公开观战', seat:'玩家视角', omniscient:'上帝视角'};
+
 function renderViewTabs(mode) {
   currentView = mode;
-  document.getElementById('tabPublic').classList.toggle('active', mode !== 'omniscient');
+  document.getElementById('tabPublic').classList.toggle('active', mode === 'public');
+  document.getElementById('tabSeat').classList.toggle('active', mode === 'seat');
   document.getElementById('tabGod').classList.toggle('god-active', mode === 'omniscient');
-  document.getElementById('stView').textContent = mode === 'omniscient' ? '上帝视角' : 'AI 视角';
+  document.getElementById('stView').textContent = viewNames[mode] || '公开观战';
 }
 
 async function togglePause() {
-  await fetch('/pause', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
+  const res = await webFetch('/pause', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({paused: !isPaused})
   });
+  const data = await res.json();
+  if (data.status) renderDriverStatus(data.status);
 }
 
-function renderPause(p) {
-  isPaused = !!p;
-  const badge = document.getElementById('pauseBadge');
-  const btn = document.getElementById('btnPause');
-  if (isPaused) {
-    badge.textContent = '已暂停 AI';
-    badge.className = 'badge warn';
-    btn.textContent = '继续 AI';
-    btn.className = 'btn resume';
-  } else {
-    badge.textContent = 'AI 运行中';
-    badge.className = 'badge ok';
-    btn.textContent = '暂停 AI';
-    btn.className = 'btn danger';
+async function resetMock() {
+  const btn = document.getElementById('resetRoom');
+  const hint = document.getElementById('resetHint');
+  btn.disabled = true;
+  hint.textContent = '重置中…';
+  try {
+    const res = await webFetch('/mock/reset', {method:'POST', body:'{}'});
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || '重置失败');
+    hint.textContent = '已重置，等待玩家入座。';
+    renderDriverStatus(data.status);
+  } catch (err) {
+    hint.textContent = String(err);
+  } finally {
+    btn.disabled = false;
   }
+}
+
+async function exportReplay() {
+  const res = await webFetch('/export-replay');
+  if (!res.ok) return addFeed('directive', '导出失败', String(res.status));
+  const obj = URL.createObjectURL(await res.blob());
+  const link = document.createElement('a');
+  link.href = obj;
+  link.download = 'pukey_gj_replay.json';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(obj), 1000);
 }
 
 async function sendDirective() {
@@ -938,7 +950,7 @@ async function sendDirective() {
   const text = inp.value.trim();
   if (!text) return;
   const persistent = document.getElementById('dirPersist').checked;
-  const res = await fetch('/directive', {
+  const res = await webFetch('/directive', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({text, persistent})
@@ -947,7 +959,7 @@ async function sendDirective() {
 }
 
 async function clearDirectives() {
-  await fetch('/directive', {
+  await webFetch('/directive', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({clear: true})
@@ -959,14 +971,14 @@ async function clearDirectives() {
 
 function renderFrame(f) {
   lastRenderedFrame = f;
-  const w = f.world || {};
-  const sp = (f.self || {}).public || {};
-  const spr = (f.self || {}).private || {};
-  const opp = (w.opponents || [])[0] || {};
-  const mode = w.mode || '-';
-  const viewLabel = f.spectator_view === 'omniscient' ? '上帝视角' : 'AI 视角';
+  const w = f.state || {};
+  const sp = w.player || f.self?.public || {};
+  const spr = w.players?.player_1?.private || f.self?.private || {};
+  const opp = w.bartender || w.opponents?.[0] || {};
+  const mode = w.mode || f.phase || 'playing';
+  const viewLabel = viewNames[f.view] || viewNames.public;
 
-  document.getElementById('frameMeta').textContent = `frame ${f.frame_id ?? '-'} · mode ${mode} · ${viewLabel}`;
+  document.getElementById('frameMeta').textContent = 'seq ' + (f.seq ?? '-') + ' · ' + mode + ' · ' + viewLabel;
   document.getElementById('stMode').textContent = mode;
   document.getElementById('stTurn').textContent = w.turn != null ? `T${w.turn}` : '-';
   document.getElementById('stGold').textContent = w.coins != null ? `${w.coins}` : (sp.gold != null ? `${sp.gold}` : '-');
@@ -977,6 +989,7 @@ function renderFrame(f) {
   if (w.dialogue && w.dialogue.visible) flags.push('对话中');
   if (mode === 'trick_target') flags.push('酒诡选目标');
   if (mode === 'search_mode') flags.push('3D 探索');
+  if (f.phase === 'finished') flags.push('本局已结束');
   if (sp.busted) flags.push('人类醉倒');
   if (opp.busted) flags.push('恶魔醉倒');
   if (flags.length) {
@@ -986,7 +999,7 @@ function renderFrame(f) {
     flagEl.style.display = 'none';
   }
 
-  document.getElementById('summaryText').textContent = f.summary_text || '';
+  document.getElementById('summaryText').textContent = w.summary || (mode === 'waiting' ? '等待玩家入座。可点击「接入 AI」启动内置玩家。' : mode);
   const rawDrawer = document.getElementById('rawJsonDrawer');
   if (rawDrawer && rawDrawer.classList.contains('open')) {
     document.getElementById('rawJson').textContent = JSON.stringify(f, null, 2);
@@ -994,7 +1007,10 @@ function renderFrame(f) {
 
   const hasStats = (sp.alcohol_max || 0) > 0 || (opp.alcohol_max || 0) > 0;
   document.getElementById('barsArea').style.display = hasStats ? 'grid' : 'none';
-  if (hasStats) {
+  if (!hasStats) {
+    document.getElementById('pAlc').textContent = document.getElementById('bAlc').textContent = '-';
+    document.getElementById('pBar').style.width = document.getElementById('bBar').style.width = '0%';
+  } else {
     const pm = sp.alcohol_max || 1, pa = sp.alcohol || 0;
     const bm = opp.alcohol_max || 1, ba = opp.alcohol || 0;
     document.getElementById('pAlc').textContent = `${pa} / ${pm}${sp.busted ? ' (醉倒!)' : ''}`;
@@ -1004,7 +1020,7 @@ function renderFrame(f) {
   }
 
   const glasses = Array.isArray(w.glasses) ? w.glasses : [];
-  const godGlasses = (f.god_view && Array.isArray(f.god_view.glasses)) ? f.god_view.glasses : [];
+  const godGlasses = w.revealed?.glasses || [];
   const godBySlot = Object.fromEntries(godGlasses.map(g => [g.slot, g]));
   document.getElementById('glassesArea').style.display = glasses.length ? 'block' : 'none';
   document.getElementById('glassesGrid').innerHTML = glasses.map(g => {
@@ -1036,12 +1052,15 @@ function renderFrame(f) {
   const dlg = w.dialogue || {};
   const hasDlg = dlg.visible && dlg.text;
   document.getElementById('dialogueArea').style.display = hasDlg ? 'block' : 'none';
-  if (hasDlg) document.getElementById('dialogueText').textContent = dlg.text;
+  document.getElementById('dialogueText').textContent = hasDlg ? dlg.text : '';
 
   const ui = w.ui;
   const btns = (ui && Array.isArray(ui.buttons)) ? ui.buttons : [];
   document.getElementById('uiArea').style.display = ui ? 'block' : 'none';
-  if (ui) {
+  if (!ui) {
+    document.getElementById('uiTitle').textContent = '';
+    document.getElementById('uiButtons').innerHTML = '';
+  } else {
     document.getElementById('uiTitle').textContent = `界面控件 (${ui.kind || ui.class_name || mode})${ui.text ? ' — ' + ui.text : ''}`;
     document.getElementById('uiButtons').innerHTML = btns.length
       ? btns.map(b => {
@@ -1056,8 +1075,11 @@ function renderFrame(f) {
   const spots = Array.isArray(srch.spots) ? srch.spots : [];
   const showSearch = mode === 'search_mode' || (srch.active && spots.length);
   document.getElementById('searchArea').style.display = showSearch ? 'block' : 'none';
-  if (showSearch) {
-    const godSpots = Object.fromEntries(((f.god_view && f.god_view.search_spots) || []).map(x => [x.point_id, x.true_soul_id]));
+  if (!showSearch) {
+    document.getElementById('searchSpots').innerHTML = '';
+    document.getElementById('searchTitle').textContent = '';
+  } else {
+    const godSpots = Object.fromEntries((w.revealed?.search_spots || []).map(x => [x.point_id, x.true_soul_id]));
     document.getElementById('searchTitle').textContent = `3D 酒吧探索地点（剩余调查 ${srch.remaining_searches ?? '-'}/${srch.max_searches ?? '-'}）`;
     document.getElementById('searchSpots').innerHTML = spots.map(s => {
       const soul = godSpots[s.point_id];
@@ -1065,9 +1087,9 @@ function renderFrame(f) {
     }).join('');
   }
 
-  const acts = Array.isArray(f.available_actions) ? f.available_actions : [];
+  const acts = Array.isArray(f.actions) ? f.actions : [];
   document.getElementById('actionsList').innerHTML = acts.length
-    ? acts.map(a => `<span class="chip action">${esc(a.action)}: ${esc(a.label || '')}</span>`).join('')
+    ? acts.map(a => `<span class="chip action">${esc(a.name)}: ${esc(a.label || '')}</span>`).join('')
     : '<span class="chip dim">（只读旁观帧不含玩家动作列表）</span>';
 
   const evs = Array.isArray(f.events) ? f.events : [];
@@ -1127,7 +1149,7 @@ function toggleReplayPlay() {
     stopReplayTimer();
     return;
   }
-  if (replayIdx >= replayFrames.length - 1) replayIdx = 0;
+  if (replayIdx >= replayFrames.length - 1) seekReplay(0);
   const speed = Number(document.getElementById('replaySpeed').value || 1);
   const intervalMs = Math.max(100, Math.round(500 / speed));
   document.getElementById('btnReplayPlay').textContent = '⏸ 暂停';
@@ -1151,8 +1173,8 @@ function findMatchingThought(frameId) {
   let best = null;
   for (const item of replayThoughts) {
     const d = item.data || item;
-    if (!d || d.frame_id == null) continue;
-    if (Number(d.frame_id) <= Number(frameId)) best = d;
+    if (!d || d.seq == null) continue;
+    if (Number(d.seq) <= Number(frameId)) best = d;
   }
   return best;
 }
@@ -1165,18 +1187,20 @@ function seekReplay(idx) {
   slider.value = String(replayIdx);
   const f = replayFrames[replayIdx];
   renderFrame(f);
-  const mode = (f.world && f.world.mode) || '-';
-  document.getElementById('replayInfo').textContent = `${replayIdx + 1} / ${replayFrames.length} · #${f.frame_id ?? '-'} · ${mode}`;
+  const mode = f.state?.mode || f.phase || '-';
+  document.getElementById('replayInfo').textContent = `${replayIdx + 1} / ${replayFrames.length} · #${f.seq ?? '-'} · ${mode}`;
   const noteEl = document.getElementById('replayNote');
-  const matched = findMatchingThought(f.frame_id);
-  if (matched) {
+  const matched = findMatchingThought(f.seq) || {};
+  const speakerNotes = Object.keys({...f.thoughts, ...f.intents}).map(seat =>
+    [seat, f.intents?.[seat], f.thoughts?.[seat]].filter(Boolean).join(' · '));
+  if (Object.keys(matched).length || speakerNotes.length) {
     const ex = formatExecution(matched.action || matched.tool, matched.params);
     const parts = [];
     if (ex) parts.push(`计划：${ex}`);
     if (matched.intent) parts.push(`意图：${matched.intent}`);
     if (matched.outcome && matched.outcome.summary) parts.push(`实际：${matched.outcome.summary}`);
     if (matched.thought) parts.push(`思考：${matched.thought}`);
-    noteEl.textContent = parts.join(' ｜ ') || matched.reason || '';
+    noteEl.textContent = parts.concat(speakerNotes).join(' ｜ ') || matched.reason || '';
     noteEl.style.display = noteEl.textContent ? 'block' : 'none';
   } else {
     noteEl.style.display = 'none';
@@ -1217,47 +1241,55 @@ async function toggleReplayMode() {
     return;
   }
   try {
-    const res = await fetch('/replay-data');
+    const res = await webFetch('/replay-data');
     if (!res.ok) throw new Error('无法拉取回放数据');
     const data = await res.json();
-    enterReplayMode(data.frames || [], data.thoughts || [], false);
+    const {frames, thoughts} = unpackReplay(data.history || []);
+    enterReplayMode(frames, thoughts, false);
   } catch (err) {
     addFeed('directive', '回放失败', String(err));
   }
 }
 
+function unpackReplay(history) {
+  const frames = [], thoughts = [];
+  for (const rec of history) {
+    const ev = rec?.event || rec;
+    if (!ev || typeof ev !== 'object') continue;
+    if (['driver_action','thought','directive'].includes(ev.type)) {
+      thoughts.push(ev);
+      continue;
+    }
+    const frame = ev.type === 'state' ? ev.frame : ev;
+    if (frame?.type === 'frame') frames.push(frame);
+    if (!frame?.type && frame?.state && Number.isInteger(frame.seq)) {
+      frames.push({type:'frame', seq:frame.seq, state:frame.state, actions:[]});
+    }
+    // Accept local v0.4 recordings for display only. No legacy wire messages.
+    if (frame?.type === 'semantic_frame') {
+      frames.push({type:'frame', seq:frame.frame_id, view:frame.spectator_view,
+        state:{...frame.world, summary:frame.summary_text, revealed:frame.god_view},
+        self:frame.self, actions:[], events:frame.events});
+    }
+  }
+  return {frames, thoughts};
+}
+
 function importReplayFile(input) {
-  const file = input.files && input.files[0];
+  const file = input.files?.[0];
   input.value = '';
   if (!file) return;
   const reader = new FileReader();
   reader.onload = () => {
     try {
       const text = String(reader.result || '').trim();
-      let frames = [];
-      let thoughts = [];
-      if (file.name.toLowerCase().endsWith('.jsonl')) {
-        for (const line of text.split(/\r?\n/)) {
-          const s = line.trim();
-          if (!s) continue;
-          const rec = JSON.parse(s);
-          const ev = rec && rec.event ? rec.event : rec;
-          if (!ev || typeof ev !== 'object') continue;
-          if (ev.type === 'state' && ev.frame) frames.push(ev.frame);
-          else if (ev.type === 'thought' || ev.type === 'directive') thoughts.push(ev);
-          else if (ev.type === 'semantic_frame') frames.push(ev);
-        }
-      } else {
-        const data = JSON.parse(text || '{}');
-        frames = Array.isArray(data) ? data : (Array.isArray(data.frames) ? data.frames : []);
-        thoughts = Array.isArray(data.thoughts) ? data.thoughts : [];
-      }
-      if (!frames.length) {
-        addFeed('directive', '导入失败', '回放文件中未找到 frames 数据');
-        return;
-      }
+      const data = file.name.toLowerCase().endsWith('.jsonl')
+        ? text.split(/\r?\n/).filter(s => s.trim()).map(s => JSON.parse(s)) : JSON.parse(text);
+      const {frames, thoughts} = unpackReplay(Array.isArray(data) ? data
+        : data.history || [...(data.frames || []), ...(data.thoughts || [])]);
+      if (!frames.length) throw new Error('回放文件中未找到可显示的画面');
       enterReplayMode(frames, thoughts, true);
-      addFeed('thought', '离线回放', `已导入 ${file.name}（共 ${frames.length} 帧）`);
+      addFeed('thought', '离线回放', '已导入 ' + file.name + '（共 ' + frames.length + ' 帧）');
     } catch (err) {
       addFeed('directive', '导入失败', String(err));
     }
@@ -1266,18 +1298,8 @@ function importReplayFile(input) {
 }
 
 /* ---- AI Connect Modal (Built-in AI + Mod Manager + MCP Config) ---- */
-let aiCfg = {
-  ws_uri: 'ws://127.0.0.1:8767',
-  mcp_url: 'http://127.0.0.1:8781/mcp',
-  token: '',
-  has_token: false,
-  python_exe: 'python',
-  bridge_py: '../gamejack-protocol/mcp_bridge.py',
-  gateway_online: false,
-  game_online: false,
-};
+let aiCfg = {};
 let aiTab = 'direct';
-let aiTokenShown = false;
 let aiPresets = {};
 let aiPersonas = {};
 let aiStatusTimer = null;
@@ -1315,17 +1337,27 @@ function toggleAiApiKey() {
 
 function renderDriverStatus(st) {
   if (!st) return;
+  const label = st.label;
+  const reason = st.last_error || (st.paused ? st.pause_reason : '') || '';
   const badge = document.getElementById('aiDriverBadge');
-  badge.textContent = st.running ? `运行中 · ${st.model || st.provider}` : '未启动';
-  badge.className = 'badge ' + (st.running ? 'ok' : 'warn');
+  const top = document.getElementById('pauseBadge');
+  badge.textContent = label + (st.running ? ' · ' + (st.model || st.provider) : '');
+  top.textContent = 'AI ' + label;
+  top.title = reason;
+  top.className = badge.className = 'badge ' + (label === '运行中' ? 'ok' : 'warn');
+  isPaused = !!(st.running && st.paused);
+  const btn = document.getElementById('btnPause');
+  btn.disabled = !st.running;
+  btn.textContent = isPaused ? '继续 AI' : '暂停 AI';
+  btn.className = isPaused ? 'btn resume' : 'btn danger';
   document.getElementById('aiDriverStats').textContent =
     `轮次 ${st.turns ?? 0} · 输入 ${st.in_tokens ?? 0} tok · 输出 ${st.out_tokens ?? 0} tok`;
   document.getElementById('btnStopBuiltinAi').style.display = st.running ? 'inline-block' : 'none';
   document.getElementById('btnStartBuiltinAi').textContent = st.running ? '重新启动' : '启动内置 AI';
   const errEl = document.getElementById('aiDriverErr');
-  if (st.last_error) {
+  if (reason) {
     errEl.style.display = 'block';
-    errEl.textContent = st.last_error;
+    errEl.textContent = reason;
   } else {
     errEl.style.display = 'none';
   }
@@ -1340,12 +1372,52 @@ function onAiPersonaChange() {
   }
 }
 
+let thoughtPolicy = null;
+function renderThoughtPolicy(data) {
+  thoughtPolicy = data.expose_thoughts ?? null;
+  const labels = {off:'思考关闭', restricted:'思考仅授权可见', public:'思考公开'};
+  const select = document.getElementById('srvThoughts');
+  select.value = thoughtPolicy || 'off';
+  select.disabled = !data.managed || data.strict_isolation;
+  document.getElementById('restrictedThoughts').disabled = !data.can_restrict;
+  document.getElementById('thoughtBadge').textContent = labels[thoughtPolicy] || '外接服务';
+  document.getElementById('thoughtHint').textContent = data.strict_isolation ? '严格隔离已锁定，禁止展示。'
+    : !data.managed ? '展示权限由外接游戏服务管理。'
+    : thoughtPolicy === 'public' ? '所有观众均可查看并录制。请勿在指令中填写敏感信息。'
+    : thoughtPolicy === 'restricted' ? '切换到已授权的玩家或上帝视角查看。'
+    : '关闭时内置 AI 不请求思考与意图。切换展示范围会清空当前时间轴。';
+}
+
+async function saveThoughtPolicy() {
+  const select = document.getElementById('srvThoughts');
+  const mode = select.value;
+  select.value = thoughtPolicy || 'off';
+  if (mode === 'public' && !window.confirm('所有观众都能查看并录制各席位的思考与意图，可能包含私有信息。确认公开？')) return;
+  select.disabled = true;
+  try {
+    const res = await webFetch('/server/thoughts', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({expose_thoughts: mode}),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || '切换失败');
+    renderThoughtPolicy(data);
+  } catch (err) {
+    await refreshServerOptions();
+    document.getElementById('thoughtHint').textContent = err.message;
+  }
+}
+
 async function refreshServerOptions() {
   try {
-    const res = await fetch('/server/options');
+    const res = await webFetch('/server/options');
     if (!res.ok) return;
     const data = await res.json();
     if (data.ok === false) return;
+    renderThoughtPolicy(data);
+    document.getElementById('srvErrRecovery').disabled = !data.managed;
+    document.getElementById('srvDestructiveGuard').disabled = !data.managed;
+    if (!data.managed) document.getElementById('srvOptHint').textContent = '外接服务请在服务端调整选项。';
     if (data.error_recovery) document.getElementById('srvErrRecovery').value = data.error_recovery;
     if (typeof data.destructive_guard === 'boolean') {
       document.getElementById('srvDestructiveGuard').checked = data.destructive_guard;
@@ -1360,7 +1432,7 @@ async function saveServerOptions() {
     destructive_guard: document.getElementById('srvDestructiveGuard').checked,
   };
   try {
-    const res = await fetch('/server/options', {
+    const res = await webFetch('/server/options', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -1378,7 +1450,7 @@ async function saveServerOptions() {
 
 async function refreshDriverStatus() {
   try {
-    const res = await fetch('/ai/status');
+    const res = await webFetch('/ai/status');
     if (!res.ok) return;
     const data = await res.json();
     if (data.presets && typeof data.presets === 'object') {
@@ -1410,9 +1482,10 @@ async function startBuiltinAi() {
     system_prompt: document.getElementById('aiSystemPrompt').value.trim(),
     step_delay: Number(document.getElementById('aiStepDelay').value || 0.15),
     history_turns: Number(document.getElementById('aiHistoryTurns').value || 8),
+    max_failures: Number(document.getElementById('aiMaxFailures').value || 5),
   };
   try {
-    const res = await fetch('/ai/start', {
+    const res = await webFetch('/ai/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -1423,6 +1496,7 @@ async function startBuiltinAi() {
       errEl.textContent = data.error || '启动失败';
       return;
     }
+    document.getElementById('aiApiKey').value = '';
     renderDriverStatus(data.status);
   } catch (err) {
     errEl.style.display = 'block';
@@ -1432,68 +1506,32 @@ async function startBuiltinAi() {
 
 async function stopBuiltinAi() {
   try {
-    const res = await fetch('/ai/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const res = await webFetch('/ai/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
     const data = await res.json();
     if (data.status) renderDriverStatus(data.status);
   } catch {}
 }
 
-function getEffectiveMcpUrl() {
-  const inp = document.getElementById('aiMcpUrl');
-  return (inp && inp.value.trim()) || aiCfg.mcp_url || 'http://127.0.0.1:8781/mcp';
-}
-
-function renderAiTokenField() {
-  document.getElementById('aiTokenVal').value = aiCfg.has_token
-    ? (aiTokenShown ? aiCfg.token : '•'.repeat(Math.min(28, aiCfg.token.length || 16)))
-    : '（未找到 mcp_token.txt，请先启动 start_suite.ps1）';
-  document.getElementById('btnToggleToken').textContent = aiTokenShown ? '隐藏' : '显示';
-}
-
 function renderAiSnippet() {
-  const url = getEffectiveMcpUrl();
-  const tok = aiCfg.has_token ? (aiTokenShown ? aiCfg.token : '<YOUR_MCP_TOKEN>') : '<YOUR_MCP_TOKEN>';
-  const py = aiCfg.python_exe || 'python';
-  const br = aiCfg.bridge_py || '../gamejack-protocol/mcp_bridge.py';
-  let txt = '';
-  if (aiTab === 'http') {
-    txt = JSON.stringify({
-      mcpServers: {
-        gamejack_pukey: {
-          url: url,
-          headers: { Authorization: `Bearer ${tok}` }
-        }
-      }
-    }, null, 2);
-    document.getElementById('aiConfigHint').textContent = aiTokenShown
-      ? '已填入真实 Token，可直接复制到支持 Streamable HTTP 的 MCP 客户端。'
-      : '点右上「显示」可把真实 Token 填入片段，或点击复制时自动使用真实 Token。';
-  } else if (aiTab === 'codex') {
+  const command = aiCfg.command || 'gj';
+  const args = aiCfg.args || ['mcp'];
+  const hint = document.getElementById('aiConfigHint');
+  let txt;
+  if (aiTab === 'prompt') {
     txt = [
-      '[mcp_servers.gamejack_pukey]',
-      `url = ${JSON.stringify(url)}`,
-      `http_headers = { Authorization = "Bearer ${tok}" }`
+      '请使用 GameJack 1.0 玩《酒鬼女神的酒诡》。',
+      '先调用 gamejack_join，再按需调用 gamejack_state 或 gamejack_wait。',
+      '仅根据 self、state、events 和 actions 决策。不要点击标有 destructive 的操作。',
+      '调用 gamejack_act 时明确填写决策帧的 seq、动作 name 和 params。选杯用 pick_cup。',
+      '如果动作被拒绝，先读取最新状态。连续失败时停止并说明原因。'
     ].join('\n');
-    document.getElementById('aiConfigHint').textContent = '粘贴到 ~/.codex/config.toml 中即可接入。';
-  } else if (aiTab === 'stdio') {
-    txt = JSON.stringify({
-      mcpServers: {
-        gamejack_pukey: {
-          command: py,
-          args: [br, '--uri', aiCfg.ws_uri || 'ws://127.0.0.1:8767']
-        }
-      }
-    }, null, 2);
-    document.getElementById('aiConfigHint').textContent = '本地直连无需 MCP HTTP 网关与 Token，直接连游戏 WebSocket。';
+    hint.textContent = '复制给接入 MCP 的客户端。';
   } else {
-    txt = [
-      '请使用 GameJack MCP 工具试玩《酒鬼女神的酒诡》：',
-      '1. 先调用 gamejack_join（name 可自定义），再查看 semantic_frame。',
-      '2. 仅依据帧内 self、private.hand、world、events 与 available_actions 决策；严禁点击带 destructive=true 的按钮（如删除存档）。',
-      '3. 酒桌决斗按 board_reroll → trick_phase / trick_target → select_glass 推进，注意不要超过酒精度上限。',
-      '4. 每次调用 gamejack_act 时请填写中文 intent 与 thought；若收到暂停或人类指令，请优先遵照执行。'
-    ].join('\n');
-    document.getElementById('aiConfigHint').textContent = '发给 AI Agent 的开玩提示词模板。';
+    txt = aiTab === 'codex'
+      ? ['[mcp_servers.gamejack_pukey]', 'command = ' + JSON.stringify(command),
+         'args = ' + JSON.stringify(args)].join('\n')
+      : JSON.stringify({mcpServers: {gamejack_pukey: {command, args}}}, null, 2);
+    hint.textContent = command === 'gj' ? '需在客户端环境中安装 GameJack 1.0 SDK。' : '使用当前 Python 环境中的 GameJack 1.0 SDK。';
   }
   document.getElementById('aiConfigCode').textContent = txt;
 }
@@ -1502,34 +1540,12 @@ function selectAiTab(tab) {
   aiTab = tab;
   const isDirect = tab === 'direct';
   document.getElementById('tabDirect').classList.toggle('active', isDirect);
-  document.getElementById('tabHttp').classList.toggle('active', tab === 'http');
   document.getElementById('tabCodex').classList.toggle('active', tab === 'codex');
   document.getElementById('tabStdio').classList.toggle('active', tab === 'stdio');
   document.getElementById('tabPrompt').classList.toggle('active', tab === 'prompt');
   document.getElementById('directAiPane').classList.toggle('active', isDirect);
   document.getElementById('mcpAiPane').classList.toggle('active', !isDirect);
   if (!isDirect) renderAiSnippet();
-}
-
-function onAiMcpUrlInput() {
-  try {
-    const v = document.getElementById('aiMcpUrl').value.trim();
-    if (v) localStorage.setItem('pukey_mcp_url', v);
-    else localStorage.removeItem('pukey_mcp_url');
-  } catch {}
-  renderAiSnippet();
-}
-
-function resetAiMcpUrl() {
-  try { localStorage.removeItem('pukey_mcp_url'); } catch {}
-  document.getElementById('aiMcpUrl').value = aiCfg.mcp_url || 'http://127.0.0.1:8781/mcp';
-  renderAiSnippet();
-}
-
-function toggleAiToken() {
-  aiTokenShown = !aiTokenShown;
-  renderAiTokenField();
-  renderAiSnippet();
 }
 
 function copyTextWithFeedback(txt, btnId, doneLabel) {
@@ -1543,18 +1559,8 @@ function copyTextWithFeedback(txt, btnId, doneLabel) {
   }
 }
 
-function copyAiToken() {
-  if (!aiCfg.has_token) return;
-  copyTextWithFeedback(aiCfg.token, 'btnCopyToken', '已复制');
-}
-
 function copyAiConfig() {
-  const realTok = aiCfg.has_token ? aiCfg.token : '<YOUR_MCP_TOKEN>';
-  let out = document.getElementById('aiConfigCode').textContent || '';
-  if (aiTab === 'http' || aiTab === 'codex') {
-    out = out.replace('<YOUR_MCP_TOKEN>', realTok);
-  }
-  copyTextWithFeedback(out, 'btnCopyConfig', '已复制');
+  copyTextWithFeedback(document.getElementById('aiConfigCode').textContent, 'btnCopyConfig', '已复制');
 }
 
 function renderModStatus(ms) {
@@ -1579,7 +1585,7 @@ function renderModStatus(ms) {
 
 async function refreshModStatus() {
   try {
-    const res = await fetch('/mod/status');
+    const res = await webFetch('/mod/status');
     if (res.ok) renderModStatus(await res.json());
   } catch {}
 }
@@ -1589,7 +1595,7 @@ async function modAction(endpoint, btnId) {
   const orig = btn.textContent;
   btn.disabled = true;
   try {
-    const res = await fetch(endpoint, {
+    const res = await webFetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: '{}'
@@ -1618,22 +1624,15 @@ async function modAction(endpoint, btnId) {
 
 async function refreshAiConfig() {
   try {
-    const res = await fetch('/mcp-config');
+    const res = await webFetch('/mcp-config');
     if (res.ok) aiCfg = await res.json();
   } catch {}
   const gEl = document.getElementById('aiGameStatus');
   gEl.textContent = aiCfg.game_online ? `游戏已连接 (${aiCfg.ws_uri})` : `游戏未连接 (${aiCfg.ws_uri})`;
   gEl.className = 'badge ' + (aiCfg.game_online ? 'ok' : 'warn');
-  const gwEl = document.getElementById('aiGwStatus');
-  gwEl.textContent = aiCfg.gateway_online ? 'MCP 网关在线' : 'MCP 网关未启动';
-  gwEl.className = 'badge ' + (aiCfg.gateway_online ? 'ok' : 'warn');
-  const tokEl = document.getElementById('aiTokStatus');
-  tokEl.textContent = aiCfg.has_token ? 'Token 已就绪' : '缺少 Token 文件';
-  tokEl.className = 'badge ' + (aiCfg.has_token ? 'ok' : 'warn');
-  let saved = '';
-  try { saved = localStorage.getItem('pukey_mcp_url') || ''; } catch {}
-  document.getElementById('aiMcpUrl').value = saved || aiCfg.mcp_url || 'http://127.0.0.1:8781/mcp';
-  renderAiTokenField();
+  for (const id of ['btnLaunchGame','btnInstallMod','btnUninstallMod']) {
+    document.getElementById(id).disabled = !!aiCfg.mock;
+  }
   if (aiTab !== 'direct') renderAiSnippet();
   await Promise.all([refreshDriverStatus(), refreshModStatus()]);
 }
@@ -1676,23 +1675,49 @@ document.addEventListener('keydown', (e) => {
 });
 
 /* ---- SSE Stream ---- */
-const es = new EventSource('/events');
-es.onmessage = (ev) => {
-  let msg;
-  try { msg = JSON.parse(ev.data); } catch { return; }
+function clearTimeline() {
+  liveLatestFrame = null;
+  exitReplayMode();
+  replayFrames = [];
+  replayThoughts = [];
+  replayIdx = 0;
+  document.getElementById('replayNote').textContent = '';
+  document.getElementById('replayInfo').textContent = '';
+  toggleRawJson(false);
+  document.getElementById('rawJson').textContent = '{}';
+  document.getElementById('feed').replaceChildren();
+  lastIntent = '';
+  renderFrame({seq:0, phase:'waiting', view:currentView, state:{}, actions:[]});
+}
+
+function onDashboardEvent(msg) {
   if (msg.type === 'hello') {
-    document.getElementById('feed').innerHTML = '';
-    lastIntent = '';
+    renderThoughtPolicy(msg);
+    document.getElementById('mockNotice').hidden = !msg.mock;
+    if (msg.scenario === 'search') {
+      document.getElementById('mockText').textContent = '模拟酒吧仅用于地点调查与流程演示，不代表实机完整探索。';
+      document.getElementById('resetRoom').textContent = '重置模拟酒吧';
+    }
+    clearTimeline();
+  } else if (msg.type === 'thought_policy') {
+    renderThoughtPolicy(msg);
   } else if (msg.type === 'status') {
     const b = document.getElementById('connBadge');
     b.textContent = msg.text || (msg.connected ? '已连接' : '断开');
     b.className = 'badge ' + (msg.connected ? 'ok' : 'warn');
   } else if (msg.type === 'view_mode') {
     renderViewTabs(msg.view || 'public');
-  } else if (msg.type === 'pause') {
-    renderPause(msg.paused);
+  } else if (msg.type === 'driver_status') {
+    renderDriverStatus(msg.data);
+  } else if (msg.type === 'clear') {
+    clearTimeline();
   } else if (msg.type === 'state' && msg.frame) {
+    if (msg.frame.phase === 'waiting' && msg.frame.seq === 0) clearTimeline();
+    else document.getElementById('resetHint').textContent = '';
     liveLatestFrame = msg.frame;
+    for (const seat of Object.keys({...msg.frame.thoughts, ...msg.frame.intents})) {
+      addFeed('thought', seat + ' · #' + msg.frame.seq, msg.frame.thoughts?.[seat] || '', msg.frame.intents?.[seat] || '');
+    }
     if (replayMode && !replayImported) {
       replayFrames.push(msg.frame);
       if (replayFrames.length > 2000) {
@@ -1705,7 +1730,7 @@ es.onmessage = (ev) => {
     } else if (!replayMode) {
       renderFrame(msg.frame);
     }
-  } else if (msg.type === 'thought' && msg.data) {
+  } else if (msg.type === 'driver_action' && msg.data) {
     if (replayMode && !replayImported) {
       replayThoughts.push(msg);
       if (replayThoughts.length > 2000) replayThoughts.shift();
@@ -1713,10 +1738,10 @@ es.onmessage = (ev) => {
     const d = msg.data;
     const agent = d.agent || 'AI';
     const metaParts = [agent];
-    if (d.before_frame_id != null && d.frame_id != null && d.before_frame_id !== d.frame_id) {
-      metaParts.push(`#${d.before_frame_id}→#${d.frame_id}`);
-    } else if (d.frame_id != null) {
-      metaParts.push(`#${d.frame_id}`);
+    if (d.before_seq != null && d.seq != null && d.before_seq !== d.seq) {
+      metaParts.push(`#${d.before_seq}→#${d.seq}`);
+    } else if (d.seq != null) {
+      metaParts.push(`#${d.seq}`);
     }
     if (typeof d.latency_ms === 'number') metaParts.push(`${d.latency_ms}ms`);
     if (d.ts) metaParts.push(d.ts);
@@ -1742,20 +1767,68 @@ es.onmessage = (ev) => {
     persistCount = msg.persistent_count;
     document.getElementById('dirMeta').textContent = `持久指令 ${persistCount} 条`;
   }
-};
+}
+
+// EventSource cannot send Authorization headers. Use a streamed response
+// instead of passing dashboard credentials in the URL.
+async function connectDashboard() {
+  for (;;) {
+    try {
+      const res = await webFetch('/events');
+      if (!res.ok) throw new Error(String(res.status));
+      const stream = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const chunk = await stream.read();
+        if (chunk.done) break;
+        buf += decoder.decode(chunk.value, {stream:true});
+        let boundary;
+        while ((boundary = buf.indexOf('\n\n')) >= 0) {
+          const event = buf.slice(0, boundary);
+          buf = buf.slice(boundary + 2);
+          if (event.startsWith('data: ')) onDashboardEvent(JSON.parse(event.slice(6)));
+        }
+      }
+    } catch (err) {
+      console.warn('控制台连接中断', err);
+    }
+    const b = document.getElementById('connBadge');
+    b.textContent = '控制台断开，正在重连…';
+    b.className = 'badge warn';
+    await new Promise(resolve => setTimeout(resolve, 1500));
+  }
+}
+connectDashboard();
 </script>
 </body>
 </html>
 """
 
 
+VIEW_NAMES = {"public": "公开观战", "seat": "玩家视角", "omniscient": "上帝视角"}
+
+
+def dashboard_status(status: dict[str, Any]) -> dict[str, Any]:
+    if status.get("last_error"):
+        label = "异常"
+    elif not status.get("running"):
+        label = "未接入"
+    elif status.get("paused"):
+        label = "已暂停"
+    else:
+        label = "运行中"
+    return {**status, "label": label}
+
+
 class Hub:
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
+    def __init__(self, mock: bool = False, scenario: str = "duel") -> None:
+        self.mock = mock
+        self.scenario = scenario
+        self.lock = threading.RLock()
         self.clients: list[queue.Queue[str | None]] = []
         self.history: collections.deque[dict[str, Any]] = collections.deque(maxlen=30)
         self.replay_frames: collections.deque[dict[str, Any]] = collections.deque(maxlen=2000)
-        self.replay_thoughts: collections.deque[dict[str, Any]] = collections.deque(maxlen=2000)
         self.thought_history: collections.deque[dict[str, Any]] = collections.deque(maxlen=80)
         self.latest_status: dict[str, Any] = {"type": "status", "connected": False, "text": "等待连接游戏服务…"}
         self.ai_paused = False
@@ -1763,22 +1836,16 @@ class Hub:
         self.directive_seq = 0
         self.one_shot_directives: list[dict[str, Any]] = []
         self.persistent_directives: list[dict[str, Any]] = []
-        self.spectator_view = "public"
+        self.requested_view = self.spectator_view = "public"
         self.view_generation = 0
+        self.thought_options: dict[str, Any] = {}
         self.record_path: Path | None = None
-        self.mcp_url: str = ""
-        self.token_file: str = ""
 
     def set_record_path(self, path: str) -> None:
         p = Path(path).expanduser().resolve()
         p.parent.mkdir(parents=True, exist_ok=True)
         with self.lock:
             self.record_path = p
-
-    def set_mcp_info(self, mcp_url: str, token_file: str) -> None:
-        with self.lock:
-            self.mcp_url = mcp_url
-            self.token_file = token_file
 
     def set_paused(self, paused: bool) -> bool:
         with self.lock:
@@ -1787,14 +1854,49 @@ class Hub:
         self.emit({"type": "pause", "paused": val})
         return val
 
-    def set_view(self, view: str) -> str:
-        clean = "omniscient" if view == "omniscient" else "public"
+    def set_view(self, view: str) -> None:
+        if view not in VIEW_NAMES:
+            raise ValueError("无效的观战视角")
+        if self.thought_options.get("strict_isolation") and view != "public":
+            raise PermissionError("严格隔离仅允许公开观战")
         with self.lock:
-            if clean != self.spectator_view:
-                self.spectator_view = clean
-                self.view_generation += 1
-        self.emit({"type": "view_mode", "view": clean})
-        return clean
+            self.requested_view = view
+            self.view_generation += 1
+            self.emit({"type": "status", "connected": False, "text": "正在切换视角…"})
+
+    def confirm_view(self, joined: dict[str, Any], requested: str, denied: bool) -> None:
+        """Never report the requested view until the server confirms it."""
+        if joined.get("type") != "joined" or joined.get("role") != "spectator":
+            raise ValueError("观战握手失败")
+        view = joined.get("view", "public")
+        if view not in VIEW_NAMES:
+            raise ValueError("服务端返回了未知的观战视角")
+        with self.lock:
+            if view != self.spectator_view:
+                self.clear_timeline()
+            self.spectator_view = self.requested_view = view
+            self.emit({"type": "view_mode", "view": view})
+            hint = ""
+            if denied:
+                hint = "（所选视角被拒绝，spectator_view_denied）"
+            elif view != requested:
+                hint = "（所选视角不可用，已降级）"
+            self.emit({"type": "status", "connected": True,
+                       "text": "已连接 · " + VIEW_NAMES[view] + hint})
+
+    def clear_timeline(self) -> None:
+        with self.lock:
+            self.history.clear()
+            self.replay_frames.clear()
+            self.thought_history.clear()
+            self.emit({"type": "clear"})
+
+    def replay(self) -> dict[str, Any]:
+        # This is a local spectator recording. The engine has no public RNG
+        # seed. Use a non-secret sentinel rather than exposing internal state.
+        with self.lock:
+            return {"type": "replay", "v": "1.0", "game": "pukey-goddess-shot-trick",
+                    "seed": "unavailable", "history": list(self.replay_frames)}
 
     def add_directive(self, text: str, persistent: bool) -> dict[str, Any]:
         with self.lock:
@@ -1837,20 +1939,32 @@ class Hub:
             }
 
     def emit(self, event: dict[str, Any]) -> None:
+        if event.get("type") == "driver_status":
+            event = {"type": "driver_status", "data": dashboard_status(event["data"])}
+        elif event.get("type") == "thought":
+            # Only SDK spectator frames may release notes. Never bypass
+            # visibility via driver telemetry, including in public mode.
+            details = {k: v for k, v in event["data"].items() if k not in ("thought", "intent")}
+            event = {"type": "driver_action", "data": details}
+        elif event.get("type") == "state" and self.thought_options.get("strict_isolation"):
+            # An external server may publish notes even in its public view.
+            frame = {k: v for k, v in event["frame"].items() if k not in ("thoughts", "intents")}
+            event = {**event, "frame": frame}
         raw = json.dumps(event, ensure_ascii=False)
         with self.lock:
             etype = event.get("type")
             if etype == "state":
+                frame = event["frame"]
+                if frame.get("phase") == "waiting" and frame["seq"] == 0:
+                    self.clear_timeline()
                 self.history.append(event)
-                frame = event.get("frame")
-                if isinstance(frame, dict):
-                    self.replay_frames.append(frame)
-            elif etype in ("thought", "directive"):
+                self.replay_frames.append(frame)
+            elif etype in ("driver_action", "directive"):
                 self.thought_history.append(event)
-                self.replay_thoughts.append(event)
+                self.replay_frames.append(event)
             elif etype == "status":
                 self.latest_status.update(event)
-            if self.record_path is not None and etype in ("state", "thought", "directive", "pause", "view_mode"):
+            if self.record_path is not None and etype in ("state", "driver_action", "directive", "pause", "view_mode"):
                 try:
                     rec = dict(event)
                     rec.setdefault("recorded_at", time.time())
@@ -1887,10 +2001,12 @@ class Hub:
                 except queue.Full:
                     pass
 
-    def subscribe(self) -> queue.Queue[str | None]:
+    def subscribe(self, driver: builtin_ai_driver.BuiltinAIDriver) -> queue.Queue[str | None]:
         q: queue.Queue[str | None] = queue.Queue(maxsize=200)
         with self.lock:
-            q.put_nowait(json.dumps({"type": "hello", "boot_id": self.boot_id}, ensure_ascii=False))
+            q.put_nowait(json.dumps({"type": "hello", "boot_id": self.boot_id,
+                                     "mock": self.mock, "scenario": self.scenario, **self.thought_options}))
+            q.put_nowait(json.dumps({"type": "driver_status", "data": dashboard_status(driver.status())}))
             q.put_nowait(json.dumps(self.latest_status, ensure_ascii=False))
             q.put_nowait(json.dumps({"type": "view_mode", "view": self.spectator_view}, ensure_ascii=False))
             q.put_nowait(json.dumps({"type": "pause", "paused": self.ai_paused}, ensure_ascii=False))
@@ -1913,560 +2029,408 @@ class Hub:
                 self.clients.remove(q)
 
 
-HUB = Hub()
-GJ_URI = "ws://127.0.0.1:8767"
-AI_DRIVER = builtin_ai_driver.BuiltinAIDriver(HUB)
-MCP_CFG: dict[str, Any] = {
-    "ws_uri": GJ_URI,
-    "mcp_url": "http://127.0.0.1:8781/mcp",
-    "token_file": str(BASE_DIR / "mcp_token.txt"),
-    "python_exe": sys.executable,
-    "bridge_py": str((BASE_DIR.parent / "gamejack-protocol" / "mcp_bridge.py").resolve()),
-}
+async def spectator_loop(uri: str, hub: Hub, token: str | None = None) -> None:
+    while True:
+        with hub.lock:
+            requested = hub.requested_view
+            gen = hub.view_generation
+        try:
+            async with GameJackClient(uri) as client:
+                joined = await client.connect(
+                    role="spectator", name="Pukey Dashboard", view=requested,
+                    seat="player_1" if requested == "seat" else None,
+                    token=token if requested != "public" else None,
+                )
+                denied = joined.get("code") == "spectator_view_denied"
+                if denied and requested != "public":
+                    joined = await client.connect(role="spectator", name="Pukey Dashboard", view="public")
+                with hub.lock:
+                    if gen != hub.view_generation:
+                        continue
+                    hub.confirm_view(joined, requested, denied)
+                while gen == hub.view_generation:
+                    try:
+                        frame = await client.recv_frame(timeout=0.3)
+                    except asyncio.TimeoutError:
+                        continue
+                    with hub.lock:
+                        if gen == hub.view_generation:
+                            hub.emit({"type": "state", "frame": frame})
+        except Exception as exc:
+            hub.emit({"type": "status", "connected": False,
+                      "text": f"观战连接中断（{type(exc).__name__}），即将重连…"})
+            await asyncio.sleep(1)
 
 
-def _probe_gateway_health(mcp_url: str) -> bool:
-    try:
-        base = mcp_url.rstrip("/")
-        if base.endswith("/mcp"):
-            base = base[:-4]
-        with urllib.request.urlopen(f"{base}/health", timeout=0.4) as r:
-            return r.status == 200
-    except Exception:
-        return False
+_LOOPBACK_IPS = ("127.0.0.1", "::1")
+_LOCAL_HOSTS = (*_LOOPBACK_IPS, "localhost")
+
+
+class Dashboard(ThreadingHTTPServer):
+    """HTTP requests run in worker threads, the SDK runs on the asyncio loop."""
+
+    def __init__(
+        self, address: tuple[str, int], uri: str, *, game_server: Any = None,
+        mock: bool = False, scenario: str = "duel", strict_isolation: bool = False,
+    ) -> None:
+        host, port = address
+        if host == "localhost":
+            # Bind a checked literal so a second lookup cannot change the address.
+            addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            host = next((a[4][0] for a in addresses if a[4][0] in _LOOPBACK_IPS), "")
+        if host not in _LOOPBACK_IPS:
+            raise ValueError("控制台仅可监听本机回环地址")
+        if host == "::1":
+            self.address_family = socket.AF_INET6
+        self.uri = uri
+        self.loop = asyncio.get_running_loop()
+        self.game_server = game_server
+        self.credential = secrets.token_urlsafe(32)
+        self.hub = Hub(mock, scenario)
+        strict_isolation = strict_isolation or bool(game_server and game_server.strict_isolation)
+        self.hub.thought_options = {
+            "managed": game_server is not None, "strict_isolation": strict_isolation,
+            "can_restrict": bool(game_server and game_server.spectator_token),
+            "expose_thoughts": "off" if strict_isolation else getattr(game_server, "expose_thoughts", None),
+        }
+        self.driver = builtin_ai_driver.BuiltinAIDriver(self.hub, strict_isolation=strict_isolation)
+        self.controls = threading.Lock()
+        super().__init__((host, port), Handler)
+
+    def run_on_game_loop(self, coroutine: Any) -> Any:
+        future = asyncio.run_coroutine_threadsafe(coroutine, self.loop)
+        try:
+            return future.result(timeout=15)
+        except TimeoutError:
+            future.cancel()
+            raise
+
+    def reset_mock(self) -> dict[str, Any]:
+        if self.game_server is None or not self.hub.mock:
+            raise PermissionError("只有内置模拟服务支持重置")
+        with self.controls:
+            status = self.driver.reset_session()
+            self.hub.clear_timeline()
+            result = self.run_on_game_loop(self.game_server.reset_room())
+            return {**result, "status": dashboard_status(status)}
+
+    def set_thought_policy(self, mode: str) -> dict[str, Any]:
+        if self.game_server is None or self.hub.thought_options["strict_isolation"]:
+            raise PermissionError("外接服务或严格隔离模式下无法切换思考展示")
+        with self.controls:
+            if self.driver.status()["running"]:
+                raise ValueError("请先停止内置 AI，再切换思考展示")
+            changed = self.run_on_game_loop(self.game_server.set_thought_policy(mode))
+            with self.hub.lock:
+                if changed:
+                    self.hub.thought_options["expose_thoughts"] = mode
+                    # Discard queued frames from the old subscription as well as its replay.
+                    self.hub.set_view(self.hub.requested_view)
+                    self.hub.clear_timeline()
+                    self.hub.emit({"type": "thought_policy", **self.hub.thought_options})
+                return {"ok": True, **self.hub.thought_options}
+
+    def mcp_config(self) -> dict[str, Any]:
+        frozen = mod_manager.is_frozen()
+        command = "gj" if frozen else sys.executable
+        args = [] if frozen else ["-m", "gamejack.cli"]
+        args += ["mcp", "--uri", self.uri, "--session-file", ""]
+        return {"command": command, "args": args, "ws_uri": self.uri,
+                "mock": self.hub.mock, "game_online": self.hub.latest_status["connected"]}
 
 
 class Handler(BaseHTTPRequestHandler):
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+    server: Dashboard
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # Request targets may contain rejected query credentials.
         return
 
-    def _is_loopback(self) -> bool:
-        return self.client_address[0] in ("127.0.0.1", "::1")
+    def end_headers(self) -> None:
+        self.send_header("Cache-Control", "private, no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; "
+                         "style-src 'unsafe-inline'; media-src blob:; frame-ancestors 'none'")
+        super().end_headers()
 
-    def _send_json(self, payload: dict[str, Any] | bytes, status: HTTPStatus = HTTPStatus.OK) -> None:
-        body = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    def _respond(self, body: bytes, content_type: str, status: int = 200, *, download: bool = False) -> None:
         self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        if download:
+            self.send_header("Content-Disposition", 'attachment; filename="pukey_gj_replay.json"')
         self.end_headers()
         self.wfile.write(body)
 
-    def _read_json(self) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0") or 0)
-        if length < 0 or length > 2 * 1024 * 1024:
-            raise ValueError("Invalid Content-Length")
-        raw = self.rfile.read(length) if length > 0 else b"{}"
-        payload = json.loads(raw.decode("utf-8", "replace"))
-        if not isinstance(payload, dict):
-            raise ValueError("Expected JSON object")
-        return payload
+    def _json(self, payload: dict[str, Any], status: int = 200, *, download: bool = False) -> None:
+        self._respond(json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                      "application/json; charset=utf-8", status, download=download)
 
-    def _validate_host_and_origin(self) -> tuple[bool, str]:
-        allowed_hosts = {"127.0.0.1", "localhost", "::1"}
-        host_hdr = (self.headers.get("Host") or "").strip()
-        if host_hdr:
-            ph = urllib.parse.urlparse(f"http://{host_hdr}")
-            if (ph.hostname or "").lower() not in allowed_hosts:
-                return False, "invalid_host"
-        origin_hdr = (self.headers.get("Origin") or "").strip()
-        if origin_hdr:
-            po = urllib.parse.urlparse(origin_hdr)
-            srv_port = int(self.server.server_address[1])
-            if po.scheme != "http" or (po.hostname or "").lower() not in allowed_hosts or po.port != srv_port:
-                return False, "invalid_origin"
-        return True, ""
+    def _error(self, status: int, message: str) -> None:
+        self._json({"ok": False, "error": message}, status)
 
-    def _check_web_token(self) -> bool:
-        provided = (self.headers.get("X-GJ-Token") or "").strip()
-        return bool(provided) and hmac.compare_digest(provided, WEB_API_TOKEN)
+    def _authorized(self) -> bool:
+        hosts = self.headers.get_all("Host", [])
+        origins = self.headers.get_all("Origin", [])
+        port = self.server.server_port
+        allowed = {f"127.0.0.1:{port}", f"[::1]:{port}", f"localhost:{port}"}
+        if port == 80:
+            allowed.update({"127.0.0.1", "[::1]", "localhost"})
+        if (self.client_address[0] not in _LOOPBACK_IPS or len(hosts) != 1
+                or hosts[0].lower() not in allowed
+                or (origins and origins != ["http://" + hosts[0]])):
+            self._error(403, "仅接受本机同源请求")
+            return False
+        query = urllib.parse.urlsplit(self.path).query
+        if any(k.lower() == "token" or k.lower().endswith("_token")
+               for k, _ in urllib.parse.parse_qsl(query, keep_blank_values=True)):
+            self._error(403, "禁止在 URL 中传递令牌")
+            return False
+        # Only the loopback dashboard shell bootstraps a per-process credential.
+        if self.command == "GET" and self.path == "/":
+            return True
+        auth = self.headers.get_all("Authorization", [])
+        if len(auth) != 1 or not auth[0].lower().startswith("bearer ") or not auth[0][7:].strip():
+            self._error(401, "需要 Bearer 令牌")
+            return False
+        if not hmac.compare_digest(auth[0][7:].strip().encode(), self.server.credential.encode()):
+            self._error(403, "无效的 Bearer 令牌")
+            return False
+        return True
+
+    def _events(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        app = self.server
+        q = app.hub.subscribe(app.driver)
+        try:
+            while True:
+                try:
+                    data = q.get(timeout=10.0)
+                    if data is None:
+                        return
+                    self.wfile.write(f"data: {data}\n\n".encode("utf-8"))
+                except queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")
+                self.wfile.flush()
+        except OSError:
+            pass
+        finally:
+            app.hub.unsubscribe(q)
 
     def do_GET(self) -> None:
-        ok_ho, err_ho = self._validate_host_and_origin()
-        if not ok_ho:
-            self._send_json({"ok": False, "error": err_ho}, HTTPStatus.FORBIDDEN)
+        if not self._authorized():
             return
-        if self.path == "/" or self.path.startswith("/?"):
-            inject = (
-                f'<meta name="gj-web-token" content="{WEB_API_TOKEN}" />'
-                '<script>(function(){const t=document.querySelector(\'meta[name="gj-web-token"]\')?.content||"";'
-                'const _f=window.fetch.bind(window);window.fetch=function(u,o){o=Object.assign({},o||{});'
-                'const h=new Headers(o.headers||{});if(t&&!h.has("X-GJ-Token"))h.set("X-GJ-Token",t);'
-                'o.headers=h;return _f(u,o);};})();</script>'
-            )
-            page = HTML_PAGE.replace("</head>", f"{inject}\n</head>", 1) if "</head>" in HTML_PAGE else inject + HTML_PAGE
-            body = page.encode("utf-8")
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
-
-        if self.path == "/config":
-            with HUB.lock:
-                tok_path = HUB.token_file
-                has_tok = bool(tok_path and Path(tok_path).is_file())
-                cfg = {
-                    "mcp_url": HUB.mcp_url,
-                    "token_file": tok_path,
-                    "has_token": has_tok,
-                    "recording": HUB.record_path is not None,
-                    "record_path": str(HUB.record_path) if HUB.record_path else "",
-                }
-            self._send_json(cfg)
-            return
-
-        if self.path == "/mcp-config":
-            if not self._is_loopback():
-                self._send_json({"ok": False, "error": "loopback_only"}, HTTPStatus.FORBIDDEN)
-                return
-            token = ""
-            tok_path = Path(str(MCP_CFG.get("token_file") or ""))
-            if tok_path.is_file():
-                try:
-                    token = tok_path.read_text(encoding="utf-8").strip()
-                except Exception:
-                    token = ""
-            with HUB.lock:
-                game_online = bool(HUB.latest_status.get("connected"))
-            mcp_url = str(MCP_CFG.get("mcp_url") or "http://127.0.0.1:8781/mcp")
-            self._send_json(
-                {
-                    "ws_uri": str(MCP_CFG.get("ws_uri") or GJ_URI),
-                    "mcp_url": mcp_url,
-                    "token": token,
-                    "has_token": bool(token),
-                    "python_exe": str(MCP_CFG.get("python_exe") or sys.executable),
-                    "bridge_py": str(MCP_CFG.get("bridge_py") or ""),
-                    "gateway_online": _probe_gateway_health(mcp_url),
-                    "game_online": game_online,
-                }
-            )
-            return
-
-        if self.path == "/ai/status":
-            if not self._is_loopback():
-                self._send_json({"ok": False, "error": "loopback_only"}, HTTPStatus.FORBIDDEN)
-                return
-            self._send_json(
-                {
-                    "ok": True,
-                    "presets": builtin_ai_driver.PROVIDER_PRESETS,
-                    "personas": builtin_ai_driver.PERSONA_PRESETS,
-                    "status": AI_DRIVER.status(),
-                }
-            )
-            return
-
-        if self.path == "/server/options":
-            if not self._is_loopback():
-                self._send_json({"ok": False, "error": "loopback_only"}, HTTPStatus.FORBIDDEN)
-                return
+        app = self.server
+        hub = app.hub
+        if self.path == "/":
+            html = HTML_PAGE.replace("__DASHBOARD_BEARER__", app.credential)
+            self._respond(html.encode("utf-8"), "text/html; charset=utf-8")
+        elif self.path == "/events":
+            self._events()
+        elif self.path in ("/replay-data", "/export-replay"):
+            self._json(hub.replay(), download=self.path == "/export-replay")
+        elif self.path == "/config":
+            self._json({"recording": hub.record_path is not None, "mock": hub.mock, "scenario": hub.scenario})
+        elif self.path == "/mcp-config":
+            self._json(app.mcp_config())
+        elif self.path == "/ai/status":
+            self._json({"ok": True, "presets": builtin_ai_driver.PROVIDER_PRESETS,
+                        "personas": builtin_ai_driver.PERSONA_PRESETS, "status": dashboard_status(app.driver.status())})
+        elif self.path == "/mod/status":
+            self._json(mod_manager.mod_status())
+        elif self.path == "/server/options":
+            game = app.game_server
+            options = {"ok": True, **hub.thought_options}
+            if game is not None:
+                options.update(error_recovery=game.error_recovery, destructive_guard=game.game.destructive_guard)
+            self._json(options)
+        elif urllib.parse.urlsplit(self.path).path == "/directives":
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             try:
-                res = _ws_server_options({"type": "get_server_options"})
-            except Exception as exc:
-                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.SERVICE_UNAVAILABLE)
+                cursor = int(query.get("after", [0])[0])
+            except ValueError:
+                self._error(400, "after 必须为整数")
                 return
-            self._send_json({"ok": True, **res})
-            return
-
-        if self.path == "/mod/status":
-            if not self._is_loopback():
-                self._send_json({"ok": False, "error": "loopback_only"}, HTTPStatus.FORBIDDEN)
-                return
-            self._send_json({"ok": True, **mod_manager.mod_status()})
-            return
-
-        if self.path == "/replay-data":
-            with HUB.lock:
-                payload = {
-                    "protocol": "0.4",
-                    "game": "pukey-goddess-shot-trick",
-                    "frames": list(HUB.replay_frames),
-                    "thoughts": list(HUB.replay_thoughts),
-                }
-            self._send_json(payload)
-            return
-
-        if self.path == "/export-replay":
-            with HUB.lock:
-                payload = {
-                    "protocol": "0.4",
-                    "game": "pukey-goddess-shot-trick",
-                    "frames": list(HUB.replay_frames),
-                    "thoughts": list(HUB.replay_thoughts),
-                }
-            body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Disposition", 'attachment; filename="pukey_gj_replay.json"')
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
-
-        if self.path.startswith("/directives"):
-            after_id = 0
-            if "after=" in self.path:
-                try:
-                    qpart = self.path.split("after=", 1)[1].split("&", 1)[0]
-                    after_id = int(qpart)
-                except ValueError:
-                    after_id = 0
-            self._send_json(HUB.pop_directives_since(after_id))
-            return
-
-        if self.path == "/events":
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "keep-alive")
-            self.end_headers()
-            q = HUB.subscribe()
-            try:
-                while True:
-                    try:
-                        data = q.get(timeout=15.0)
-                        if data is None:
-                            break
-                        self.wfile.write(f"data: {data}\n\n".encode("utf-8"))
-                        self.wfile.flush()
-                    except queue.Empty:
-                        self.wfile.write(b": keepalive\n\n")
-                        self.wfile.flush()
-            except Exception:
-                pass
-            finally:
-                HUB.unsubscribe(q)
-            return
-
-        self.send_error(HTTPStatus.NOT_FOUND)
+            self._json(hub.pop_directives_since(cursor))
+        else:
+            self._error(404, "找不到请求的接口")
 
     def do_POST(self) -> None:
-        ok_ho, err_ho = self._validate_host_and_origin()
-        if not ok_ho:
-            self._send_json({"ok": False, "error": err_ho}, HTTPStatus.FORBIDDEN)
+        if not self._authorized():
             return
-        if self.path == "/thought":
-            if not self._is_loopback():
-                self._send_json({"ok": False, "error": "loopback_only"}, HTTPStatus.FORBIDDEN)
-                return
-            if (self.headers.get("Origin") or "").strip() and not self._check_web_token():
-                self._send_json({"ok": False, "error": "unauthorized"}, HTTPStatus.UNAUTHORIZED)
-                return
-        elif not self._check_web_token():
-            self._send_json({"ok": False, "error": "unauthorized"}, HTTPStatus.UNAUTHORIZED)
-            return
-
-        if self.path == "/pause":
-            try:
-                payload = self._read_json()
-                paused = bool(payload.get("paused", False))
-            except Exception as exc:
-                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
-                return
-            self._send_json({"ok": True, "paused": HUB.set_paused(paused)})
-            return
-
-        if self.path == "/view":
-            try:
-                payload = self._read_json()
-                view = str(payload.get("view") or "public")
-            except Exception as exc:
-                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
-                return
-            self._send_json({"ok": True, "view": HUB.set_view(view)})
-            return
-
-        if self.path == "/directive":
-            try:
-                payload = self._read_json()
-            except Exception as exc:
-                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
-                return
-            if payload.get("clear"):
-                HUB.clear_directives()
-                self._send_json({"ok": True, "persistent_count": 0})
-                return
-            text = str(payload.get("text") or "").strip()
-            if not text:
-                self._send_json({"ok": False, "error": "empty text"}, HTTPStatus.BAD_REQUEST)
-                return
-            entry = HUB.add_directive(text, bool(payload.get("persistent", False)))
-            self._send_json({"ok": True, **entry})
-            return
-
-        if self.path == "/thought":
-            try:
-                payload = self._read_json()
-            except Exception as exc:
-                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
-                return
-            payload.setdefault("ts", time.strftime("%H:%M:%S"))
-            HUB.emit({"type": "thought", "data": payload})
-            self._send_json(b'{"ok":true}')
-            return
-
-        if self.path == "/ai/start":
-            if not self._is_loopback():
-                self._send_json({"ok": False, "error": "loopback_only"}, HTTPStatus.FORBIDDEN)
-                return
-            try:
-                payload = self._read_json()
-                payload["ws_uri"] = str(payload.get("ws_uri") or GJ_URI)
-                st = AI_DRIVER.start(payload)
-            except Exception as exc:
-                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
-                return
-            self._send_json({"ok": True, "status": st})
-            return
-
-        if self.path == "/ai/stop":
-            if not self._is_loopback():
-                self._send_json({"ok": False, "error": "loopback_only"}, HTTPStatus.FORBIDDEN)
-                return
-            self._send_json({"ok": True, "status": AI_DRIVER.stop()})
-            return
-
-        if self.path == "/server/options":
-            if not self._is_loopback():
-                self._send_json({"ok": False, "error": "loopback_only"}, HTTPStatus.FORBIDDEN)
-                return
-            try:
-                payload = self._read_json()
-                req: dict[str, Any] = {"type": "set_server_options"}
-                if EMBEDDED_CONTROL_TOKEN:
-                    req["control_token"] = EMBEDDED_CONTROL_TOKEN
-                if "error_recovery" in payload:
-                    req["error_recovery"] = str(payload["error_recovery"])
-                if "destructive_guard" in payload:
-                    req["destructive_guard"] = bool(payload["destructive_guard"])
-                res = _ws_server_options(req)
-            except Exception as exc:
-                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
-                return
-            self._send_json({"ok": True, **res})
-            return
-
-        if self.path == "/mod/install":
-            if not self._is_loopback():
-                self._send_json({"ok": False, "error": "loopback_only"}, HTTPStatus.FORBIDDEN)
-                return
-            try:
-                payload = self._read_json()
-                st = mod_manager.install_mod(payload.get("game_dir") or None)
-            except Exception as exc:
-                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
-                return
-            self._send_json({"ok": True, **st, "status": st})
-            return
-
-        if self.path == "/mod/uninstall":
-            if not self._is_loopback():
-                self._send_json({"ok": False, "error": "loopback_only"}, HTTPStatus.FORBIDDEN)
-                return
-            try:
-                payload = self._read_json()
-                st = mod_manager.uninstall_mod(payload.get("game_dir") or None)
-            except Exception as exc:
-                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
-                return
-            self._send_json({"ok": True, **st, "status": st})
-            return
-
-        if self.path == "/mod/launch":
-            if not self._is_loopback():
-                self._send_json({"ok": False, "error": "loopback_only"}, HTTPStatus.FORBIDDEN)
-                return
-            try:
-                payload = self._read_json()
-                st = mod_manager.launch_game(
-                    payload.get("game_dir") or None,
-                    auto_install=bool(payload.get("auto_install", True)),
-                )
-            except Exception as exc:
-                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
-                return
-            self._send_json({"ok": True, **st, "status": st})
-            return
-
-        self.send_error(HTTPStatus.NOT_FOUND)
-
-
-async def spectator_loop(uri: str) -> None:
-    while True:
-        with HUB.lock:
-            view = HUB.spectator_view
-            gen = HUB.view_generation
         try:
-            async with websockets.connect(uri, proxy=None) as ws:
-                await ws.send(
-                    json.dumps(
-                        {
-                            "type": "spectate",
-                            "protocol": "0.4",
-                            "name": "Pukey-Web-Spectator",
-                            "spectator_view": view,
-                        }
-                    )
-                )
-                ack = json.loads(await ws.recv())
-                if ack.get("type") != "spectating":
-                    HUB.emit({"type": "status", "connected": False, "text": f"旁观握手失败: {ack}"})
-                    await asyncio.sleep(2.0)
-                    continue
-                label = "上帝视角" if view == "omniscient" else "AI 视角"
-                HUB.emit({"type": "status", "connected": True, "text": f"已连接 · {label}"})
-                while True:
-                    with HUB.lock:
-                        if HUB.view_generation != gen:
-                            break
-                    try:
-                        raw = await asyncio.wait_for(ws.recv(), timeout=0.5)
-                    except asyncio.TimeoutError:
-                        continue
-                    msg = json.loads(raw)
-                    if msg.get("type") == "semantic_frame":
-                        HUB.emit({"type": "state", "frame": msg})
-        except Exception as exc:
-            HUB.emit({"type": "status", "connected": False, "text": f"旁观连接断开: {exc}，2 秒后重连…"})
-            await asyncio.sleep(2.0)
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 0 or length > 1024 * 1024:
+                self._error(413, "请求过大")
+                return
+            payload = json.loads(self.rfile.read(length)) if length else {}
+            if not isinstance(payload, dict):
+                raise ValueError("请求内容必须是 JSON 对象")
+            response = self._control(payload)
+        except PermissionError as exc:
+            self._error(403, str(exc))
+        except (ValueError, TypeError, FileNotFoundError) as exc:
+            self._error(400, str(exc))
+        except (RuntimeError, OSError) as exc:
+            self._error(503, str(exc) or "服务暂不可用")
+        else:
+            if response is None:
+                self._error(404, "找不到请求的接口")
+            else:
+                self._json(response)
+
+    def _control(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+        app = self.server
+        hub = app.hub
+        if self.path == "/pause":
+            hub.set_paused(bool(payload.get("paused")))
+            status = app.driver.status()
+            hub.emit({"type": "driver_status", "data": status})
+            return {"ok": True, "status": dashboard_status(status)}
+        if self.path == "/view":
+            hub.set_view(str(payload.get("view", "public")))
+            return {"ok": True}
+        if self.path == "/directive":
+            if payload.get("clear"):
+                hub.clear_directives()
+                return {"ok": True, "persistent_count": 0}
+            text = str(payload.get("text", "")).strip()
+            if not text:
+                raise ValueError("指令不能为空")
+            return {"ok": True, **hub.add_directive(text, bool(payload.get("persistent")))}
+        if self.path in ("/ai/start", "/ai/stop"):
+            with app.controls:
+                if self.path == "/ai/start":
+                    status = app.driver.start({**payload, "ws_uri": app.uri})
+                else:
+                    status = app.driver.stop()
+                hub.emit({"type": "driver_status", "data": status})
+                return {"ok": True, "status": dashboard_status(status)}
+        if self.path == "/mock/reset":
+            return app.reset_mock()
+        if self.path == "/server/thoughts":
+            return app.set_thought_policy(payload.get("expose_thoughts"))
+        if self.path == "/server/options":
+            game = app.game_server
+            if game is None:
+                raise PermissionError("请在独立的游戏服务中调整选项")
+            recovery = payload.get("error_recovery", game.error_recovery)
+            guard = payload.get("destructive_guard", game.game.destructive_guard)
+            if recovery not in ("legal_list", "stop", "silent") or not isinstance(guard, bool):
+                raise ValueError("无效的服务设置")
+            return {"ok": True, **app.run_on_game_loop(game.configure(recovery, guard))}
+        operations = {"/mod/install": mod_manager.install_mod, "/mod/uninstall": mod_manager.uninstall_mod,
+                      "/mod/launch": mod_manager.launch_game}
+        if self.path in operations:
+            if hub.mock:
+                raise PermissionError("模拟模式不会更改游戏文件或启动游戏")
+            status = operations[self.path]()
+            return {"ok": True, "status": status}
+        return None
 
 
-def _ws_server_options(req: dict[str, Any]) -> dict[str, Any]:
-    async def _exchange() -> dict[str, Any]:
-        async with websockets.connect(GJ_URI, proxy=None, open_timeout=2.0) as ws:
-            await ws.send(json.dumps(req, ensure_ascii=False))
-            raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
-            data = json.loads(raw)
-            if not isinstance(data, dict) or data.get("type") != "server_options":
-                raise RuntimeError(f"Unexpected response: {data}")
-            return {
-                "error_recovery": data.get("error_recovery", "legal_list"),
-                "destructive_guard": bool(data.get("destructive_guard", True)),
-            }
-
-    return asyncio.run(_exchange())
-
-
-WEB_API_TOKEN = secrets.token_urlsafe(32)
-EMBEDDED_CONTROL_TOKEN = secrets.token_urlsafe(24)
-
-
-def _start_embedded_gj_server(
-    ws_host: str,
-    ws_port: int,
-    ipc_dir: str,
-    mock: bool,
-    scenario: str,
-    allow_omniscient: bool = False,
-) -> threading.Thread:
+async def run_dashboard(args: argparse.Namespace) -> None:
     import pukey_gj_server
 
-    ipc_path = Path(ipc_dir) if ipc_dir else (mod_manager.find_ipc_dir() or pukey_gj_server.DEFAULT_IPC_DIR)
+    frozen = mod_manager.is_frozen()
+    embedded = (args.with_server or args.mock or frozen) and not args.no_server
+    if args.host not in _LOCAL_HOSTS:
+        raise ValueError("控制台仅可监听本机回环地址")
+    if args.mock and not embedded:
+        raise ValueError("--mock 需使用内置 GameJack 服务")
+    if args.uri and embedded:
+        raise ValueError("请勿同时指定 --uri 和内置服务")
+    if not args.mock and (args.auto_install or frozen) and not args.no_auto_install:
+        try:
+            mod_manager.install_mod()
+            print("[mod] GameJackBridge ready", flush=True)
+        except (OSError, RuntimeError) as exc:
+            print(f"[mod] 自动安装跳过: {exc}", flush=True)
 
-    def _runner() -> None:
-        asyncio.run(
-            pukey_gj_server._serve(
-                ws_host,
-                ws_port,
-                ipc_path,
-                mock,
-                1,
-                scenario,
-                allow_omniscient=allow_omniscient,
-                control_token=EMBEDDED_CONTROL_TOKEN,
-            )
+    port = args.ws_port if args.ws_port is not None else int(os.getenv("GJ_PORT") or 8767)
+    token = os.getenv("GJ_SPECTATOR_TOKEN", "").strip() or None
+    if args.strict_isolation:
+        token = ""  # Empty disables environment fallback in make_server().
+    game = None
+    if embedded:
+        if args.allow_omniscient and token is None:
+            token = secrets.token_urlsafe(32)
+        game = pukey_gj_server.make_server(
+            host=args.ws_host, port=port, ipc_dir=Path(args.ipc_dir) if args.ipc_dir else None,
+            mock=args.mock, players=args.players, scenario=args.scenario,
+            spectator_token=token, error_recovery=args.error_recovery,
+            expose_thoughts=args.expose_thoughts, strict_isolation=args.strict_isolation,
         )
+        await game.start()
+        port = game.bound_port
 
-    th = threading.Thread(target=_runner, name="pukey-gj-server", daemon=True)
-    th.start()
-    return th
+    ws_host = "[::1]" if args.ws_host == "::1" else args.ws_host
+    uri = args.uri or f"ws://{ws_host}:{port}"
+    app = None
+    started = False
+    try:
+        dest = urllib.parse.urlsplit(uri)
+        if (dest.scheme not in ("ws", "wss") or dest.hostname not in _LOCAL_HOSTS
+                or dest.username is not None or dest.query or dest.fragment):
+            raise ValueError("观战控制台只支持无 URL 凭据的本地 GameJack 服务")
+        app = Dashboard((args.host, args.port), uri, game_server=game, mock=args.mock,
+                        scenario=args.scenario, strict_isolation=args.strict_isolation)
+        if args.record_jsonl:
+            app.hub.set_record_path(args.record_jsonl)
+        threading.Thread(target=app.serve_forever, daemon=True).start()
+        started = True
+        web_host = "[::1]" if args.host == "::1" else args.host
+        url = f"http://{web_host}:{app.server_port}"
+        print(f"Pukey GameJack 1.0 dashboard: {url} (WS {uri})", flush=True)
+        if (args.open_browser or frozen) and not args.no_browser:
+            webbrowser.open(url)
+        await spectator_loop(uri, app.hub, token)
+    finally:
+        if app is not None:
+            if started:
+                await asyncio.to_thread(app.shutdown)
+            app.server_close()
+            await asyncio.to_thread(app.driver.stop)
+        if game is not None:
+            await game.stop()
 
 
 def main() -> None:
-    global GJ_URI
-    parser = argparse.ArgumentParser(description="GameJack Spectator & Human Directive Web UI for PUKEY GODDESS")
-    parser.add_argument("--uri", default="", help="GameJack WebSocket URI (default: ws://127.0.0.1:8767)")
-    parser.add_argument("--host", default="127.0.0.1", help="HTTP bind host (default: 127.0.0.1)")
-    parser.add_argument("--port", type=int, default=8780, help="HTTP bind port (default: 8780)")
-    parser.add_argument("--with-server", action="store_true", help="Also run pukey_gj_server in a background thread")
-    parser.add_argument("--no-server", action="store_true", help="Disable embedded pukey_gj_server (even in frozen exe)")
-    parser.add_argument("--auto-install", action="store_true", help="Best-effort install/update GameJackBridge mod on startup")
-    parser.add_argument("--no-auto-install", action="store_true", help="Skip auto-install on startup (even in frozen exe)")
-    parser.add_argument("--ws-host", default="127.0.0.1", help="Embedded GameJack WS host (default: 127.0.0.1)")
-    parser.add_argument("--ws-port", type=int, default=8767, help="Embedded GameJack WS port (default: 8767)")
-    parser.add_argument("--ipc-dir", default="", help="Optional override for GameJackBridge/ipc path")
-    parser.add_argument("--mock", action="store_true", help="Run embedded GameJack server in mock mode")
-    parser.add_argument("--scenario", choices=["duel", "search"], default="duel", help="Mock scenario for --with-server --mock")
-    parser.add_argument(
-        "--mcp-url",
-        default=os.environ.get("PGST_MCP_URL", "http://127.0.0.1:8781/mcp"),
-        help="MCP HTTP endpoint metadata exposed via /config and /mcp-config",
-    )
-    parser.add_argument(
-        "--token-file",
-        default=os.environ.get("PGST_TOKEN_FILE", ""),
-        help="Optional path to MCP bearer token file",
-    )
-    parser.add_argument(
-        "--record-jsonl",
-        default=os.environ.get("PGST_SPECTATOR_RECORD_JSONL", ""),
-        help="Optional JSONL path to stream-record state/thought/directive/pause/view_mode events",
-    )
-    parser.add_argument("--allow-omniscient", action="store_true", help="Explicitly enable omniscient spectator mode on embedded server (off by default)")
-    parser.add_argument("--open-browser", action="store_true", help="Open the spectator dashboard in the default browser")
-    parser.add_argument("--no-browser", action="store_true", help="Do not open browser automatically (even in frozen exe)")
-    args = parser.parse_args()
-
-    frozen = mod_manager.is_frozen()
-    do_auto_install = (args.auto_install or frozen) and not args.no_auto_install
-    do_with_server = (args.with_server or frozen) and not args.no_server
-    do_open_browser = (args.open_browser or frozen) and not args.no_browser
-
-    if do_auto_install:
-        try:
-            st = mod_manager.install_mod()
-            print(f"[mod] GameJackBridge ready at {st.get('ue4ss_mods_dir')}", flush=True)
-        except Exception as exc:
-            print(f"[mod] 自动安装跳过: {exc}", flush=True)
-
-    ws_uri = args.uri or f"ws://{args.ws_host}:{args.ws_port}"
-    GJ_URI = ws_uri
-    tok_file = args.token_file or str(BASE_DIR / "mcp_token.txt")
-    MCP_CFG["ws_uri"] = ws_uri
-    MCP_CFG["mcp_url"] = args.mcp_url
-    MCP_CFG["token_file"] = tok_file
-
-    if do_with_server:
-        _start_embedded_gj_server(
-            args.ws_host,
-            args.ws_port,
-            args.ipc_dir,
-            args.mock,
-            args.scenario,
-            allow_omniscient=bool(args.allow_omniscient),
-        )
-        time.sleep(0.3)
-
-    HUB.set_mcp_info(args.mcp_url, tok_file)
-    if args.record_jsonl:
-        HUB.set_record_path(args.record_jsonl)
-        print(f"Recording replay stream to {args.record_jsonl}", flush=True)
-
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    t = threading.Thread(target=server.serve_forever, daemon=True)
-    t.start()
-    url = f"http://{args.host}:{args.port}"
-    print(f"Pukey Spectator Web running at {url} -> {ws_uri}", flush=True)
-    if do_open_browser:
-        threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+    parser = argparse.ArgumentParser(description="GameJack 1.0 local spectator and built-in AI dashboard")
+    parser.add_argument("--uri", default="", help="Existing loopback GameJack server URI")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8780, help="Local dashboard port")
+    parser.add_argument("--with-server", action="store_true", help="Start an embedded GameJack server")
+    parser.add_argument("--no-server", action="store_true", help="Use an external server even in frozen mode")
+    parser.add_argument("--auto-install", action="store_true")
+    parser.add_argument("--no-auto-install", action="store_true")
+    parser.add_argument("--ws-host", default=os.getenv("GJ_HOST", "127.0.0.1"))
+    parser.add_argument("--ws-port", type=int, help="GameJack port (default GJ_PORT or 8767)")
+    parser.add_argument("--ipc-dir", default="")
+    parser.add_argument("--players", type=int, choices=[1, 2], default=int(os.getenv("GJ_PLAYERS", "1")))
+    parser.add_argument("--error-recovery", choices=["stop", "legal_list", "silent"],
+                        default=os.getenv("GJ_ERROR_RECOVERY", "legal_list"))
+    parser.add_argument("--mock", action="store_true", default=os.getenv("GJ_MOCK") == "1",
+                        help="Use embedded mock service; do not touch game files")
+    parser.add_argument("--scenario", choices=["duel", "search"], default=os.getenv("GJ_SCENARIO", "duel"))
+    parser.add_argument("--record-jsonl", default="", help="Append private dashboard history to local JSONL")
+    views = parser.add_mutually_exclusive_group()
+    views.add_argument("--allow-omniscient", action="store_true", help="Generate an in-memory read-only credential")
+    views.add_argument("--strict-isolation", action="store_true", help="Disable privileged spectator access")
+    parser.add_argument("--expose-thoughts", choices=sorted(ALLOWED_THOUGHT_EXPOSURE), default="off",
+                        help="Show action notes to spectators (public includes unauthenticated observers)")
+    parser.add_argument("--open-browser", action="store_true")
+    parser.add_argument("--no-browser", action="store_true")
     try:
-        asyncio.run(spectator_loop(ws_uri))
+        asyncio.run(run_dashboard(parser.parse_args()))
     except KeyboardInterrupt:
-        AI_DRIVER.stop()
-        server.shutdown()
+        pass
 
 
 if __name__ == "__main__":

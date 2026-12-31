@@ -30,26 +30,23 @@ jobs:
         with:
           repository: Chunmyao/gamejack-protocol
           path: gamejack-protocol
+          ref: 03e612f00a6cafa3dca11b505ac4c33f6d848fd5
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Install build dependencies
-        run: python -m pip install --upgrade pip websockets pyinstaller
+        run: python -m pip install --upgrade pip ../gamejack-protocol/sdk/python pyinstaller
       - name: Run offline unit & protocol tests
         run: python test_pukey_server.py
+      - name: Run gj check against single and dual seat mocks
+        run: python check_mock.py
       - name: Build PukeyGoddess-AI-Windows.exe
-        run: |
-          python -m PyInstaller --noconfirm --clean --onefile --console `
-            --name "PukeyGoddess-AI-Windows" `
-            --add-data "ue4ss_mod/GameJackBridge/scripts;ue4ss_mod/GameJackBridge/scripts" `
-            --hidden-import "pukey_gj_server" `
-            --hidden-import "builtin_ai_driver" `
-            --hidden-import "mod_manager" `
-            pukey_spectator_web.py
+        run: ./tools/build_exe.ps1
       - name: Smoke test Windows executable
         shell: python
         run: |
-          import http.client, json, subprocess, time
+          import http.client, json, re, subprocess, time
+          token = ""
           proc = subprocess.Popen(
               [
                   "dist/PukeyGoddess-AI-Windows.exe",
@@ -63,7 +60,7 @@ jobs:
           def fetch(path):
               conn = http.client.HTTPConnection("127.0.0.1", 8789, timeout=3)
               try:
-                  conn.request("GET", path)
+                  conn.request("GET", path, headers={"Authorization": f"Bearer {token}"} if token else {})
                   resp = conn.getresponse()
                   return resp.status, resp.read().decode("utf-8", errors="ignore")
               finally:
@@ -71,6 +68,9 @@ jobs:
           try:
               for _ in range(40):
                   try:
+                      status, html = fetch("/")
+                      assert status == 200
+                      token = re.search(r'<meta name="gj-web-token" content="([^"]+)"', html)[1]
                       status, body = fetch("/ai/status")
                       assert status == 200
                       data = json.loads(body)
@@ -121,6 +121,15 @@ jobs:
               "pukey_spectator_web.py",
               "builtin_ai_driver.py",
               "mod_manager.py",
+              "pukey_game.py",
+              "pukey_ipc.py",
+              "schema_checks.py",
+              "check_mock.py",
+              "test_pukey_server.py",
+              "test_driver_v1.py",
+              "test_ipc_v1.py",
+              "test_web_v1.py",
+              "LICENSE",
               "requirements.txt",
               "start.bat",
               "start_suite.bat",
@@ -131,7 +140,7 @@ jobs:
               "README.md",
           ]
           note = (
-              f"酒鬼女神的酒诡 (PUKEY GODDESS SHOT TRICK) — GameJack v0.4 AI 桥接工具 ({tag})\n\n"
+              f"酒鬼女神的酒诡 (PUKEY GODDESS SHOT TRICK) — GameJack v1.0 AI 桥接工具 ({tag})\n\n"
               "前置要求：游戏目录 PUKEY_GODDESS_SHOT_TRICK\\Binaries\\Win64\\ 下需已安装 RE-UE4SS。\n\n"
               "使用方式（Windows）：\n"
               "1. 双击 start.bat（首次运行会自动创建本地 .venv 并安装依赖）。\n"
@@ -175,19 +184,17 @@ jobs:
           > **前置要求**：游戏目录 `PUKEY_GODDESS_SHOT_TRICK\Binaries\Win64\` 下需已安装 RE-UE4SS。
 
           1. **下载运行**
-             - **Windows 单文件版（免 Python）**：直接双击 **`PukeyGoddess-AI-Windows.exe`**（自动更新 Mod、启动内嵌 GameJack v0.4 服务端并打开观战控制台）。
-             - **源码/脚本版**：解压 `*-scripts.zip`，双击 `start.bat`（或用 `start_suite.ps1` 拉起含 MCP 网关的完整套件）。
+             - **Windows 单文件版（免 Python）**：直接双击 **`PukeyGoddess-AI-Windows.exe`**（自动更新 Mod、启动内嵌 GameJack v1.0 服务端并打开观战控制台）。
+             - **源码/脚本版**：解压 `*-scripts.zip`，双击 `start.bat`（或用 `start_suite.ps1 -Mock` 仅运行演示）。
           2. **启动并接入**：网页打开后点右上角 **`接入 AI`** → **`启动游戏`** → 选模型服务商（DeepSeek / OpenAI / Gemini / Claude / OpenRouter / 自定义 OpenAI 兼容端点）填 API Key 点 **`启动内置 AI`**（或切换标签页复制 MCP 配置）。
           3. **高级设置**：在弹窗内可展开 **「高级设置」** 调节错误恢复模式（`legal_list` / `stop` / `silent`）、高危菜单保护（默认拦截「删除存档」等操作）、4 套 AI 性格预设、出招节奏与上下文记忆轮数。
           4. **恢复原版**：在 **`接入 AI`** 弹窗点 **`卸载 Mod`**（或运行 `uninstall_mod.bat`）。
 
           ## 本版本范围
 
-          - 完整支持 `player_1` 单人位全流程实机闭环（标题菜单 → 3D 酒吧探索 → 酒桌决斗防剧透 → 弃牌与规则描述 → 结算返回标题）与 11/11 离线协议测试。
-          - 恶魔酒保位（`player_2`）协议结构已预留，实机接管计划在后续版本推进。
-
-          - *提示*：可执行文件未签名，首次运行若被 Windows SmartScreen 拦截请手动放行。
-          - *隐私*：API Key 仅保存在当前进程内存，不写盘、不进回放。不包含游戏本体与反编译文件。
+          - GameJack 1.0，Python SDK、UE4SS 文件桥和网页需一起升级。外部 MCP 改用 SDK 的 `gj mcp` 标准输入输出模式。
+          - 单、双席位均有模拟验收。模拟酒桌仅用于接入与流程演示，不代表实机完整胜负结算。实机酒保位仍为预留功能。
+          - 默认仅开放本机普通观战。导出的回放可能包含受限视角数据，请谨慎分享。
           EOF
           if gh release view "$TAG_NAME" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" release-assets/* --repo "${{ github.repository }}" --clobber
@@ -195,6 +202,6 @@ jobs:
           else
             gh release create "$TAG_NAME" release-assets/* \
               --repo "${{ github.repository }}" \
-              --title "PUKEY GODDESS SHOT TRICK — GameJack v0.4 Bridge $TAG_NAME" \
+              --title "PUKEY GODDESS SHOT TRICK — GameJack v1.0 Bridge $TAG_NAME" \
               --notes-file release_notes.md
           fi

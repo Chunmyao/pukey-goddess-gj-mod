@@ -1,248 +1,42 @@
-"""Offline conformance, 3D exploration & dual-seat isolation tests for pukey_gj_server.py.
-
-Run directly:
-    ../gamejack-protocol/.venv/Scripts/python.exe test_pukey_server.py
-"""
+"""Offline GameJack 1.0 regression suite. Run with python test_pukey_server.py."""
 
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
+import os
+import re
 import sys
-from contextlib import asynccontextmanager
+import unittest
 from pathlib import Path
-from typing import AsyncIterator
+from unittest.mock import patch
+
+from gamejack import GameJackClient, run_v10_conformance
+
+import schema_checks
+from schema_checks import validate
+from pukey_game import (
+    UI_MODES, MockStateBackend, PukeyGame, _build_available_actions, _diff_state_events,
+)
+from pukey_gj_server import make_server
 
 ROOT = Path(__file__).resolve().parent
-GJ_ROOT = ROOT.parent / "gamejack-protocol"
-VENV_SITE = GJ_ROOT / ".venv" / "Lib" / "site-packages"
-for p in (ROOT, GJ_ROOT, VENV_SITE):
-    if p.exists() and str(p) not in sys.path:
-        sys.path.insert(0, str(p))
-
-import websockets
-
-from conformance.check_server import run_checks
-import re
-from pukey_gj_server import (
-    UI_MODES,
-    MockStateBackend,
-    PukeyGameJackServer,
-    _build_available_actions,
-    _build_frame,
-    _diff_state_events,
-)
+schema_checks.install_wire_checks()
 
 
-@asynccontextmanager
-async def _run_mock_server(
-    players: int = 1,
-    scenario: str = "duel",
-    *,
-    allow_omniscient: bool = False,
-    spectator_token: str | None = None,
-    control_token: str | None = None,
-) -> AsyncIterator[str]:
-    gj = PukeyGameJackServer(
-        MockStateBackend(players=players, scenario=scenario),
-        players=players,
-        allow_omniscient=allow_omniscient,
-        spectator_token=spectator_token,
-        control_token=control_token,
-    )
-    server = await websockets.serve(gj.handle_ws, "127.0.0.1", 0, process_request=gj.process_request)
-    port = server.sockets[0].getsockname()[1]
-    try:
-        yield f"ws://127.0.0.1:{port}"
-    finally:
-        server.close()
-        await server.wait_closed()
+def fixture_frame(raw, seat="player_1", view=None):
+    """Drive actual SDK projections, including default omission of empty fields."""
+    game = PukeyGame(MockStateBackend(), 2)
+    game.add_player("A")
+    game.add_player("B")
+    game.phase = "playing"
+    game.raw = raw
+    game.active_seat = raw.get("active_seat", "player_1")
+    return validate(game.build_spectator_frame(view) if view else game.build_frame(seat))
 
 
-async def test_1_single_player_anti_spoiler() -> None:
-    async with _run_mock_server(players=1, scenario="duel", allow_omniscient=True, spectator_token="god_tok") as uri:
-        async with websockets.connect(uri, proxy=None) as ws_p:
-            await ws_p.send(json.dumps({"type": "join", "protocol": "0.2", "name": "TestAI"}))
-            joined = json.loads(await ws_p.recv())
-            assert joined["type"] == "joined" and joined.get("rules_summary")
-            frame_p = json.loads(await ws_p.recv())
-            glasses_p = frame_p["world"]["glasses"]
-            assert len(glasses_p) == 3
-            assert glasses_p[0]["known"] is True and glasses_p[0]["drink"]["drink_id"] == 10
-            assert glasses_p[1]["known"] is False and glasses_p[1]["drink"] is None
-            assert glasses_p[2]["known"] is False and glasses_p[2]["drink"] is None
-            raw_p = json.dumps(frame_p)
-            assert "god_view" not in frame_p
-            assert "omniscient_drink" not in raw_p and "bartender_drink" not in raw_p
-
-        async with websockets.connect(uri, proxy=None) as ws_pub:
-            await ws_pub.send(
-                json.dumps({"type": "spectate", "protocol": "0.2", "name": "Pub", "spectator_view": "public"})
-            )
-            ack = json.loads(await ws_pub.recv())
-            assert ack["type"] == "spectating" and ack["spectator_view"] == "public"
-            frame_pub = json.loads(await ws_pub.recv())
-            raw_pub = json.dumps(frame_pub)
-            assert "god_view" not in frame_pub
-            assert frame_pub["available_actions"] == []
-            assert frame_pub["world"]["glasses"][1]["drink"] is None
-            assert frame_pub["world"]["glasses"][2]["drink"] is None
-            assert "omniscient_drink" not in raw_pub and "bartender_drink" not in raw_pub
-
-        async with websockets.connect(uri, proxy=None) as ws_no_tok:
-            await ws_no_tok.send(
-                json.dumps({"type": "spectate", "protocol": "0.2", "name": "NoTok", "spectator_view": "omniscient"})
-            )
-            ack_nt = json.loads(await ws_no_tok.recv())
-            assert ack_nt["type"] == "spectating" and ack_nt["spectator_view"] == "public"
-
-        async with websockets.connect(uri, proxy=None) as ws_god:
-            await ws_god.send(
-                json.dumps({"type": "spectate", "protocol": "0.2", "name": "God", "spectator_view": "omniscient", "spectator_token": "god_tok"})
-            )
-            ack = json.loads(await ws_god.recv())
-            assert ack["type"] == "spectating" and ack["spectator_view"] == "omniscient"
-            frame_god = json.loads(await ws_god.recv())
-            assert frame_god["available_actions"] == []
-            g_god = frame_god["god_view"]["glasses"]
-            assert [g["true_drink"]["drink_id"] for g in g_god] == [10, 20, 40]
-
-    print("[PASS] 1. 单人对决防剧透隔离（玩家/公开观战均不泄暗杯与恶魔视角，上帝视角可见全部 3 杯）")
-
-
-async def test_2_single_player_blackbox_conformance() -> None:
-    async with _run_mock_server(players=1, scenario="duel") as uri:
-        code = await run_checks(uri=uri, players=1, skip_spectate=False, timeout=5.0, check_v03=True)
-        assert code == 0, f"check_server.py (1P) failed with exit code {code}"
-    print("[PASS] 2. 单人黑盒合规体检 (check_server.py --players 1 --check-v03) 通过")
-
-
-async def test_3_search_mode_hotspots_and_anti_spoiler() -> None:
-    async with _run_mock_server(players=1, scenario="search", allow_omniscient=True) as uri:
-        async with websockets.connect(uri, proxy=None) as ws_p, websockets.connect(uri, proxy=None) as ws_god:
-            await ws_p.send(json.dumps({"type": "join", "protocol": "0.2", "name": "Explorer"}))
-            j1 = json.loads(await ws_p.recv())
-            fp = json.loads(await ws_p.recv())
-
-            await ws_god.send(
-                json.dumps({"type": "spectate", "protocol": "0.2", "name": "God", "spectator_view": "omniscient"})
-            )
-            _ = json.loads(await ws_god.recv())
-            fg = json.loads(await ws_god.recv())
-
-            # Player frame must list spots by name WITHOUT leaking hidden soul IDs.
-            assert fp["world"]["mode"] == "search_mode"
-            assert fp["world"]["search"]["remaining_searches"] == 3
-            spots = [s["spot"] for s in fp["world"]["search"]["spots"]]
-            assert spots == ["Gramophone", "CounterShelf", "DoorToBar"]
-            raw_p = json.dumps(fp)
-            assert "Soul_Greed_01" not in raw_p and "Soul_Blessed" not in raw_p
-            assert "omniscient_soul_id" not in raw_p
-
-            # Omniscient spectator DOES see hidden soul assignments.
-            god_map = {s["spot"]: s["true_soul_id"] for s in fg["god_view"]["search_spots"]}
-            assert god_map["Gramophone"] == "Soul_Greed_01"
-            assert god_map["CounterShelf"] == "Soul_Blessed"
-            assert god_map["DoorToBar"] is None
-
-            # Verify unauthenticated takeover while active seat is online is rejected with seat_occupied.
-            async with websockets.connect(uri, proxy=None) as ws_unauth:
-                await ws_unauth.send(json.dumps({"type": "join", "protocol": "0.2", "name": "Intruder"}))
-                err_occ = json.loads(await ws_unauth.recv())
-                assert err_occ["type"] == "error" and err_occ["error"] == "seat_occupied", err_occ
-
-            # Verify authenticated reconnect with seat_token succeeds and search_interact works.
-            tok = None
-            async with websockets.connect(uri, proxy=None) as ws_act:
-                await ws_act.send(json.dumps({"type": "join", "protocol": "0.2", "name": "Explorer2", "seat_token": j1["seat_token"]}))
-                j2 = json.loads(await ws_act.recv())
-                tok = j2["seat_token"]
-                f2 = json.loads(await ws_act.recv())
-                act_names = [a["action"] for a in f2["available_actions"]]
-                assert act_names == ["search_interact"]
-                await ws_act.send(
-                    json.dumps(
-                        {
-                            "type": "semantic_action",
-                            "seat_token": tok,
-                            "action_id": "srch_001",
-                            "frame_id": f2["frame_id"],
-                            "action": "search_interact",
-                            "params": {"spot": "Gramophone"},
-                        }
-                    )
-                )
-                ack = json.loads(await ws_act.recv())
-                assert ack["ok"] is True, f"search_interact failed: {ack}"
-                f3 = json.loads(await ws_act.recv())
-                assert f3["world"]["search"]["remaining_searches"] == 2
-                gramo = next(s for s in f3["world"]["search"]["spots"] if s["spot"] == "Gramophone")
-                assert gramo["interacted"] is True and gramo["can_interact"] is False
-                assert gramo["area"] == "bar" and "name_zh" not in gramo
-
-    print("[PASS] 3. 3D 探索房间 (search_mode) 地点抽象、防剧透与交互验证通过")
-
-
-async def test_4_dual_seat_isolation_and_conformance() -> None:
-    # Symmetric isolation test
-    async with _run_mock_server(players=2, scenario="duel") as uri:
-        async with websockets.connect(uri, proxy=None) as ws1, websockets.connect(uri, proxy=None) as ws2:
-            await ws1.send(json.dumps({"type": "join", "protocol": "0.2", "name": "Human"}))
-            j1 = json.loads(await ws1.recv())
-            assert j1["seat_id"] == "player_1"
-            w1 = json.loads(await ws1.recv())
-            assert w1["world"]["status"] == "waiting"
-
-            await ws2.send(json.dumps({"type": "join", "protocol": "0.2", "name": "Demon"}))
-            j2 = json.loads(await ws2.recv())
-            assert j2["seat_id"] == "player_2"
-
-            # Both seats receive the playing broadcast frame.
-            f1 = json.loads(await ws1.recv())
-            f2 = json.loads(await ws2.recv())
-            assert f1["world"]["status"] == "playing" and f2["world"]["status"] == "playing"
-
-            # player_1 sees left drink + own hand, NOT center/right.
-            assert f1["world"]["glasses"][0]["known"] is True and f1["world"]["glasses"][0]["drink"]["drink_id"] == 10
-            assert f1["world"]["glasses"][1]["known"] is False and f1["world"]["glasses"][1]["drink"] is None
-            assert f1["world"]["glasses"][2]["known"] is False and f1["world"]["glasses"][2]["drink"] is None
-            assert "hand" in f1["self"]["private"]
-            assert len(f1["available_actions"]) == 1 and f1["available_actions"][0]["action"] == "select_glass"
-
-            # player_2 (bartender) sees center drink ONLY, NOT left/right, NOT player_1's hand.
-            assert f2["world"]["glasses"][0]["known"] is False and f2["world"]["glasses"][0]["drink"] is None
-            assert f2["world"]["glasses"][1]["known"] is True and f2["world"]["glasses"][1]["drink"]["drink_id"] == 20
-            assert f2["world"]["glasses"][2]["known"] is False and f2["world"]["glasses"][2]["drink"] is None
-            assert f2["self"]["private"] == {}
-            assert "hand" not in f2["world"]["opponents"][0]
-            assert "private" not in f2["world"]["opponents"][0]
-            assert f2["available_actions"] == []
-
-            # player_2 acting out of turn -> not_your_turn
-            await ws2.send(
-                json.dumps(
-                    {
-                        "type": "semantic_action",
-                        "seat_token": j2["seat_token"],
-                        "action_id": "p2_early",
-                        "frame_id": f2["frame_id"],
-                        "action": "bartender_select_glass",
-                        "params": {"slot": "right"},
-                    }
-                )
-            )
-            ack_early = json.loads(await ws2.recv())
-            assert ack_early["ok"] is False and ack_early["error"] == "not_your_turn"
-
-    # Full black-box 2-player check (0 skipped!)
-    async with _run_mock_server(players=2, scenario="duel") as uri:
-        code = await run_checks(uri=uri, players=2, skip_spectate=False, timeout=5.0, check_v03=True)
-        assert code == 0, f"check_server.py (2P) failed with exit code {code}"
-
-    print("[PASS] 4. 双座位（人类+恶魔）双向视角隔离与黑盒合规体检 (8/8 零跳过) 通过")
-
-
-def test_5_ui_widget_modes_and_back_actions() -> None:
+def check_widgets() -> dict:
     cases = [
         ("title_menu", ["新游戏", "设置", "制作人员", "退出游戏"], False),
         ("difficulty_select", ["普通难度", "困难难度", "确认", "取消"], True),
@@ -271,12 +65,12 @@ def test_5_ui_widget_modes_and_back_actions() -> None:
             },
         }
         acts = _build_available_actions(raw, "player_1")
-        names = [a["action"] for a in acts]
+        names = [a["name"] for a in acts]
         assert "click_nav" in names, f"{mode}: missing click_nav"
-        cn = next(a for a in acts if a["action"] == "click_nav")
+        cn = next(a for a in acts if a["name"] == "click_nav")
         assert cn["params"]["button_index"] == {"type": "enum", "values": list(range(len(labels)))}
         assert ("ui_back" in names) is expect_back, f"{mode}: ui_back mismatch (got {names})"
-    # Verify locked/disabled buttons keep their index slot but are excluded from available_actions.
+    # Verify locked/disabled buttons keep their index slot but are excluded from actions.
     locked_raw = {
         "mode": "title_menu",
         "active_seat": "player_1",
@@ -291,9 +85,9 @@ def test_5_ui_widget_modes_and_back_actions() -> None:
         },
     }
     locked_acts = _build_available_actions(locked_raw, "player_1")
-    locked_cn = next(a for a in locked_acts if a["action"] == "click_nav")
+    locked_cn = next(a for a in locked_acts if a["name"] == "click_nav")
     assert locked_cn["params"]["button_index"] == {"type": "enum", "values": [0, 2]}
-    assert "[危险]" in locked_cn["desc"]
+    assert "[危险]" in locked_cn["description"]
     comic_raw = {
         "mode": "comic_event",
         "active_seat": "player_1",
@@ -305,27 +99,27 @@ def test_5_ui_widget_modes_and_back_actions() -> None:
             "buttons": [{"index": 0, "label": "跳过", "class_name": "WB_Common_SkipButton_C"}],
         },
     }
-    comic_acts = [a["action"] for a in _build_available_actions(comic_raw, "player_1")]
+    comic_acts = [a["name"] for a in _build_available_actions(comic_raw, "player_1")]
     assert "dialogue_next" in comic_acts and "click_nav" in comic_acts, f"comic_event mismatch: {comic_acts}"
     # Verify open_game_menu only appears in search_mode when can_open_game_menu is explicitly True.
     s_no_menu = _build_available_actions(
         {"mode": "search_mode", "active_seat": "player_1", "search": {"spots": [{"point_id": 15, "can_interact": True}]}},
         "player_1",
     )
-    assert [a["action"] for a in s_no_menu] == ["search_interact"]
+    assert [a["name"] for a in s_no_menu] == ["search_interact"]
     s_with_menu = _build_available_actions(
         {"mode": "search_mode", "active_seat": "player_1", "can_open_game_menu": True, "search": {"spots": [{"point_id": 15, "can_interact": True}]}},
         "player_1",
     )
-    assert [a["action"] for a in s_with_menu] == ["search_interact", "open_game_menu"]
+    assert [a["name"] for a in s_with_menu] == ["search_interact", "open_game_menu"]
     trick_raw = {
         "mode": "trick_phase",
         "active_seat": "player_1",
         "hand": [{"index": 0, "skill_id": 1, "name": "查验", "sealed": False, "can_select": True}],
         "glasses": [{"slot": "left", "present": True, "selected_by": "none"}],
     }
-    trick_acts = [a["action"] for a in _build_available_actions(trick_raw, "player_1")]
-    assert "use_trick" in trick_acts and "skip_trick" in trick_acts and "select_glass" not in trick_acts, (
+    trick_acts = [a["name"] for a in _build_available_actions(trick_raw, "player_1")]
+    assert "use_trick" in trick_acts and "skip_trick" in trick_acts and "pick_cup" not in trick_acts, (
         f"trick_phase mismatch: {trick_acts}"
     )
     trick_target_raw = {
@@ -338,276 +132,18 @@ def test_5_ui_widget_modes_and_back_actions() -> None:
             {"slot": "right", "present": True, "selected_by": "none"},
         ],
     }
-    trick_target_acts = [a["action"] for a in _build_available_actions(trick_target_raw, "player_1")]
-    assert trick_target_acts == ["select_glass", "cancel_trick"], f"trick_target mismatch: {trick_target_acts}"
+    trick_target_acts = [a["name"] for a in _build_available_actions(trick_target_raw, "player_1")]
+    assert trick_target_acts == ["pick_cup", "cancel_trick"], f"trick_target mismatch: {trick_target_acts}"
     # Cross-check: every widget kind declared in main.lua detect_top_ui() must exist in UI_MODES.
     lua_src = (ROOT / "ue4ss_mod" / "GameJackBridge" / "scripts" / "main.lua").read_text(encoding="utf-8")
     m_block = re.search(r"local priority = \{(.*?)\n\s*\}", lua_src, re.S)
     assert m_block, "detect_top_ui priority table not found in main.lua"
     lua_kinds = set(re.findall(r'^\s*\{\s*"[^"]+"\s*,\s*"([^"]+)"', m_block.group(1), re.M))
-    missing_in_py = lua_kinds - UI_MODES
-    assert not missing_in_py, f"main.lua widget kinds missing from pukey_gj_server.UI_MODES: {missing_in_py}"
-    print(
-        f"[PASS] 5. 全量 UI 控件模式与返回动作 + Lua/Python 一致性测试 "
-        f"({len(cases) + 2}/{len(cases) + 2} 种界面, {len(lua_kinds)} 个 Lua 控件全覆盖)"
-    )
+    assert not (lua_kinds - UI_MODES)
+    return locked_raw
 
 
-async def test_6_waiting_race_diff_events_and_stale_dialogue() -> None:
-    # 1) duel_waiting / idle exposes `wait` action.
-    for m in ("duel_waiting", "idle"):
-        acts = _build_available_actions({"mode": m, "active_seat": "player_1"}, "player_1")
-        assert [a["action"] for a in acts] == ["wait"], f"{m} should expose wait, got {acts}"
-
-    # 2) Stale dialogue text/visible is cleared outside dialogue/comic_event.
-    stale_frame = _build_frame(
-        {
-            "mode": "select_glass",
-            "active_seat": "player_1",
-            "in_main_game": True,
-            "dialogue": {"visible": True, "waiting_for_next": False, "text": "残留旧台词"},
-        },
-        frame_id=10,
-    )
-    assert stale_frame["world"]["dialogue"] == {"visible": False, "waiting_for_next": False, "text": ""}
-
-    # 3) Diff events cover coins, alcohol_max change, and exact-max bust.
-    prev = {
-        "mode": "select_glass",
-        "round": 1,
-        "coins": 116,
-        "player": {"alcohol": 1, "alcohol_max": 15, "busted": False},
-        "bartender": {"alcohol": 1, "alcohol_max": 13, "busted": False},
-    }
-    curr = {
-        "mode": "search_mode",
-        "round": 1,
-        "coins": 132,
-        "player": {"alcohol": 2, "alcohol_max": 15, "busted": False},
-        "bartender": {"alcohol": 6, "alcohol_max": 6, "busted": True},
-        "search": {"remaining_searches": 1, "max_searches": 1},
-    }
-    ev_texts = "\n".join(e["text"] for e in _diff_state_events(prev, curr, "player_1"))
-    assert "116 → 132（+16）" in ev_texts, ev_texts
-    assert "上限变化：13 → 6" in ev_texts, ev_texts
-    assert "触发 Bust（6/6）（达到上限即爆）" in ev_texts, ev_texts
-    assert "进入酒吧探索模式" in ev_texts, ev_texts
-
-    # 4) dialogue_next race absorption & wait action over live WS.
-    backend = MockStateBackend(players=1, scenario="duel")
-    backend.mode = "dialogue"
-    gj = PukeyGameJackServer(backend, players=1)
-    server = await websockets.serve(gj.handle_ws, "127.0.0.1", 0)
-    port = server.sockets[0].getsockname()[1]
-    try:
-        async with websockets.connect(f"ws://127.0.0.1:{port}", proxy=None) as ws:
-            await ws.send(json.dumps({"type": "join", "protocol": "0.2", "name": "RaceTester"}))
-            joined = json.loads(await ws.recv())
-            tok = joined["seat_token"]
-            f0 = json.loads(await ws.recv())
-            assert f0["world"]["mode"] == "dialogue"
-
-            # Backend advances to duel_waiting BEFORE dialogue_next arrives.
-            backend.mode = "duel_waiting"
-            await ws.send(
-                json.dumps(
-                    {
-                        "type": "semantic_action",
-                        "seat_token": tok,
-                        "action_id": "race_dlg_1",
-                        "frame_id": f0["frame_id"],
-                        "action": "dialogue_next",
-                        "params": {},
-                    }
-                )
-            )
-            ack1 = json.loads(await ws.recv())
-            assert ack1["ok"] is True, f"dialogue_next race should be absorbed: {ack1}"
-            f1 = json.loads(await ws.recv())
-            assert f1["world"]["mode"] == "duel_waiting"
-            assert [a["action"] for a in f1["available_actions"]] == ["wait"]
-
-            # Calling `wait` succeeds and returns refreshed frame.
-            await ws.send(
-                json.dumps(
-                    {
-                        "type": "semantic_action",
-                        "seat_token": tok,
-                        "action_id": "wait_1",
-                        "frame_id": f1["frame_id"],
-                        "action": "wait",
-                        "params": {},
-                    }
-                )
-            )
-            ack2 = json.loads(await ws.recv())
-            assert ack2["ok"] is True, f"wait action failed: {ack2}"
-            _f2 = json.loads(await ws.recv())
-    finally:
-        server.close()
-        await server.wait_closed()
-
-    print("[PASS] 6. 第三轮回归：duel_waiting wait 动作、对话残留清理、差分事件与 dialogue_next 竞态吸收通过")
-
-
-async def test_7_strict_isolation_and_canary_guards() -> None:
-    """Verify canary secrets, UE5 class_name stripping, prefix filtering, and --strict-isolation downgrade."""
-    canary_raw = {
-        "mode": "game_menu",
-        "in_main_game": False,
-        "seed": "CANARY_SEED_999",
-        "thought": "CANARY_THOUGHT_888",
-        "debug_extra": "CANARY_DEBUG_777",
-        "_internal_trace": "CANARY_INTERNAL_666",
-        "omniscient_extra": "CANARY_OMNI_555",
-        "ui": {
-            "kind": "game_menu",
-            "class_name": "WBP_CANARY_WIDGET_CLASS",
-            "text": "Menu",
-            "debug_widget_id": "CANARY_WDBG_444",
-            "buttons": [
-                {"index": 0, "label": "Back", "class_name": "WBP_CANARY_BTN_CLASS"},
-                {"index": 1, "label": "Quit", "class_name": "WBP_CANARY_BTN_CLASS_2"},
-            ],
-        },
-        "glasses": [
-            {
-                "slot": "left",
-                "present": True,
-                "selected_by": "none",
-                "opened_to_player": False,
-                "known_to_bartender": True,
-                "multiplier": 1.0,
-                "visible_drink": None,
-                "bartender_drink": {"id": 99, "name": "CANARY_BARTENDER_DRINK", "alcohol": 5},
-                "omniscient_drink": {"id": 99, "name": "CANARY_OMNI_DRINK", "alcohol": 5},
-            }
-        ],
-        "search": {
-            "active": True,
-            "is_lose": False,
-            "remaining_searches": 2,
-            "max_searches": 3,
-            "spots": [
-                {
-                    "point_id": 11,
-                    "label": "Inspect",
-                    "interacted": False,
-                    "can_interact": True,
-                    "inside_fam_room": True,
-                    "focused": False,
-                    "omniscient_soul_id": "CANARY_SOUL_SECRET",
-                }
-            ],
-        },
-    }
-
-    canaries = [
-        "CANARY_SEED_999",
-        "CANARY_THOUGHT_888",
-        "CANARY_DEBUG_777",
-        "CANARY_INTERNAL_666",
-        "CANARY_OMNI_555",
-        "CANARY_WDBG_444",
-        "WBP_CANARY_WIDGET_CLASS",
-        "WBP_CANARY_BTN_CLASS",
-        "CANARY_OMNI_DRINK",
-        "CANARY_SOUL_SECRET",
-    ]
-
-    for seat_id, is_spec in (("player_1", False), ("player_2", False), ("player_1", True)):
-        f = _build_frame(
-            canary_raw,
-            frame_id=1,
-            seat_id=seat_id,
-            ready=True,
-            spectator=is_spec,
-            spectator_view="public",
-        )
-        blob = json.dumps(f, ensure_ascii=False)
-        for c in canaries:
-            assert c not in blob, f"Canary leaked to seat={seat_id} spec={is_spec}: {c}"
-        if seat_id == "player_1":
-            assert "CANARY_BARTENDER_DRINK" not in blob, "bartender_drink leaked to player_1/public"
-            ui = f["world"]["ui"]
-            assert ui is not None and "class_name" not in ui
-            assert all("class_name" not in b for b in ui["buttons"])
-            assert "WBP_CANARY_WIDGET_CLASS" not in f["summary_text"]
-
-    # Omniscient spectator still gets god_view when explicitly enabled.
-    f_omni = _build_frame(canary_raw, frame_id=1, ready=True, spectator=True, spectator_view="omniscient")
-    assert "god_view" in f_omni
-    assert f_omni["god_view"]["glasses"][0]["true_drink"]["name"] == "CANARY_OMNI_DRINK"
-    assert f_omni["god_view"]["search_spots"][0]["true_soul_id"] == "CANARY_SOUL_SECRET"
-
-    # Strict isolation mode must downgrade omniscient spectator requests to public.
-    gj = PukeyGameJackServer(MockStateBackend(players=1, scenario="duel"), players=1, allow_omniscient=False)
-    server = await websockets.serve(gj.handle_ws, "127.0.0.1", 0)
-    port = server.sockets[0].getsockname()[1]
-    uri = f"ws://127.0.0.1:{port}"
-    try:
-        async with websockets.connect(uri, proxy=None) as ws_p:
-            await ws_p.send(json.dumps({"type": "join", "protocol": "0.2", "name": "StrictP1"}))
-            assert json.loads(await ws_p.recv())["type"] == "joined"
-            _ = json.loads(await ws_p.recv())
-
-            async with websockets.connect(uri, proxy=None) as ws:
-                await ws.send(json.dumps({"type": "spectate", "protocol": "0.2", "spectator_view": "omniscient"}))
-                ack = json.loads(await ws.recv())
-                assert ack["type"] == "spectating" and ack["spectator_view"] == "public", ack
-                frame = json.loads(await ws.recv())
-                assert frame["spectator_view"] == "public"
-                assert "god_view" not in frame
-                assert frame["world"]["glasses"][1]["drink"] is None
-                assert frame["world"]["glasses"][2]["drink"] is None
-                assert "omniscient_drink" not in json.dumps(frame)
-    finally:
-        server.close()
-        await server.wait_closed()
-
-    print("[PASS] 7. 严格隔离与金丝雀防泄漏：前缀过滤、UE5 类名剥离与 --strict-isolation 降级通过")
-
-
-async def test_8_v04_protocol_feedback_and_get_asset() -> None:
-    async with _run_mock_server(players=1, scenario="search") as uri:
-        async with websockets.connect(uri, proxy=None) as ws:
-            await ws.send(json.dumps({"type": "join", "protocol": "0.4", "name": "V04Probe"}))
-            joined = json.loads(await ws.recv())
-            assert joined["type"] == "joined" and joined["protocol"] == "0.4"
-            tok = joined["seat_token"]
-            f1 = json.loads(await ws.recv())
-            assert f1["protocol"] == "0.4"
-
-            # Verify get_asset returns standard RFC-v0.4 asset_not_found error.
-            await ws.send(json.dumps({"type": "get_asset", "seat_token": tok, "asset_id": "sprite:missing"}))
-            err = json.loads(await ws.recv())
-            assert err["type"] == "error" and err["error"] == "asset_not_found"
-
-            # Verify action_ack includes settled_frame_id matching the next frame and feedback.outcome.
-            await ws.send(
-                json.dumps(
-                    {
-                        "type": "semantic_action",
-                        "seat_token": tok,
-                        "action_id": "v04_srch_001",
-                        "frame_id": f1["frame_id"],
-                        "action": "search_interact",
-                        "params": {"spot": "Gramophone"},
-                    }
-                )
-            )
-            ack = json.loads(await ws.recv())
-            f2 = json.loads(await ws.recv())
-            assert ack["ok"] is True
-            assert ack["settled_frame_id"] == f2["frame_id"]
-            assert isinstance(ack.get("feedback"), dict)
-            assert ack["feedback"]["outcome"] in ("applied", "turned", "blocked", "no_effect", "triggered_cutscene")
-            assert ack["feedback"].get("summary")
-
-    print("[PASS] 8. GameJack v0.4 协议协商、settled_frame_id、feedback 回执与 get_asset 标准错误通过")
-
-
-def test_9_skill_descriptions_and_discard_flow() -> None:
+def check_skills() -> None:
     base_raw = {
         "mode": "discard",
         "active_seat": "player_1",
@@ -632,13 +168,13 @@ def test_9_skill_descriptions_and_discard_flow() -> None:
             "selected_indices": [],
         },
     }
-    f1 = _build_frame(base_raw, frame_id=1)
+    f1 = fixture_frame(base_raw)
     assert f1["self"]["private"]["hand"][0]["description"] == "翻开1杯暗杯查看酒种"
-    assert f1["world"]["active_fam_rules"][0]["description"] == "每回合最后一杯酒精度+2"
-    assert f1["world"]["discard"]["can_confirm"] is False
-    act_names_1 = [a["action"] for a in f1["available_actions"]]
+    assert f1["state"]["active_fam_rules"][0]["description"] == "每回合最后一杯酒精度+2"
+    assert f1["state"]["discard"]["can_confirm"] is False
+    act_names_1 = [a["name"] for a in f1["actions"]]
     assert act_names_1 == ["toggle_discard"], f"expected only toggle_discard before selection, got {act_names_1}"
-    assert f1["available_actions"][0]["params"]["index"]["values"] == [0, 1]
+    assert f1["actions"][0]["params"]["index"]["values"] == [0, 1]
 
     # Once required count is selected, confirm_discard becomes available.
     raw_ready = json.loads(json.dumps(base_raw))
@@ -646,289 +182,520 @@ def test_9_skill_descriptions_and_discard_flow() -> None:
     raw_ready["discard"]["selected_count"] = 1
     raw_ready["discard"]["can_confirm"] = True
     raw_ready["discard"]["selected_indices"] = [1]
-    f2 = _build_frame(raw_ready, frame_id=2)
-    act_names_2 = [a["action"] for a in f2["available_actions"]]
+    f2 = fixture_frame(raw_ready)
+    act_names_2 = [a["name"] for a in f2["actions"]]
     assert act_names_2 == ["toggle_discard", "confirm_discard"], f"expected toggle+confirm, got {act_names_2}"
-    assert "已选 1/1 (可确认)" in f2["summary_text"]
+    assert "已选 1/1 (可确认)" in f2["state"]["summary"]
 
     # trick_phase includes card descriptions in use_trick desc.
     trick_raw = json.loads(json.dumps(base_raw))
     trick_raw["mode"] = "trick_phase"
     trick_acts = _build_available_actions(trick_raw, "player_1")
-    use_act = next(a for a in trick_acts if a["action"] == "use_trick")
-    assert "翻开1杯暗杯查看酒种" in use_act["desc"]
-
-    print("[PASS] 9. 技能/恶魔规则描述透传与 discard 阶段 toggle_discard + confirm_discard 门控通过")
+    use_act = next(a for a in trick_acts if a["name"] == "use_trick")
+    assert "翻开1杯暗杯查看酒种" in use_act["description"]
 
 
-async def test_10_error_recovery_legal_list() -> None:
-    """Verify v0.4 optional error_recovery=legal_list capability and ack available_actions."""
-    async with _run_mock_server(players=1, scenario="search") as uri:
-        async with websockets.connect(uri, proxy=None) as ws:
-            await ws.send(json.dumps({"type": "join", "protocol": "0.4", "name": "ErrRecAgent"}))
-            joined = json.loads(await ws.recv())
-            assert joined["type"] == "joined"
-            caps = joined.get("capabilities") or {}
-            assert caps.get("error_recovery") == "legal_list", f"unexpected capabilities: {caps}"
-            tok = joined["seat_token"]
+class ServerTests(unittest.IsolatedAsyncioTestCase):
+    async def room(self, **kw):
+        kw.setdefault("spectator_token", "")
+        srv = make_server(mock=True, port=0, **kw)
+        await srv.start()
+        self.addAsyncCleanup(srv.stop)
+        self.uri = f"ws://127.0.0.1:{srv.bound_port}"
+        return srv
 
-            frame = json.loads(await ws.recv())
-            fid = frame["frame_id"]
-            expected_acts = frame["available_actions"]
-            assert expected_acts
+    async def join(self, **kw):
+        c = GameJackClient(self.uri)
+        self.addAsyncCleanup(c.close)
+        reply = validate(await c.connect(**kw), "joined")
+        self.assertEqual(reply["v"], "1.0")
+        return c
 
-            # 1) illegal_action returns available_actions matching current frame
-            await ws.send(
-                json.dumps(
-                    {
-                        "type": "semantic_action",
-                        "seat_token": tok,
-                        "action_id": "err_rec_illegal",
-                        "frame_id": fid,
-                        "action": "nonexistent_move",
-                        "params": {},
-                    }
-                )
-            )
-            ack1 = json.loads(await ws.recv())
-            assert ack1["ok"] is False and ack1["error"] == "illegal_action"
-            assert ack1.get("available_actions") == expected_acts
+    async def refused(self, code, **kw):
+        async with GameJackClient(self.uri) as c:
+            reply = validate(await c.connect(**kw), "error")
+            self.assertEqual(reply["code"], code)
 
-            # 2) invalid_params returns available_actions matching current frame
-            await ws.send(
-                json.dumps(
-                    {
-                        "type": "semantic_action",
-                        "seat_token": tok,
-                        "action_id": "err_rec_bad_params",
-                        "frame_id": fid,
-                        "action": "search_interact",
-                        "params": {"spot": "NONEXISTENT_SPOT"},
-                    }
-                )
-            )
-            ack2 = json.loads(await ws.recv())
-            assert ack2["ok"] is False and ack2["error"] == "invalid_params"
-            assert ack2.get("available_actions") == expected_acts
+    async def observe(self, view="public", **kw):
+        c = await self.join(role="spectator", view=view, **kw)
+        self.assertEqual(c.view, view)
+        frame = await c.recv_frame()
+        self.assertEqual(frame["actions"], [])
+        return c, frame
 
-        # 3) Switch server to silent mode via loopback set_server_options -> no available_actions on reject
-        async with websockets.connect(uri, proxy=None) as ws_opt:
-            await ws_opt.send(
-                json.dumps({"type": "set_server_options", "error_recovery": "silent", "destructive_guard": True})
-            )
-            opt_ack = json.loads(await ws_opt.recv())
-            assert opt_ack["type"] == "server_options"
-            assert opt_ack["error_recovery"] == "silent" and opt_ack["destructive_guard"] is True
+    async def test_01_hidden_drinks_and_read_only_views(self):
+        await self.room(spectator_token="watch", expose_thoughts="restricted")
+        p = await self.join()
+        frame = await p.recv_frame()
+        self.assertEqual(frame["actions"][0]["params"], {"cup": {"type": "enum", "values": ["left", "mid", "right"]}})
+        public, pub = await self.observe()
+        self.assertNotIn("players", pub["state"])
+        for f in (pub, frame):
+            self.assertEqual([g["known"] for g in f["state"]["glasses"]], [True, False, False])
+            self.assertTrue(all(g["drink"] is None for g in f["state"]["glasses"][1:]))
+            self.assertNotIn("revealed", f["state"])
+        for view in ("seat", "omniscient"):
+            for credential in (None, p.token):
+                opts = {"seat": "player_1"} if view == "seat" else {}
+                await self.refused("spectator_view_denied", role="spectator", view=view, token=credential, **opts)
+        follow, seat = await self.observe("seat", seat=p.seat, token="watch")
+        god, omni = await self.observe("omniscient", token="watch")
+        self.assertEqual(seat["self"]["private"], frame["self"]["private"])
+        self.assertEqual(omni["state"]["players"][p.seat]["private"], frame["self"]["private"])
+        self.assertEqual([g["true_drink"]["drink_id"] for g in omni["state"]["revealed"]["glasses"]], [10,20,40])
+        await follow._ws.send(json.dumps({"type":"action","name":"pick_cup","seq":1,"id":"readonly"}))
+        self.assertEqual((await follow.recv())["code"], "seat_invalid")
+        ack = await p.act("pick_cup", {"cup":"left"}, thought="test note", intent="pick left")
+        self.assertTrue(ack["ok"])
+        for c in (p, public):
+            payload = await c.recv_frame()
+            self.assertNotIn("thoughts", payload)
+            self.assertNotIn("intents", payload)
+        for c in (follow, god):
+            data = await c.recv_frame()
+            self.assertEqual((data["thoughts"][p.seat], data["intents"][p.seat]), ("test note","pick left"))
 
-        async with websockets.connect(uri, proxy=None) as ws2:
-            await ws2.send(json.dumps({"type": "join", "protocol": "0.4", "name": "SilentAgent"}))
-            joined2 = json.loads(await ws2.recv())
-            assert (joined2.get("capabilities") or {}).get("error_recovery") == "silent"
-            tok2 = joined2["seat_token"]
-            f2 = json.loads(await ws2.recv())
-            await ws2.send(
-                json.dumps(
-                    {
-                        "type": "semantic_action",
-                        "seat_token": tok2,
-                        "action_id": "err_rec_silent_illegal",
-                        "frame_id": f2["frame_id"],
-                        "action": "nonexistent_move",
-                        "params": {},
-                    }
-                )
-            )
-            ack3 = json.loads(await ws2.recv())
-            assert ack3["ok"] is False and ack3["error"] == "illegal_action"
-            assert "available_actions" not in ack3
-
-    print("[PASS] 10. v0.4 error_recovery (legal_list/silent) 切换、高危保护选项与失败回执通过")
-
-
-async def test_11_builtin_ai_driver_mock_llm() -> None:
-    """End-to-end offline test of BuiltinAIDriver against a local mock Anthropic HTTP endpoint."""
-    import threading
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-    import builtin_ai_driver
-
-    # 1) Unit check: history trimming & consecutive-user dedupe (prevents Anthropic 400).
-    hist: list[dict[str, object]] = []
-    for i in range(20):
-        hist = builtin_ai_driver._append_user_history(hist, f"u{i}", max_len=16)
-        if i % 5 == 0:
-            # Simulate pause before assistant reply -> consecutive user message.
-            hist = builtin_ai_driver._append_user_history(hist, f"u{i}_retry", max_len=16)
-        hist.append({"role": "assistant", "content": f"a{i}"})
-    hist = builtin_ai_driver._append_user_history(hist, "u_final", max_len=16)
-    assert len(hist) <= 16 and hist[0]["role"] == "user"
-    for idx in range(len(hist)):
-        expected_role = "user" if idx % 2 == 0 else "assistant"
-        assert hist[idx]["role"] == expected_role, f"role broken at {idx}: {hist}"
-
-    # 2) Mock Anthropic server enforcing strict message role rules + testing legal_list recovery.
-    mock_errors: list[str] = []
-    llm_calls: list[dict[str, object]] = []
-    done_ev = threading.Event()
-
-    class _MockAnthropicHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-            return
-
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0") or 0)
-            body = json.loads(self.rfile.read(length).decode("utf-8", "replace"))
-            if self.headers.get("x-api-key") != "secret-test-key":
-                mock_errors.append("missing or wrong x-api-key")
-            msgs = body.get("messages") or []
-            if not msgs or msgs[0].get("role") != "user":
-                mock_errors.append(f"first message must be user, got: {msgs[:1]}")
-            for idx in range(1, len(msgs)):
-                if msgs[idx].get("role") == msgs[idx - 1].get("role"):
-                    mock_errors.append(f"consecutive {msgs[idx].get('role')} at index {idx}")
-
-            call_no = len(llm_calls) + 1
-            llm_calls.append(body)
-
-            if call_no == 1:
-                tool_input = {
-                    "action": "bogus_invalid_action",
-                    "params": {},
-                    "intent": "故意触发拒单测试",
-                    "thought": "先提交非法动作验证 legal_list 反馈",
-                }
+    async def test_public_thoughts_opt_in_only_changes_spectator_notes(self):
+        await self.room(expose_thoughts="public")
+        player = await self.join()
+        await player.recv_frame()
+        public, _ = await self.observe()
+        self.assertTrue((await player.act("pick_cup", {"cup": "left"},
+                                         thought="visible note", intent="left"))["ok"])
+        for client in (player, public):
+            frame = await client.recv_frame()
+            self.assertNotIn("revealed", frame["state"])
+            self.assertNotIn("true_drink", json.dumps(frame))
+            if client is player:
+                self.assertNotIn("thoughts", frame)
+                self.assertNotIn("intents", frame)
             else:
-                last_user = str(msgs[-1].get("content") or "")
-                if "PREVIOUS ACTION REJECTED" not in last_user:
-                    mock_errors.append("call 2 missing PREVIOUS ACTION REJECTED feedback")
-                if "CURRENT LEGAL ACTIONS:" not in last_user:
-                    mock_errors.append("call 2 missing CURRENT LEGAL ACTIONS legal_list")
-                tool_input = {
-                    "action": "search_interact",
-                    "params": {"spot": "Gramophone"},
-                    "intent": "按合法表自纠交互留声机",
-                    "thought": "收到合法表后改选 Gramophone",
-                }
-                done_ev.set()
+                self.assertEqual(frame["thoughts"], {player.seat: "visible note"})
+                self.assertEqual(frame["intents"], {player.seat: "left"})
+                self.assertFalse(frame.get("self", {}).get("private"))
+                self.assertTrue(all(g["drink"] is None for g in frame["state"]["glasses"][1:]))
+                with self.assertRaises(AssertionError):
+                    validate(frame)  # Explicit opt-in is required for public notes.
+                with self.assertRaises(AssertionError):
+                    validate({**frame, "state": {"thoughts": {"player_1": "leak"}}}, public_notes=True)
 
-            resp = {
-                "id": f"msg_mock_{call_no}",
-                "type": "message",
-                "role": "assistant",
-                "content": [
+    def test_restricted_notes_require_a_possible_reader(self):
+        with self.assertRaisesRegex(ValueError, "spectator token"):
+            make_server(mock=True, expose_thoughts="restricted", spectator_token="")
+        isolated = make_server(mock=True, expose_thoughts="restricted", strict_isolation=True)
+        self.assertEqual(isolated.expose_thoughts, "off")
+
+    async def test_strict_isolation_overrides_public_and_hub_token(self):
+        with patch.dict(os.environ, GJ_SPECTATOR_TOKEN="watch"):
+            server = make_server(mock=True, port=0, strict_isolation=True, expose_thoughts="public")
+        await server.start()
+        self.addAsyncCleanup(server.stop)
+        self.uri = f"ws://127.0.0.1:{server.bound_port}"
+        self.assertEqual(server.expose_thoughts, "off")
+        with self.assertRaises(PermissionError):
+            await server.set_thought_policy("public")
+        player = await self.join()
+        await player.recv_frame()
+        await self.refused("spectator_view_denied", role="spectator", view="omniscient", token="watch")
+        public, _ = await self.observe()
+        self.assertTrue((await player.act("pick_cup", {"cup": "left"},
+                                         thought="never public", intent="left"))["ok"])
+        for client in (player, public):
+            frame = await client.recv_frame()
+            self.assertNotIn("thoughts", frame)
+            self.assertNotIn("intents", frame)
+
+    async def test_02_single_black_box(self):
+        await self.room()
+        result = await run_v10_conformance(self.uri, players=1)
+        self.assertEqual(result["failed"], [])
+        self.assertIn("7. http_data_security", result["passed"])
+        self.assertEqual(len(result["passed"]), 7)
+
+    async def test_03_search_mode_spots_and_turn(self):
+        await self.room(scenario="search", spectator_token="observer")
+        p = await self.join()
+        f = await p.recv_frame()
+        self.assertEqual(f["state"]["mode"], "search_mode")
+        self.assertEqual(f["state"]["search"]["remaining_searches"], 3)
+        self.assertEqual(f["actions"][0]["params"]["spot"]["values"], ["Gramophone","CounterShelf","DoorToBar"])
+        _, god = await self.observe("omniscient", token="observer")
+        self.assertEqual([s["point_id"] for s in god["state"]["revealed"]["search_spots"]],
+                         [s["point_id"] for s in f["state"]["search"]["spots"]])
+        self.assertEqual([s["true_soul_id"] for s in god["state"]["revealed"]["search_spots"]],
+                         ["Soul_Greed_01", "Soul_Blessed", None])
+        _, pub = await self.observe()
+        for item in (f, pub):
+            self.assertNotIn("Soul_", json.dumps(item))
+        await self.refused("seat_taken")
+        self.assertTrue((await p.act("search_interact", {"spot":"Gramophone"}))["ok"])
+        search = (await p.recv_frame())["state"]["search"]
+        self.assertEqual(search["remaining_searches"], 2)
+        spot = search["spots"][0]
+        self.assertTrue(spot["interacted"])
+        self.assertFalse(spot["can_interact"])
+        self.assertEqual(spot["area"], "bar")
+        self.assertNotIn("name_zh", spot)
+
+    async def test_04_dual_visibility_turns_black_box(self):
+        await self.room(players=2)
+        a = await self.join()
+        self.assertEqual((await a.sync())["phase"], "waiting")
+        b = await self.join()
+        p, d = await a.recv_frame(), await b.recv_frame()
+        self.assertEqual((a.seat, b.seat), ("player_1","player_2"))
+        for f, visible in [(p,[10,None,None]),(d,[None,20,None])]:
+            self.assertEqual([(g["drink"] or {}).get("drink_id") for g in f["state"]["glasses"]], visible)
+        self.assertIn("hand", p["self"]["private"])
+        self.assertEqual(d["self"]["private"], {})
+        self.assertNotIn("hand", d["state"]["opponents"][0])
+        self.assertNotIn("private", d["state"]["opponents"][0])
+        self.assertEqual(d["actions"], [])
+        self.assertEqual((await b.act("bartender_pick_cup", {"cup":"mid"}))["code"], "not_your_turn")
+        self.assertTrue((await a.act("pick_cup", {"cup":"left"}))["ok"])
+        self.assertEqual((await b.recv_frame())["actions"][0]["name"], "bartender_pick_cup")
+        self.assertTrue((await b.act("bartender_pick_cup", {"cup":"mid"}))["ok"])
+        await self.room(players=2)
+        result = await run_v10_conformance(self.uri, players=2)
+        self.assertEqual((len(result["passed"]), result["failed"]), (7, []))
+
+    async def test_dual_first_frame_reset_and_finish_are_consistent(self):
+        await self.room(players=2)
+        a, b = await self.join(), await self.join()
+        public, _ = await self.observe()
+        for start in (True, False):
+            p = await a.recv_frame() if start else await a.reset()
+            d = await b.recv_frame()
+            if not start:
+                await public.recv_frame()
+            self.assertNotIn("left:Hellmouth", json.dumps(d))
+            self.assertNotIn("center:Hellquila", json.dumps(p))
+            self.assertIn("left:未知", d["state"]["summary"])
+            self.assertIn("center:未知", p["state"]["summary"])
+        for client, action, cup in [(a, "pick_cup", "left"), (b, "bartender_pick_cup", "mid"),
+                                    (a, "pick_cup", "right")]:
+            self.assertTrue((await client.act(action, {"cup": cup}))["ok"])
+            frames = [await c.recv_frame() for c in (a, b, public)]
+        for f in frames:
+            self.assertEqual(f["phase"], "finished")
+            self.assertEqual(f["state"]["status"], "finished")
+            self.assertIsNone(f["state"]["active_seat"])
+            self.assertNotIn("active=player_", f["state"]["summary"])
+            self.assertEqual(f["actions"], [])
+
+    def test_05_ui_widget_modes_back_and_destructive_guard(self):
+        raw = check_widgets()
+        self.assertEqual(fixture_frame(raw)["actions"][0]["params"]["button_index"]["values"], [0])
+
+    async def test_06_wait_diff_events_and_dialogue_race(self):
+        # 1) duel_waiting / idle exposes `wait` action.
+        for m in ("duel_waiting", "idle"):
+            acts = _build_available_actions({"mode": m, "active_seat": "player_1"}, "player_1")
+            assert [a["name"] for a in acts] == ["wait"], f"{m} should expose wait, got {acts}"
+
+        # 2) Stale dialogue text/visible is cleared outside dialogue/comic_event.
+        stale_frame = fixture_frame(
+            {
+                "mode": "select_glass",
+                "active_seat": "player_1",
+                "in_main_game": True,
+                "dialogue": {"visible": True, "waiting_for_next": False, "text": "残留旧台词"},
+            },
+        )
+        assert stale_frame["state"]["dialogue"] == {"visible": False, "waiting_for_next": False, "text": ""}
+
+        # 3) Diff events cover coins, alcohol_max change, and exact-max bust.
+        prev = {
+            "mode": "select_glass",
+            "round": 1,
+            "coins": 116,
+            "player": {"alcohol": 1, "alcohol_max": 15, "busted": False},
+            "bartender": {"alcohol": 1, "alcohol_max": 13, "busted": False},
+        }
+        curr = {
+            "mode": "search_mode",
+            "round": 1,
+            "coins": 132,
+            "player": {"alcohol": 2, "alcohol_max": 15, "busted": False},
+            "bartender": {"alcohol": 6, "alcohol_max": 6, "busted": True},
+            "search": {"remaining_searches": 1, "max_searches": 1},
+        }
+        ev_texts = "\n".join(e["text"] for e in _diff_state_events(prev, curr, "player_1"))
+        assert "116 → 132（+16）" in ev_texts, ev_texts
+        assert "上限变化：13 → 6" in ev_texts, ev_texts
+        assert "触发 Bust（6/6）（达到上限即爆）" in ev_texts, ev_texts
+        assert "进入酒吧探索模式" in ev_texts
+        srv = await self.room()
+        srv.game.backend.mode = "dialogue"
+        p = await self.join()
+        self.assertEqual((await p.recv_frame())["state"]["mode"], "dialogue")
+        srv.game.backend.mode = "duel_waiting"
+        self.assertTrue((await p.act("dialogue_next"))["ok"])
+        self.assertEqual([a["name"] for a in (await p.recv_frame())["actions"]], ["wait"])
+        self.assertTrue((await p.act("wait"))["ok"])
+        await p.recv_frame()
+
+    async def test_07_recursive_canaries_and_default_denial(self):
+        canary_raw = {
+            "mode": "game_menu",
+            "in_main_game": False,
+            "seed": "CANARY_SEED_999",
+            "thought": "CANARY_THOUGHT_888",
+            "debug_extra": "CANARY_DEBUG_777",
+            "_internal_trace": "CANARY_INTERNAL_666",
+            "omniscient_extra": "CANARY_OMNI_555",
+            "ui": {
+                "kind": "game_menu",
+                "class_name": "WBP_CANARY_WIDGET_CLASS",
+                "text": "Menu",
+                "debug_widget_id": "CANARY_WDBG_444",
+                "buttons": [
+                    {"index": 0, "label": "Back", "class_name": "WBP_CANARY_BTN_CLASS"},
+                    {"index": 1, "label": "Quit", "class_name": "WBP_CANARY_BTN_CLASS_2"},
+                ],
+            },
+            "glasses": [
+                {
+                    "slot": "left",
+                    "present": True,
+                    "selected_by": "none",
+                    "opened_to_player": False,
+                    "known_to_bartender": True,
+                    "multiplier": 1.0,
+                    "visible_drink": None,
+                    "bartender_drink": {"id": 99, "name": "CANARY_BARTENDER_DRINK", "alcohol": 5},
+                    "omniscient_drink": {"id": 99, "name": "CANARY_OMNI_DRINK", "alcohol": 5},
+                }
+            ],
+            "search": {
+                "active": True,
+                "is_lose": False,
+                "remaining_searches": 2,
+                "max_searches": 3,
+                "spots": [
                     {
-                        "type": "tool_use",
-                        "id": f"tu_{call_no}",
-                        "name": "gamejack_act",
-                        "input": tool_input,
+                        "point_id": 11,
+                        "label": "Inspect",
+                        "interacted": False,
+                        "can_interact": True,
+                        "inside_fam_room": True,
+                        "focused": False,
+                        "omniscient_soul_id": "CANARY_SOUL_SECRET",
                     }
                 ],
-                "usage": {"input_tokens": 120, "output_tokens": 40},
-            }
-            raw = json.dumps(resp, ensure_ascii=False).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+            },
+        }
 
-    class _MockHub:
-        def __init__(self) -> None:
-            self.ai_paused = False
-            self.events: list[dict[str, object]] = []
+        canaries = [
+            "CANARY_SEED_999",
+            "CANARY_THOUGHT_888",
+            "CANARY_DEBUG_777",
+            "CANARY_INTERNAL_666",
+            "CANARY_OMNI_555",
+            "CANARY_WDBG_444",
+            "WBP_CANARY_WIDGET_CLASS",
+            "WBP_CANARY_BTN_CLASS",
+            "CANARY_OMNI_DRINK",
+            "CANARY_SOUL_SECRET",
+        ]
+        canary_raw["active_fam_rules"] = [{"name":"safe", "data":[{k:"DO_NOT_SEND" for k in (
+            "rules", "thoughts", "intents", "token", "god_view", "seed", "omniscient_x", "debug_x", "_internal_x",
+            "spectator_token", "seat_token", "api_key", "thought", "intent"
+        )}]}]
+        for seat, view in (("player_1",None),("player_2",None),("player_1","public")):
+            f = fixture_frame(canary_raw, seat, view)
+            blob = json.dumps(f)
+            for value in canaries + ["DO_NOT_SEND"]:
+                self.assertNotIn(value, blob)
+            if seat == "player_1":
+                self.assertNotIn("CANARY_BARTENDER_DRINK", blob)
+                self.assertNotIn("class_name", blob)
+        revealed = fixture_frame(canary_raw, view="omniscient")["state"]["revealed"]
+        self.assertEqual(revealed["glasses"][0]["true_drink"]["name"], "CANARY_OMNI_DRINK")
+        self.assertEqual(revealed["search_spots"][0]["true_soul_id"], "CANARY_SOUL_SECRET")
+        await self.room()
+        await self.refused("spectator_view_denied", role="spectator", view="omniscient")
 
-        def pop_directives_since(self, cursor: int) -> dict[str, object]:
-            return {"latest_id": cursor, "one_shot": [], "persistent": []}
+    async def test_08_settled_seq_sync_assets_and_duplicate(self):
+        await self.room()
+        p = await self.join()
+        first = await p.recv_frame()
+        ack = await p.act("pick_cup", {"cup":"mid"}, action_id="a")
+        f = await p.recv_frame()
+        self.assertEqual(ack["seq"], f["seq"])
+        self.assertEqual(f["state"]["player"]["alcohol"], 9)
+        self.assertIn("+5", f["events"][0]["text"])
+        retry = await p.act("pick_cup", {"cup":"mid"}, action_id="a", seq=first["seq"])
+        self.assertTrue(retry["duplicate"])
+        self.assertEqual((await p.sync())["seq"], f["seq"])
+        self.assertEqual((await p.act("pick_cup", {"cup":"left"}, action_id="a"))["code"],"invalid_params")
+        self.assertEqual((await p.http_get("/assets/missing"))[0],404)
 
-        def emit(self, payload: dict[str, object]) -> None:
-            self.events.append(payload)
+    def test_09_skills_and_discard(self):
+        check_skills()
 
-    http_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockAnthropicHandler)
-    http_port = http_srv.server_address[1]
-    http_thread = threading.Thread(target=http_srv.serve_forever, daemon=True)
-    http_thread.start()
+    async def test_10_error_recovery(self):
+        for mode in ("legal_list", "stop", "silent"):
+            await self.room(error_recovery=mode)
+            p = await self.join()
+            self.assertEqual(p.capabilities["error_recovery"],mode)
+            await p.recv_frame()
+            for name, params, code in (("unknown", {}, "illegal_action"),("pick_cup",{"cup":"other"}, "invalid_params")):
+                ack = await p.act(name, params)
+                self.assertEqual(ack["code"], code)
+                self.assertEqual("actions" in ack, mode=="legal_list")
+                if mode=="legal_list":
+                    self.assertEqual(ack["actions"][0]["name"], "pick_cup")
 
-    hub = _MockHub()
-    driver = builtin_ai_driver.BuiltinAIDriver(hub)
-    try:
-        async with _run_mock_server(players=1, scenario="search") as uri:
-            driver.start(
-                {
-                    "provider": "anthropic",
-                    "api_type": "anthropic",
-                    "base_url": f"http://127.0.0.1:{http_port}",
-                    "model": "mock-claude",
-                    "api_key": "secret-test-key",
-                    "ws_uri": uri,
-                }
-            )
-            deadline = asyncio.get_running_loop().time() + 8.0
-            while asyncio.get_running_loop().time() < deadline:
-                ok_thoughts = [
-                    e
-                    for e in hub.events
-                    if isinstance(e, dict)
-                    and e.get("type") == "thought"
-                    and isinstance(e.get("data"), dict)
-                    and e["data"].get("action") == "search_interact"
-                    and (e["data"].get("outcome") or {}).get("status") == "ok"
-                ]
-                if done_ev.is_set() and ok_thoughts:
-                    break
-                await asyncio.sleep(0.1)
+    async def test_early_observer_ws_reset_and_operator_room_reset(self):
+        srv = await self.room(spectator_token="view")
+        c = await self.join(role="spectator")
+        self.assertEqual((await c.sync())["phase"], "waiting")
+        p = await self.join()
+        first = await p.recv_frame()
+        self.assertEqual((await c.recv_frame())["seq"], first["seq"])
+        self.assertTrue((await p.act("pick_cup", {"cup":"mid"}))["ok"])
+        picked = await p.recv_frame()
+        await c.recv_frame()
+        restarted = await p.reset(seed=12345)
+        self.assertGreater(restarted["seq"], picked["seq"])
+        self.assertEqual(restarted["state"]["player"]["alcohol"], 4)
+        self.assertEqual((await c.recv_frame())["seq"], restarted["seq"])
+        self.assertNotIn("12345", json.dumps(restarted))
+        self.assertEqual((await p.act("pick_cup", {"cup":"mid"}, seq=first["seq"]))["code"], "stale_frame")
+        await srv.reset_room()
+        waiting = await c.recv_frame()
+        self.assertEqual([waiting[k] for k in ("phase","seq","state","actions")], ["waiting",0,{},[]])
+        await self.refused("seat_invalid", token=p.token)
+        new = await self.join()
+        self.assertEqual((await new.recv_frame())["seq"], 1)
+        self.assertEqual((await c.recv_frame())["seq"], 1)
 
-            st = driver.status()
-            driver.stop()
+    async def test_finished_and_replay(self):
+        await self.room()
+        p = await self.join()
+        await p.recv_frame()
+        self.assertEqual((await p.http_get("/replay"))[0],403)
+        for cup in ("mid", "right"):
+            self.assertTrue((await p.act("pick_cup", {"cup":cup}))["ok"])
+            f = await p.recv_frame()
+        self.assertEqual(f["phase"],"finished")
+        self.assertTrue(f["state"]["player"]["busted"])
+        self.assertEqual(f["actions"],[])
+        status, headers, data = await p.http_get("/replay")
+        self.assertEqual(status,200)
+        self.assertIn("no-store",headers["Cache-Control"])
+        replay = validate(json.loads(data), "replay")
+        self.assertEqual((replay["steps"],len(replay["history"])),(2,2))
 
-            assert not mock_errors, f"mock Anthropic validation errors: {mock_errors}"
-            assert len(llm_calls) >= 2, f"expected >=2 LLM calls, got {len(llm_calls)}"
-            assert st["turns"] >= 2 and st["in_tokens"] >= 240 and st["out_tokens"] >= 80, st
-            assert "secret-test-key" not in json.dumps(st), "API key leaked into status!"
-            fail_thoughts = [
-                e["data"]
-                for e in hub.events
-                if isinstance(e, dict)
-                and e.get("type") == "thought"
-                and isinstance(e.get("data"), dict)
-                and e["data"].get("action") == "bogus_invalid_action"
-                and (e["data"].get("outcome") or {}).get("status") == "fail"
-            ]
-            assert fail_thoughts, "expected rejected action thought to be recorded"
-            ok_thoughts = [
-                e["data"]
-                for e in hub.events
-                if isinstance(e, dict)
-                and e.get("type") == "thought"
-                and isinstance(e.get("data"), dict)
-                and e["data"].get("action") == "search_interact"
-                and (e["data"].get("outcome") or {}).get("status") == "ok"
-            ]
-            assert ok_thoughts, "expected self-corrected search_interact thought to succeed"
-    finally:
-        driver.stop()
-        http_srv.shutdown()
-        http_srv.server_close()
+    async def test_http_debug_visibility_bearer_and_defaults(self):
+        srv = await self.room(spectator_token="observe")
+        p = await self.join()
+        await p.recv_frame()
+        self.assertEqual((await p.http_post("/debug/state", {"coins":1}))[0],403)
+        self.assertEqual((await p.http_get("/query/state", token=""))[0],401)
+        self.assertEqual((await p.http_get("/query/state", token="invalid"))[0],403)
+        for path in ("/query/state?token=ignored","/health?token=","/query/hand?seat_token=ignored"):
+            self.assertEqual((await p.http_get(path))[0],403)
+        def probe(header, value):
+            conn = http.client.HTTPConnection("127.0.0.1",srv.bound_port,timeout=3)
+            try:
+                conn.request("GET","/health",headers={header:value})
+                return conn.getresponse().status
+            finally:
+                conn.close()
+        for k,v in [("Host","example.invalid"),("Origin","https://example.invalid")]:
+            self.assertEqual(await asyncio.to_thread(probe,k,v),403)
+        status,headers,body = await p.http_get("/query/state")
+        self.assertEqual(status,200)
+        self.assertNotIn("Access-Control-Allow-Origin",headers)
+        self.assertEqual(headers["Cache-Control"],"private, no-store")
+        self.assertNotIn("revealed",validate(json.loads(body),"frame")["state"])
+        self.assertIn("revealed",validate(json.loads((await p.http_get("/query/state",token="observe"))[2]),"frame")["state"])
+        with self.assertRaises(ValueError):
+            make_server(mock=True,allow_debug=True,debug_token="same",spectator_token="same")
+        await self.room(spectator_token="observe", allow_debug=True, debug_token="debug")
+        p = await self.join()
+        before = await p.recv_frame()
+        for token in (p.token,"observe","other"):
+            self.assertEqual((await p.http_post("/debug/state",{"coins":5},token=token))[0],403)
+        self.assertEqual((await p.http_post("/debug/state?token=x",{"coins":5},token="debug"))[0],403)
+        self.assertEqual((await p.http_post("/debug/state",{"coins":5},token="debug"))[0],200)
+        after = await p.recv_frame()
+        self.assertGreater(after["seq"], before["seq"])
+        self.assertEqual(after["state"]["coins"],5)
 
-    print("[PASS] 11. BuiltinAIDriver 本地假 LLM 闭环：历史交替、API Key 不外泄、legal_list 拒单自纠通过")
+    async def test_dual_hand_query_and_guarded_action_updates(self):
+        srv = await self.room(players=2, spectator_token="read-only")
+        a, b = await self.join(), await self.join()
+        await a.recv_frame()
+        await b.recv_frame()
+        self.assertIn("hand", json.loads((await a.http_get("/query/hand"))[2]))
+        self.assertEqual((await b.http_get("/query/hand"))[0], 403)
+        self.assertEqual((await a.http_get("/query/hand", token="read-only"))[0], 403)
+        game = srv.game
+        raw = game.raw
+        raw.update(mode="title_menu", ui={"buttons": [
+            {"index": 0, "label": "返回"}, {"index": 1, "label": "退出游戏", "destructive": True},
+        ]})
+        await srv.configure("legal_list", False)
+        old = await a.recv_frame()
+        self.assertEqual(old["actions"][0]["params"]["button_index"]["values"], [0, 1])
+        await srv.configure("legal_list", True)
+        new = await a.recv_frame()
+        self.assertGreater(new["seq"], old["seq"])
+        self.assertEqual(new["actions"][0]["params"]["button_index"]["values"], [0])
+        ack = await a.act("click_nav", {"button_index": 1}, seq=old["seq"])
+        self.assertEqual(ack["code"], "stale_frame")
+        self.assertEqual((await a.act("click_nav", {"button_index": 1}))["code"], "invalid_params")
 
+    async def test_hub_env_and_recycling(self):
+        with patch.dict(os.environ, {"GJ_PORT":"0", "GJ_SPECTATOR_TOKEN":"observer"}):
+            srv = make_server(mock=True, scenario="search", disconnect_timeout=0)
+        await srv.start()
+        self.addAsyncCleanup(srv.stop)
+        self.uri = f"ws://127.0.0.1:{srv.bound_port}"
+        self.assertEqual(srv.port,0)
+        self.assertEqual(srv.spectator_token,"observer")
+        await srv.configure("silent", False)
+        c = await self.join()
+        await c.recv_frame()
+        previous = srv.game
+        await c.close()
+        for _ in range(50):
+            if not srv._connections:
+                break
+            await asyncio.sleep(.01)
+        new = await self.join()
+        self.assertIsNot(previous,srv.game)
+        self.assertEqual((await new.recv_frame())["state"]["mode"],"search_mode")
+        self.assertFalse(srv.game.destructive_guard)
+        self.assertEqual(new.capabilities["error_recovery"],"silent")
 
-async def main() -> None:
-    print("PUKEY GODDESS SHOT TRICK — GameJack v0.4 Offline Test Suite")
-    print("=" * 72)
-    await test_1_single_player_anti_spoiler()
-    await test_2_single_player_blackbox_conformance()
-    await test_3_search_mode_hotspots_and_anti_spoiler()
-    await test_4_dual_seat_isolation_and_conformance()
-    test_5_ui_widget_modes_and_back_actions()
-    await test_6_waiting_race_diff_events_and_stale_dialogue()
-    await test_7_strict_isolation_and_canary_guards()
-    await test_8_v04_protocol_feedback_and_get_asset()
-    test_9_skill_descriptions_and_discard_flow()
-    await test_10_error_recovery_legal_list()
-    await test_11_builtin_ai_driver_mock_llm()
-    print("=" * 72)
-    print("ALL 11/11 OFFLINE TEST SUITES PASSED!")
+    def test_schema_fixtures(self):
+        # Include the reference repository's positive/negative fixtures when present.
+        root = schema_checks.PROTOCOL / "conformance/fixtures"
+        if root.exists():
+            for group in ("valid", "invalid"):
+                paths = sorted((root / group).glob("*.json"))
+                self.assertTrue(paths)
+                for path in paths:
+                    obj = json.loads(path.read_bytes())
+                    self.assertEqual(schema_checks._matches(obj, schema_checks.SCHEMA),
+                                     group == "valid", path.name)
+        for bad in ({"type":"ack","ok":False,"id":"a","code":"network"},
+                    {"type":"frame","seq":0,"state":{},"actions":[{"name":"x",
+                      "params":{"x":{"type":"object","fields":{}}}}]}):
+            with self.assertRaises(AssertionError):
+                validate(bad)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    if not __debug__:
+        raise SystemExit("Run tests without -O")
+    suite = unittest.defaultTestLoader.discover(str(ROOT))
+    result = unittest.TextTestRunner(verbosity=2, stream=sys.stdout).run(suite)
+    print("GameJack 1.0 schema checks:", dict(sorted(schema_checks.counts.items())))
+    if schema_checks.failures:
+        raise AssertionError(schema_checks.failures)
+    raise SystemExit(0 if result.wasSuccessful() else 1)
