@@ -913,7 +913,7 @@ def project(raw: dict[str, Any], seat_id: str | None) -> tuple[dict, dict, dict]
             "is_lose_search": bool(search_raw.get("is_lose_search")),
             "remaining_searches": int(search_raw.get("remaining_searches") or 0),
             "max_searches": int(search_raw.get("max_searches") or 0),
-            "spots": search_spots_pub,
+            "spots": [s for s in search_spots_pub if s["can_interact"]] if mode == "search_mode" else [],
         },
         "dialogue": (
             raw.get("dialogue")

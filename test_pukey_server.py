@@ -342,7 +342,8 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(f["actions"][0]["params"]["spot"]["values"], ["Gramophone","CounterShelf","DoorToBar"])
         _, god = await self.observe("omniscient", token="observer")
         self.assertEqual([s["point_id"] for s in god["state"]["revealed"]["search_spots"]],
-                         [s["point_id"] for s in f["state"]["search"]["spots"]])
+                         [3, 10, 15])
+        self.assertTrue(all(s["can_interact"] for s in f["state"]["search"]["spots"]))
         self.assertEqual([s["true_soul_id"] for s in god["state"]["revealed"]["search_spots"]],
                          ["Soul_Greed_01", "Soul_Blessed", None])
         _, pub = await self.observe()
@@ -352,11 +353,8 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await p.act("search_interact", {"spot":"Gramophone"}))["ok"])
         search = (await p.recv_frame())["state"]["search"]
         self.assertEqual(search["remaining_searches"], 2)
-        spot = search["spots"][0]
-        self.assertTrue(spot["interacted"])
-        self.assertFalse(spot["can_interact"])
-        self.assertEqual(spot["area"], "bar")
-        self.assertNotIn("name_zh", spot)
+        self.assertTrue(all(s["can_interact"] for s in search["spots"]))
+        self.assertNotIn("Gramophone", [s["spot"] for s in search["spots"]])
 
     async def test_04_dual_visibility_turns_black_box(self):
         await self.room(players=2)
