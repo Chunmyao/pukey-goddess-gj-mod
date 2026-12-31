@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from gamejack.mcp import GameJackMCPServer
 
@@ -30,6 +30,35 @@ logger = logging.getLogger("pukey.mcp.http")
 GATED_TOOLS = {"gamejack_act", "gamejack_act_batch"}
 SESSION_TTL_SEC = 1800.0
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+_TRANSITION_MODES = {"duel_waiting", "idle"}
+_ACT_SETTLE_WAIT_SEC = 2.0
+
+
+def _is_transition_frame(frame: Any) -> bool:
+    if not isinstance(frame, dict):
+        return False
+    if frame.get("phase") in ("waiting", "finished"):
+        return False
+    state = frame.get("state") if isinstance(frame.get("state"), dict) else {}
+    mode = str(state.get("mode") or "")
+    if mode in _TRANSITION_MODES:
+        return True
+    actions = frame.get("actions")
+    if isinstance(actions, list) and actions and all(
+        isinstance(a, dict) and a.get("name") == "wait" for a in actions
+    ):
+        return True
+    return False
+
+
+def _action_still_legal(frame: Any, action_name: str) -> bool:
+    if not isinstance(frame, dict) or not action_name:
+        return False
+    actions = frame.get("actions")
+    if not isinstance(actions, list):
+        return False
+    return any(isinstance(a, dict) and a.get("name") == action_name for a in actions)
 
 
 @dataclass
@@ -42,6 +71,8 @@ class GatewayConfig:
     directives_url: str = ""
     pause_max_wait_sec: float = 60.0
     single_player_takeover: bool = True
+    on_leave: Callable[[], None] | None = None
+    act_settle_wait_sec: float = _ACT_SETTLE_WAIT_SEC
 
 
 def load_or_create_token(token_file: Path | str | None) -> str:
@@ -179,9 +210,26 @@ class _GatewayHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
+    def _send_cors_headers(self) -> None:
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS, HEAD")
+        self.send_header(
+            "Access-Control-Allow-Headers",
+            "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, X-API-Key",
+        )
+        self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version")
+
+    def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+        # Always return structured JSON instead of bare/HTML 501 responses.
+        self._send_json(
+            code,
+            {"error": (message or HTTPStatus(code).phrase).lower().replace(" ", "_"), "detail": explain or message or ""},
+        )
+
     def _send_json(self, status: int, obj: Any, extra_headers: dict[str, str] | None = None) -> None:
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
+        self._send_cors_headers()
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -193,6 +241,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
 
     def _send_empty(self, status: int, extra_headers: dict[str, str] | None = None) -> None:
         self.send_response(status)
+        self._send_cors_headers()
         self.send_header("Content-Length", "0")
         self.send_header("Cache-Control", "no-store")
         if extra_headers:
@@ -214,6 +263,19 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         )
         return False
 
+    def do_OPTIONS(self) -> None:
+        self._send_empty(HTTPStatus.NO_CONTENT, {"Allow": "GET, POST, DELETE, OPTIONS, HEAD"})
+
+    def do_HEAD(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if path == "/health":
+            self._send_empty(HTTPStatus.OK)
+            return
+        if self._is_mcp_path():
+            self._send_empty(HTTPStatus.METHOD_NOT_ALLOWED, {"Allow": "POST, DELETE, OPTIONS"})
+            return
+        self._send_empty(HTTPStatus.NOT_FOUND)
+
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
         if path == "/health":
@@ -225,7 +287,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
             self._send_json(
                 HTTPStatus.METHOD_NOT_ALLOWED,
                 {"error": "method_not_allowed", "detail": "Use POST /mcp for JSON-RPC 2.0."},
-                {"Allow": "POST, DELETE"},
+                {"Allow": "POST, DELETE, OPTIONS"},
             )
             return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
@@ -243,6 +305,11 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                 self.server._run_coro(entry.server.close(), timeout=5.0)
             except Exception:
                 pass
+            if self.server.cfg.on_leave is not None:
+                try:
+                    self.server.cfg.on_leave()
+                except Exception:
+                    pass
         self._send_empty(HTTPStatus.OK)
 
     def _read_body(self) -> bytes:
@@ -336,7 +403,96 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                             continue
                     entry.directive_after = int(info.get("latest_id", entry.directive_after) or 0)
 
-            resp = self.server._run_coro(entry.server.handle_request(msg), timeout=20.0)
+            async def _dispatch_one(
+                cur_entry: _SessionEntry,
+                cur_msg: dict[str, Any],
+                cur_tool: str,
+                settle_wait: float,
+            ) -> dict[str, Any] | None:
+                req_msg = cur_msg
+                client = cur_entry.server.client
+                if cur_tool == "gamejack_act" and client is not None:
+                    try:
+                        await client.drain_frames()
+                    except Exception:
+                        pass
+                    latest = client.last_frame
+                    tparams = req_msg.get("params") if isinstance(req_msg.get("params"), dict) else {}
+                    targs = tparams.get("arguments") if isinstance(tparams.get("arguments"), dict) else None
+                    if isinstance(targs, dict) and latest is not None:
+                        act_name = str(targs.get("name") or "")
+                        req_seq = targs.get("seq")
+                        if (
+                            req_seq is not None
+                            and isinstance(req_seq, int)
+                            and not isinstance(req_seq, bool)
+                            and req_seq != client.last_seq
+                            and _action_still_legal(latest, act_name)
+                        ):
+                            new_args = dict(targs)
+                            new_args["seq"] = client.last_seq
+                            req_msg = {**req_msg, "params": {**tparams, "arguments": new_args}}
+
+                res = await cur_entry.server.handle_request(req_msg)
+
+                if cur_tool == "gamejack_act" and isinstance(res, dict) and isinstance(res.get("result"), dict):
+                    content = res["result"].get("content")
+                    if isinstance(content, list) and content and isinstance(content[0], dict):
+                        try:
+                            body = json.loads(str(content[0].get("text") or "{}"))
+                        except Exception:
+                            body = None
+                        if isinstance(body, dict) and cur_entry.server.client is not None:
+                            ack = body.get("ack") if isinstance(body.get("ack"), dict) else {}
+                            if ack.get("ok") is False and ack.get("code") == "stale_frame":
+                                try:
+                                    await cur_entry.server.client.drain_frames()
+                                    fresh = await cur_entry.server.client.sync(timeout=3.0)
+                                    if isinstance(fresh, dict):
+                                        body["frame"] = fresh
+                                        content[0]["text"] = json.dumps(body, ensure_ascii=False)
+                                except Exception:
+                                    pass
+                            elif ack.get("ok") is True and _is_transition_frame(body.get("frame")) and settle_wait > 0:
+                                deadline = time.monotonic() + settle_wait
+                                cur_frame = body.get("frame")
+                                while _is_transition_frame(cur_frame):
+                                    rem = deadline - time.monotonic()
+                                    if rem <= 0.02:
+                                        break
+                                    try:
+                                        nxt = await cur_entry.server.client.recv_frame(timeout=min(rem, 0.4))
+                                        if isinstance(nxt, dict):
+                                            cur_frame = nxt
+                                            drained = await cur_entry.server.client.drain_frames()
+                                            if isinstance(drained, dict):
+                                                cur_frame = drained
+                                    except (asyncio.TimeoutError, TimeoutError):
+                                        continue
+                                    except Exception:
+                                        break
+                                body["frame"] = cur_frame
+                                if _is_transition_frame(cur_frame):
+                                    body["transitioning"] = True
+                                content[0]["text"] = json.dumps(body, ensure_ascii=False)
+                return res
+
+            resp = self.server._run_coro(
+                _dispatch_one(entry, msg, tool_name, self.server.cfg.act_settle_wait_sec),
+                timeout=22.0,
+            )
+
+            if method == "initialize" and isinstance(resp, dict) and isinstance(resp.get("result"), dict):
+                req_ver = params.get("protocolVersion")
+                if isinstance(req_ver, str) and req_ver in SUPPORTED_PROTOCOL_VERSIONS:
+                    resp["result"]["protocolVersion"] = req_ver
+
+            if tool_name == "gamejack_leave" and self.server.cfg.on_leave is not None:
+                try:
+                    self.server.cfg.on_leave()
+                except Exception:
+                    pass
+
             if resp is not None:
                 responses.append(resp)
 

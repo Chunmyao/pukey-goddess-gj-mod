@@ -371,8 +371,11 @@ class LuaContractTests(unittest.TestCase):
         prompt_code = "\n".join(line.split("--", 1)[0] for line in prompt_fn.splitlines())
         self.assertIn("BCS_DialogueTextWidget", prompt_code)
         self.assertIn("RewardChoiceTitle", prompt_code)
+        self.assertIn("FocusingText", prompt_code)
         self.assertNotIn("SoulID", prompt_code)
         self.assertNotIn("RewardEffects", prompt_code)
+        self.assertIn('safe_call(cur_obj, "GetChoiceAcceptText"', source)
+        self.assertIn('safe_call(prog_sub, "GetCoin")', source)
 
 
 if __name__ == "__main__":

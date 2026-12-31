@@ -384,6 +384,103 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.to_thread(web.shutdown)
                 worker.join(timeout=2)
 
+    async def test_mcp_gateway_v1_negotiation_stale_align_and_leave_release(self):
+        import urllib.error
+        import urllib.request
+        import pukey_mcp_gateway as gw
+
+        loop = asyncio.get_running_loop()
+        tok = "gj_test_token_1234567890abcdef"
+
+        def release_seat():
+            asyncio.run_coroutine_threadsafe(self.server.disconnect_players(), loop).result(timeout=5)
+
+        runner = gw.GatewayRunner(
+            gw.GatewayConfig(
+                host="127.0.0.1",
+                port=0,
+                ws_uri=self.uri,
+                api_key=tok,
+                on_leave=release_seat,
+                act_settle_wait_sec=0.1,
+            )
+        )
+        runner.start()
+        self.addCleanup(runner.stop)
+        base = f"http://127.0.0.1:{runner.bound_port}"
+
+        def post_rpc(payload, sid=None, method="POST", path="/mcp"):
+            hdrs = {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"}
+            if sid:
+                hdrs["Mcp-Session-Id"] = sid
+            data = json.dumps(payload).encode("utf-8") if payload is not None else None
+            req = urllib.request.Request(f"{base}{path}", data=data, method=method, headers=hdrs)
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                raw = resp.read().decode("utf-8")
+                return resp.status, resp.headers.get("Mcp-Session-Id"), (json.loads(raw) if raw else None)
+
+        # 1. OPTIONS & MCP 2025-11-25 negotiation + non-empty JSON error on unsupported method.
+        st_opt, _, _ = await asyncio.to_thread(post_rpc, None, None, "OPTIONS", "/mcp")
+        self.assertEqual(st_opt, 204)
+
+        def call_put():
+            req = urllib.request.Request(
+                f"{base}/mcp", data=b"{}", method="PUT",
+                headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+            )
+            try:
+                urllib.request.urlopen(req, timeout=5)
+                return 200, ""
+            except urllib.error.HTTPError as exc:
+                return exc.code, exc.read().decode("utf-8")
+
+        put_code, put_body = await asyncio.to_thread(call_put)
+        self.assertEqual(put_code, 501)
+        self.assertTrue(json.loads(put_body).get("error"))
+
+        _, sid, init_res = await asyncio.to_thread(
+            post_rpc,
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2025-11-25", "clientInfo": {"name": "Muse"}}},
+        )
+        self.assertTrue(sid)
+        self.assertEqual(init_res["result"]["protocolVersion"], "2025-11-25")
+
+        # 2. Join + act with lagging seq while action is still legal -> auto-aligned, no stale_frame.
+        _, sid, join_res = await asyncio.to_thread(
+            post_rpc,
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+             "params": {"name": "gamejack_join", "arguments": {"name": "Muse"}}},
+            sid,
+        )
+        join_body = json.loads(join_res["result"]["content"][0]["text"])
+        self.assertEqual(join_body["joined"]["type"], "joined")
+        self.assertIn("slot='center'", json.dumps(join_body["frame"]["actions"], ensure_ascii=False))
+
+        _, sid, act_res = await asyncio.to_thread(
+            post_rpc,
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+             "params": {"name": "gamejack_act",
+                        "arguments": {"name": "pick_cup", "params": {"cup": "mid"}, "seq": 0}}},
+            sid,
+        )
+        self.assertFalse(act_res["result"]["isError"])
+        act_body = json.loads(act_res["result"]["content"][0]["text"])
+        self.assertTrue(act_body["ack"]["ok"])
+
+        # 3. Explicit gamejack_leave immediately frees seat (0s wait) for a new client.
+        _, sid, leave_res = await asyncio.to_thread(
+            post_rpc,
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+             "params": {"name": "gamejack_leave", "arguments": {}}},
+            sid,
+        )
+        self.assertFalse(leave_res["result"]["isError"])
+        await self.wait_for(lambda: not self.server._connections)
+        async with GameJackClient(self.uri) as p2:
+            j2 = validate(await p2.connect(name="after-leave"), "joined")
+            self.assertEqual(j2["type"], "joined")
+
 
 # Optional DOM smoke test. Run "python test_web_v1.py --smoke-js | node".
 # unittest needs only the SDK and the Python standard library.

@@ -2893,6 +2893,7 @@ async def run_dashboard(args: argparse.Namespace) -> None:
         url = f"http://{web_host}:{app.server_port}"
         if args.with_gateway:
             base_dir = Path(__file__).resolve().parent
+            on_leave_cb = (lambda: app.run_on_game_loop(game.disconnect_players())) if game is not None else None
             gw_cfg = pukey_mcp_gateway.GatewayConfig(
                 host=args.host,
                 port=args.gateway_port,
@@ -2900,6 +2901,7 @@ async def run_dashboard(args: argparse.Namespace) -> None:
                 api_key=pukey_mcp_gateway.load_or_create_token(base_dir / "mcp_token.txt"),
                 thought_mode="off" if args.strict_isolation else "auto",
                 directives_url=f"{url}/directives",
+                on_leave=on_leave_cb,
             )
             gateway = pukey_mcp_gateway.GatewayRunner(gw_cfg, log_file=base_dir / "mcp_gateway.log")
             gateway.start()

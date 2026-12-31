@@ -630,7 +630,7 @@ local function extract_widget_text(w)
     return table.concat(parts, " | ")
 end
 
-local function read_interacting_point_data(search_sub)
+local function find_interacting_object(search_sub)
     if not is_valid(search_sub) then return nil end
     local cur = safe_get(search_sub, "CurrentInteractingObject")
     if not is_valid(cur) then
@@ -641,6 +641,12 @@ local function read_interacting_point_data(search_sub)
             end
         end)
     end
+    if not is_valid(cur) then return nil end
+    return cur
+end
+
+local function read_interacting_point_data(search_sub)
+    local cur = find_interacting_object(search_sub)
     if not is_valid(cur) then return nil end
     return safe_get(cur, "InteractPointData")
 end
@@ -702,6 +708,22 @@ local function extract_hand_choice_prompt(dlg_sub, search_sub, dialogue_text, di
     if #parts == 0 and is_valid(dlg_sub) then
         local am, ok_am = safe_call(dlg_sub, "GetApproachMessage")
         if ok_am then push_txt(safe_text(am)) end
+    end
+
+    -- 5. Context fallback from the focused/interacting search object (never exposes hidden fields).
+    if #parts == 0 then
+        local cur = find_interacting_object(search_sub)
+        if is_valid(cur) then
+            local focus_txt = safe_text(safe_get(cur, "FocusingText"))
+            local act_txt = safe_text(safe_get(cur, "InteractActionText"))
+            local pid_raw = safe_get(cur, "InteractPointID")
+            local pid = (type(pid_raw) == "number") and math.floor(pid_raw) or 0
+            push_txt(focus_txt)
+            if act_txt ~= "" and act_txt ~= focus_txt then push_txt(act_txt) end
+            if #parts == 0 and pid > 0 then
+                push_txt(string.format("调查点 #%d 确认", pid))
+            end
+        end
     end
 
     return table.concat(parts, " | ")
@@ -901,16 +923,25 @@ local function build_snapshot()
             ui_text = extract_hand_choice_prompt(dlg_sub, search_sub, dialogue_text, dialogue_visible)
         end
         if top_kind == "hand_choice" then
-            local pdata = read_interacting_point_data(search_sub)
+            local cur_obj = find_interacting_object(search_sub)
+            local pdata = is_valid(cur_obj) and safe_get(cur_obj, "InteractPointData") or nil
+            local rej_txt = ""
+            local acc_txt = ""
+            if is_valid(cur_obj) then
+                local r_val, ok_r = safe_call(cur_obj, "GetChoiceRejectText", "")
+                if ok_r then rej_txt = safe_text(r_val) end
+                local a_val, ok_a = safe_call(cur_obj, "GetChoiceAcceptText", "")
+                if ok_a then acc_txt = safe_text(a_val) end
+            end
             if pdata ~= nil then
-                local rej_txt = safe_text(safe_get(pdata, "ChoiceRejectText"))
-                local acc_txt = safe_text(safe_get(pdata, "ChoiceAcceptText"))
-                for _, btn in ipairs(ui_buttons_out) do
-                    if btn.label == "左侧选项" and rej_txt ~= "" then
-                        btn.label = rej_txt
-                    elseif btn.label == "右侧选项" and acc_txt ~= "" then
-                        btn.label = acc_txt
-                    end
+                if rej_txt == "" then rej_txt = safe_text(safe_get(pdata, "ChoiceRejectText")) end
+                if acc_txt == "" then acc_txt = safe_text(safe_get(pdata, "ChoiceAcceptText")) end
+            end
+            for _, btn in ipairs(ui_buttons_out) do
+                if btn.label == "左侧选项" and rej_txt ~= "" then
+                    btn.label = rej_txt
+                elseif btn.label == "右侧选项" and acc_txt ~= "" then
+                    btn.label = acc_txt
                 end
             end
         end
@@ -1529,7 +1560,15 @@ local function build_snapshot()
         end
     end)
 
-    local coins = is_valid(prog_sub) and math.floor(safe_get(prog_sub, "CurrentCoins") or 0) or 0
+    local coins = 0
+    if is_valid(prog_sub) then
+        local c_val, ok_c = safe_call(prog_sub, "GetCoin")
+        if ok_c and type(c_val) == "number" then
+            coins = math.floor(c_val)
+        else
+            coins = math.floor(safe_get(prog_sub, "CurrentCoins") or 0)
+        end
+    end
     local wins = is_valid(prog_sub) and math.floor(safe_get(prog_sub, "CurrentLevelWinCount") or 0) or 0
     local in_challenge, ok_ch = safe_call(prog_sub, "IsInChallengeMode")
     local turn = is_valid(main_sub) and math.floor(safe_get(main_sub, "CurrentTurn") or 0) + 1 or 0

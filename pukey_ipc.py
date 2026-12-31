@@ -13,8 +13,8 @@ from typing import Any
 _CUPS = {"left": "left", "mid": "center", "right": "right"}
 _PICKS = {"pick_cup": "select_glass", "bartender_pick_cup": "bartender_select_glass"}
 _WAIT_FOR_UPDATE = {
-    *_PICKS, "click_nav", "ui_back", "board_accept", "open_game_menu",
-    "use_trick", "skip_trick", "cancel_trick", "search_interact",
+    *_PICKS, "click_nav", "ui_back", "board_accept", "board_reroll", "dialogue_next",
+    "open_game_menu", "use_trick", "skip_trick", "cancel_trick", "search_interact",
 }
 _CODES = {"illegal_action", "invalid_params", "stale_frame", "not_your_turn", "seat_invalid"}
 _POLL_SECONDS = 0.02
@@ -136,7 +136,7 @@ class FileIPCBackend:
                 # Some UI clicks are accepted without any visible transition.
                 # A cup selection, however, must never settle on the old table.
                 if action not in _PICKS:
-                    transition_deadline = time.monotonic() + 0.6
+                    transition_deadline = time.monotonic() + 1.2
 
             state = self.read_state()
             if state is not None and state["state_seq"] >= target:

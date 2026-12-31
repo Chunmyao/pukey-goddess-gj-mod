@@ -624,7 +624,7 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
                 {
                     "name": "pick_cup",
                     "label": "选择技能目标酒杯",
-                    "description": "为当前发动的酒诡卡选择目标酒杯",
+                    "description": "为当前发动的酒诡卡选择目标酒杯（参数 cup 取值 left / mid / right，其中 mid 对应 state.glasses 中的 slot='center'）",
                     "params": {"cup": {"type": "enum", "values": selectable_slots}},
                 }
             )
@@ -651,7 +651,7 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
                 {
                     "name": "pick_cup",
                     "label": "选择酒杯",
-                    "description": "从桌面上尚未被选中的杯子中选择一杯",
+                    "description": "从桌面上尚未被选中的杯子中选择一杯（参数 cup 取值 left / mid / right，其中 mid 对应 state.glasses 中的 slot='center'）",
                     "params": {"cup": {"type": "enum", "values": selectable_slots}},
                 }
             )
