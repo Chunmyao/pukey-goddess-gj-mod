@@ -359,6 +359,21 @@ class LuaContractTests(unittest.TestCase):
         ))
         self.assertNotIn("and can_res or (not interacted)", self.source)
 
+    def test_search_interact_focus_and_hand_choice_prompt(self):
+        source = self.source
+        si = source[source.index('elseif action == "search_interact" then'):source.index('elseif action == "start_new_game" then')]
+        self.assertIn('safe_call(target, "Interacted")', si)
+        self.assertNotIn('safe_call(target, "EndFocus")', si)
+        self.assertIn('safe_call(other, "EndFocus")', si)
+        self.assertIn('IsActorHiddenInGame', si)
+        self.assertIn('bCanInteractWhenLose', si)
+        prompt_fn = source[source.index("local function extract_hand_choice_prompt"):source.index("local function detect_top_ui")]
+        prompt_code = "\n".join(line.split("--", 1)[0] for line in prompt_fn.splitlines())
+        self.assertIn("BCS_DialogueTextWidget", prompt_code)
+        self.assertIn("RewardChoiceTitle", prompt_code)
+        self.assertNotIn("SoulID", prompt_code)
+        self.assertNotIn("RewardEffects", prompt_code)
+
 
 if __name__ == "__main__":
     unittest.main()

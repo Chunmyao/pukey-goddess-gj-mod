@@ -630,6 +630,83 @@ local function extract_widget_text(w)
     return table.concat(parts, " | ")
 end
 
+local function read_interacting_point_data(search_sub)
+    if not is_valid(search_sub) then return nil end
+    local cur = safe_get(search_sub, "CurrentInteractingObject")
+    if not is_valid(cur) then
+        foreach_tarray(safe_get(search_sub, "InteractObjects"), function(_, obj)
+            if is_valid(cur) or not is_valid(obj) then return end
+            if safe_get(obj, "bIsFocused") == true then
+                cur = obj
+            end
+        end)
+    end
+    if not is_valid(cur) then return nil end
+    return safe_get(cur, "InteractPointData")
+end
+
+local function extract_hand_choice_prompt(dlg_sub, search_sub, dialogue_text, dialogue_visible)
+    local parts = {}
+    local seen = {}
+    local function push_txt(s)
+        if type(s) ~= "string" then return end
+        s = s:gsub("^%s+", ""):gsub("%s+$", "")
+        if s ~= "" and not seen[s] then
+            seen[s] = true
+            parts[#parts + 1] = s
+        end
+    end
+
+    -- 1. Active dialogue text shown by ABCS_InteractObjectReward:ShowChoiceDialogueText().
+    if dialogue_visible and type(dialogue_text) == "string" and dialogue_text ~= "" then
+        push_txt(dialogue_text)
+    end
+
+    -- 2. Visible dialogue / approach message widgets (green-bar prompt box).
+    if #parts == 0 then
+        local widget_specs = {
+            { "BCS_DialogueTextWidget", { "TextBlock_1Line", "TextBlock_2Line_0", "TextBlock_2Line_1" } },
+            { "BCS_ApproachMessageWidget", { "TextBlock_Message" } },
+        }
+        for _, spec in ipairs(widget_specs) do
+            local ok_w, wlist = pcall(FindAllOf, spec[1])
+            if ok_w and type(wlist) == "table" then
+                for i = #wlist, 1, -1 do
+                    local dw = wlist[i]
+                    if is_valid(dw) and not safe_full_name(dw):find("Default__", 1, true) and widget_is_visible(dw) then
+                        for _, f in ipairs(spec[2]) do
+                            local tb = safe_get(dw, f)
+                            if is_valid(tb) and widget_is_visible(tb) then
+                                local tv, ok_t = safe_call(tb, "GetText")
+                                push_txt(ok_t and safe_text(tv) or safe_text(safe_get(tb, "Text")))
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 3. Player-visible reward choice prompt fields on CurrentInteractingObject.InteractPointData
+    --    (strictly excludes hidden SoulID / RewardEffects).
+    if #parts == 0 then
+        local pdata = read_interacting_point_data(search_sub)
+        if pdata ~= nil then
+            push_txt(safe_text(safe_get(pdata, "RewardChoiceTitle")))
+            push_txt(safe_text(safe_get(pdata, "RewardChoiceDescriptionMain")))
+            push_txt(safe_text(safe_get(pdata, "RewardChoiceDescriptionSub")))
+        end
+    end
+
+    -- 4. Approach message fallback on UBCS_DialogueSubsystem.
+    if #parts == 0 and is_valid(dlg_sub) then
+        local am, ok_am = safe_call(dlg_sub, "GetApproachMessage")
+        if ok_am then push_txt(safe_text(am)) end
+    end
+
+    return table.concat(parts, " | ")
+end
+
 local function detect_top_ui()
     -- Ordered top-most modals/overlays first; avoid subclass collisions via class-name guards.
     local priority = {
@@ -819,10 +896,28 @@ local function build_snapshot()
 
     local ui_info = json.null
     if is_valid(top_w) then
+        local ui_text = extract_widget_text(top_w)
+        if ui_text == "" and top_kind == "hand_choice" then
+            ui_text = extract_hand_choice_prompt(dlg_sub, search_sub, dialogue_text, dialogue_visible)
+        end
+        if top_kind == "hand_choice" then
+            local pdata = read_interacting_point_data(search_sub)
+            if pdata ~= nil then
+                local rej_txt = safe_text(safe_get(pdata, "ChoiceRejectText"))
+                local acc_txt = safe_text(safe_get(pdata, "ChoiceAcceptText"))
+                for _, btn in ipairs(ui_buttons_out) do
+                    if btn.label == "左侧选项" and rej_txt ~= "" then
+                        btn.label = rej_txt
+                    elseif btn.label == "右侧选项" and acc_txt ~= "" then
+                        btn.label = acc_txt
+                    end
+                end
+            end
+        end
         ui_info = json.object({
             kind = top_kind or "menu",
             class_name = safe_class_short(top_w),
-            text = extract_widget_text(top_w),
+            text = ui_text,
             buttons = ui_buttons_out,
         })
     end
@@ -1173,6 +1268,14 @@ local function build_snapshot()
                 can_interact = can_res
             else
                 can_interact = not interacted
+            end
+            if can_interact then
+                local ci_res, ok_ci = safe_call(obj, "CanInteract")
+                if ok_ci and ci_res == false then
+                    can_interact = false
+                elseif search_is_lose and safe_get(obj, "bCanInteractWhenLose") == false then
+                    can_interact = false
+                end
             end
             local inside_fam_room = safe_get(obj, "bInsideFamRoom") == true
             local focused = safe_get(obj, "bIsFocused") == true
@@ -2227,12 +2330,29 @@ local function execute_command(cmd)
             write_ack(cmd_id, false, "illegal_action", "InteractObject not found for point_id=" .. tostring(pid))
             return
         end
+        local hidden, ok_h = safe_call(target, "IsActorHiddenInGame")
+        if ok_h and hidden == true then
+            write_ack(cmd_id, false, "illegal_action", "spot is hidden for point_id=" .. tostring(pid))
+            return
+        end
+        local lose_res, ok_lose = safe_call(search_sub, "IsLoseSearch")
+        local is_lose_search = (ok_lose and lose_res == true) or (not ok_lose and safe_get(search_sub, "bIsWon") == false)
+        if is_lose_search and safe_get(target, "bCanInteractWhenLose") == false then
+            write_ack(cmd_id, false, "illegal_action", "spot unavailable in lose search for point_id=" .. tostring(pid))
+            return
+        end
         local can_input, ok_input = safe_call(target, "CanAcceptInteractInput")
         local can_i, ok_ci = safe_call(target, "CanInteract")
         if (ok_input and can_input == false) or (ok_ci and can_i == false) then
             write_ack(cmd_id, false, "illegal_action", "spot not currently interactable for point_id=" .. tostring(pid))
             return
         end
+        -- Clear stale focus on other interact objects before focusing the new target.
+        foreach_tarray(safe_get(search_sub, "InteractObjects"), function(_, other)
+            if is_valid(other) and safe_addr(other) ~= safe_addr(target) and safe_get(other, "bIsFocused") == true then
+                safe_call(other, "EndFocus")
+            end
+        end)
         local player_pawn = safe_get(search_sub, "SearchModePlayer")
         pcall(function()
             if player_pawn ~= nil and player_pawn.Get ~= nil then
@@ -2281,9 +2401,12 @@ local function execute_command(cmd)
                 ))
             end
         end
-        safe_call(target, "StartFocus")
+        if safe_get(target, "bIsFocused") ~= true then
+            safe_call(target, "StartFocus")
+        end
+        -- Do NOT call EndFocus() immediately after Interacted(): reward/choice blueprints
+        -- rely on active focus and clear focus themselves when the interaction closes.
         local _, ok_i = safe_call(target, "Interacted")
-        safe_call(target, "EndFocus")
         ok = ok_i
         if not ok then err_msg = "ABCS_InteractObject:Interacted failed for point_id=" .. tostring(pid) end
 
