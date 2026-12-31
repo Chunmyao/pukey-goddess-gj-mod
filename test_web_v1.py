@@ -7,6 +7,7 @@ import http.client
 import json
 import re
 import secrets
+import socket
 import sys
 import threading
 import unittest
@@ -91,12 +92,14 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(.01)
         await asyncio.wait_for(wait(), 4)
 
-    async def request(self, path, payload=None, *, bearer=True, headers=None, expected=200):
+    async def request(self, path, payload=None, *, bearer=True, headers=None, expected=200, web=None):
+        web = web or self.web
+
         def call():
             h = dict(headers or {})
             if bearer:
-                h["Authorization"] = "Bearer " + self.web.credential
-            client = http.client.HTTPConnection("127.0.0.1", self.web.server_port, timeout=4)
+                h["Authorization"] = "Bearer " + web.credential
+            client = http.client.HTTPConnection(web.server_address[0], web.server_port, timeout=4)
             try:
                 body = json.dumps(payload).encode() if payload is not None else None
                 client.request("POST" if body is not None else "GET", path, body=body, headers=h)
@@ -144,6 +147,86 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             frame = validate(await again.recv_frame(), "frame")
             self.assertEqual(frame["state"]["player"]["alcohol"], 4)
             await self.wait_for(lambda: hub.history[-1]["frame"]["phase"] == "playing")
+
+    async def test_opt_in_public_notes_and_clear_before_policy_changes(self):
+        policy = "/server/thoughts"
+        public = {"expose_thoughts": "public"}
+        self.assertEqual((await self.request("/server/options"))["expose_thoughts"], "off")
+        await self.request(policy, public, bearer=False, expected=401)
+        await self.request(policy, {"expose_thoughts": "unknown"}, expected=400)
+        self.assertEqual((await self.request(policy, public))["expose_thoughts"], "public")
+        hub = self.web.hub
+        async with GameJackClient(self.uri) as player:
+            joined = validate(await player.connect(), "joined")
+            self.assertTrue(joined["capabilities"]["thoughts"])
+            await player.recv_frame()
+            await self.request(policy, {"expose_thoughts": "off"}, expected=400)
+            ack = await player.act("pick_cup", {"cup": "mid"}, thought="visible", intent="mid")
+            self.assertTrue(ack["ok"])
+            await self.wait_for(lambda: hub.history and hub.history[-1]["frame"]["seq"] == ack["seq"])
+            f = hub.history[-1]["frame"]
+            self.assertEqual(f["thoughts"], {player.seat: "visible"})
+            self.assertEqual(f["intents"], {player.seat: "mid"})
+            archive = validate(await self.request("/replay-data"), "replay", public_notes=True)
+            self.assertIn("visible", json.dumps(archive))
+        await self.wait_for(lambda: not self.server._connections)
+        await self.request(policy, {"expose_thoughts": "off"})
+        self.assertNotIn("visible", json.dumps(await self.request("/replay-data")))
+        self.assertFalse(self.server._last_thoughts or self.server._last_intents)
+        # Never republish the last restricted action as a public note.
+        await self.request(policy, {"expose_thoughts": "restricted"})
+        async with GameJackClient(self.uri) as player:
+            validate(await player.connect(token=joined["token"]), "joined")
+            await player.recv_frame()
+            self.assertTrue((await player.act("pick_cup", {"cup": "left"},
+                                              thought="private", intent="left"))["ok"])
+        await self.wait_for(lambda: not self.server._connections)
+        self.assertTrue(self.server._last_thoughts)
+        await self.request(policy, public)
+        async with GameJackClient(self.uri) as watch:
+            await watch.connect(role="spectator", view="public")
+            f = await watch.recv_frame()
+            self.assertNotIn("thoughts", f)
+            self.assertNotIn("intents", f)
+
+    async def test_strict_server_prevents_http_override(self):
+        game = make_server(mock=True, port=0, strict_isolation=True, expose_thoughts="public")
+        with Dashboard(("127.0.0.1", 0), self.uri, game_server=game, mock=True) as web:
+            worker = threading.Thread(target=web.serve_forever, args=(0.02,), daemon=True)
+            worker.start()
+            try:
+                opts = await self.request("/server/options", web=web)
+                self.assertTrue(opts["strict_isolation"])
+                self.assertEqual(opts["expose_thoughts"], "off")
+                await self.request("/server/thoughts", {"expose_thoughts": "public"}, web=web, expected=403)
+                await self.request("/view", {"view": "omniscient"}, web=web, expected=403)
+                self.assertEqual(game.expose_thoughts, "off")
+            finally:
+                await asyncio.to_thread(web.shutdown)
+                worker.join(timeout=2)
+
+    async def test_strict_external_dashboard_suppresses_public_server_notes(self):
+        with Dashboard(("127.0.0.1", 0), self.uri, strict_isolation=True) as strict:
+            with self.assertRaises(PermissionError):
+                strict.set_thought_policy("public")
+            with self.assertRaises(PermissionError):
+                strict.hub.set_view("seat")
+            await self.server.set_thought_policy("public")
+            watch = asyncio.create_task(spectator_loop(self.uri, strict.hub))
+            try:
+                await self.wait_for(lambda: strict.hub.latest_status["connected"])
+                async with GameJackClient(self.uri) as player:
+                    await player.connect()
+                    await player.recv_frame()
+                    ack = await player.act("pick_cup", {"cup": "mid"}, thought="secret", intent="mid")
+                    self.assertTrue(ack["ok"])
+                    await self.wait_for(lambda: strict.hub.history and
+                                        strict.hub.history[-1]["frame"]["seq"] == ack["seq"])
+                    replay = validate(strict.hub.replay(), "replay")
+                    self.assertNotIn("secret", json.dumps(replay))
+            finally:
+                watch.cancel()
+                await asyncio.gather(watch, return_exceptions=True)
 
     async def test_08_denial_falls_back_and_private_view_clears_on_switch(self):
         hub = self.web.hub
@@ -206,6 +289,39 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("invalid_params", events[-1]["data"]["last_error"])
         frames = [validate(event["frame"], "frame") for event in events if event["type"] == "state"]
         self.assertTrue(any(frame["phase"] == "playing" for frame in frames))
+
+    async def test_dashboard_refuses_non_loopback_binding(self):
+        addresses = socket.getaddrinfo("0.0.0.0", 0, type=socket.SOCK_STREAM)
+        with patch("socket.getaddrinfo", return_value=addresses):
+            for host in ("localhost", "::", "0.0.0.0"):
+                with self.subTest(host=host), self.assertRaises(ValueError):
+                    Dashboard((host, 0), self.uri, mock=True)
+
+    @unittest.skipUnless(socket.has_ipv6, "IPv6 is not available")
+    async def test_dashboard_ipv6_loopback_and_origin(self):
+        try:
+            with socket.socket(socket.AF_INET6) as probe:
+                probe.bind(("::1", 0))
+        except OSError:
+            self.skipTest("IPv6 loopback is not available")
+        # Force an IPv6-first localhost lookup even on machines preferring IPv4.
+        addresses = socket.getaddrinfo("::1", 0, type=socket.SOCK_STREAM)
+        with patch("socket.getaddrinfo", return_value=addresses):
+            web = Dashboard(("localhost", 0), self.uri, mock=True)
+        self.addCleanup(web.server_close)
+        self.assertEqual(web.server_address[0], "::1")
+        threading.Thread(target=web.serve_forever, args=(0.02,), daemon=True).start()
+        self.addAsyncCleanup(asyncio.to_thread, web.shutdown)
+        literal, local = f"[::1]:{web.server_port}", f"localhost:{web.server_port}"
+        other = f"[::2]:{web.server_port}"
+        for host, origin, expected in (
+            (literal, literal, 200), (local, local, 200), (literal, local, 403),
+            (local, literal, 403), (other, other, 403),
+        ):
+            with self.subTest(host=host, origin=origin):
+                await self.request("/ai/status", web=web, expected=expected,
+                                   headers={"Host": host, "Origin": "http://" + origin})
+        await self.request("/ai/status", web=web, bearer=False, expected=401)
 
     async def test_dashboard_bearer_loopback_and_mock_no_install(self):
         html = await self.request("/", bearer=False)
@@ -275,6 +391,40 @@ for(const id of ["codex","stdio","prompt","direct"]) selectAiTab(id)
 console.log("PASS SDK MCP snippets / direct mode");
 for(const match of js.matchAll(/getElementById\('([^']+)'\)/g))byID(match[1]);
 console.log("PASS all dashboard DOM references");
+(async () => {
+  const policy = {type:"thought_policy",managed:true,strict_isolation:false,can_restrict:false,expose_thoughts:"off"};
+  onDashboardEvent(policy);
+  assert.equal(el.srvThoughts.value, "off");
+  assert.equal(el.restrictedThoughts.disabled, true);
+  let posts = 0;
+  context.webFetch = async (path, opts) => {
+    assert.equal(path, "/server/thoughts");
+    assert.equal(opts.method, "POST");
+    assert.equal(JSON.parse(opts.body).expose_thoughts, "public");
+    posts++;
+    return {ok:true,json:async()=>({...policy,ok:true,expose_thoughts:"public"})};
+  };
+  context.window = {confirm: () => false};
+  el.srvThoughts.value = "public";
+  await context.saveThoughtPolicy();
+  assert.equal(posts, 0);
+  assert.equal(el.srvThoughts.value, "off");
+  context.window.confirm = () => true;
+  el.srvThoughts.value = "public";
+  await context.saveThoughtPolicy();
+  assert.equal(posts, 1);
+  assert.equal(el.thoughtBadge.textContent, "思考公开");
+  let note;
+  el.feed.prepend = div => { note = div.innerHTML; };
+  const narrated = {...frame(3,9),thoughts:{player_1:"<note>"},intents:{player_1:"pick left"}};
+  onDashboardEvent({type:"state", frame:narrated});
+  assert.match(note, /&lt;note&gt;/);
+  assert.match(note, /pick left/);
+  onDashboardEvent({...policy,strict_isolation:true});
+  assert.equal(el.srvThoughts.disabled, true);
+  assert.equal(el.srvThoughts.value, "off");
+  console.log("PASS explicit public opt-in, escaped SDK notes and strict isolation");
+})().catch(err => { console.error(err); process.exitCode = 1; });
 """
 
 

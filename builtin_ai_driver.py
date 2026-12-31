@@ -2,8 +2,8 @@
 
 Connects directly to `pukey_gj_server.py` (default ws://127.0.0.1:8767) via GameJackClient,
 calls an OpenAI-compatible or Anthropic Messages API using Python stdlib (`urllib.request`),
-respects the Spectator Hub's pause gate and human directives, and streams structured
-thought/action/token telemetry to the Spectator dashboard.
+respects the Spectator Hub's pause gate and human directives, and streams action and
+usage telemetry. Only GameJack distributes optional commentary to spectators.
 
 API keys are held strictly in process memory for the active run and are never logged,
 written to disk, or returned by `status()`.
@@ -88,9 +88,8 @@ DEFAULT_SYSTEM_PROMPT = (
     "若进入 trick_target 则选择目标酒杯(pick_cup)或取消(cancel_trick)；最后使用 pick_cup 选 1 杯饮用（参数 cup 为 left、mid 或 right）。\n"
     "3. 达到或超过酒精度上限(alcohol_max)即 Bust 判负，注意把高酒精度留给对手或用技能规避。\n"
     "4. 菜单与对话框(click_nav / dialogue_next)：严禁点击带 destructive=true 的危险按钮（如「删除存档」）。\n"
-    "5. 每次调用 gamejack_act 时请填写简短中文 intent（当前目标）和 thought（判断依据）。\n"
-    "6. 若收到人类旁观指令，请优先遵照执行。\n"
-    "7. 始终调用 gamejack_act 执行动作，不要只输出纯文本。"
+    "5. 若收到人类旁观指令，请优先遵照执行。\n"
+    "6. 始终调用 gamejack_act 执行动作。"
 )
 
 PERSONA_PRESETS: dict[str, dict[str, str]] = {
@@ -101,7 +100,7 @@ PERSONA_PRESETS: dict[str, dict[str, str]] = {
     "cautious": {
         "label": "稳健算概率",
         "prompt": DEFAULT_SYSTEM_PROMPT
-        + "\n风格要求：优先控酒精度与保命，能用查验/花招牌确认信息时绝不盲赌，在 thought 中简明列出各杯风险。",
+        + "\n风格要求：优先控酒精度与保命，能用查验/花招牌确认信息时绝不盲赌。",
     },
     "aggressive": {
         "label": "激进豪赌",
@@ -111,50 +110,32 @@ PERSONA_PRESETS: dict[str, dict[str, str]] = {
     "commentator": {
         "label": "戏精解说",
         "prompt": DEFAULT_SYSTEM_PROMPT
-        + "\n风格要求：操作保持理性，但在 thought 中用生动幽默的实况解说/吐槽口吻向观众播报每一步心理博弈。",
+        + "\n风格要求：操作保持理性。",
     },
 }
 
-OPENAI_TOOLS: list[dict[str, Any]] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "gamejack_act",
-            "description": "执行单个游戏语义动作（必须来自当前帧 actions）。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "name": {
-                        "type": "string",
-                        "description": "动作名，必须来自当前帧 actions",
-                    },
-                    "params": {
-                        "type": "object",
-                        "description": "动作参数对象（无参数传 {}），严格符合 actions 中的参数定义",
-                    },
-                    "intent": {
-                        "type": "string",
-                        "description": "当前阶段目标（简短中文）",
-                    },
-                    "thought": {
-                        "type": "string",
-                        "description": "本步判断依据（简短中文）",
-                    },
-                },
-                "required": ["name"],
-            },
-        },
-    }
-]
+_COMMENTARY_HINTS = {
+    "cautious": "请简明列出各杯风险。",
+    "commentator": "用生动幽默的实况解说口吻向观众播报。",
+}
 
-ANTHROPIC_TOOLS: list[dict[str, Any]] = [
-    {
-        "name": t["function"]["name"],
-        "description": t["function"]["description"],
-        "input_schema": t["function"]["parameters"],
+
+def _action_tool(show_thoughts: bool, *, anthropic: bool = False) -> dict[str, Any]:
+    # Build a fresh schema so simultaneous or restarted drivers cannot share policy.
+    properties = {
+        "name": {"type": "string", "description": "动作名，必须来自当前帧 actions"},
+        "params": {"type": "object", "description": "动作参数对象（无参数传 {}），严格符合 actions 中的参数定义"},
     }
-    for t in OPENAI_TOOLS
-]
+    if show_thoughts:
+        properties.update(
+            intent={"type": "string", "description": "当前阶段目标（简短中文）"},
+            thought={"type": "string", "description": "本步判断依据（简短中文）"},
+        )
+    schema = {"type": "object", "properties": properties, "required": ["name"], "additionalProperties": False}
+    tool = {"name": "gamejack_act", "description": "执行单个游戏语义动作（必须来自当前帧 actions）。"}
+    if anthropic:
+        return {**tool, "input_schema": schema}
+    return {"type": "function", "function": {**tool, "parameters": schema}}
 
 
 def _compact_frame_for_llm(
@@ -234,6 +215,7 @@ def _call_openai_compat(
     model: str,
     system_prompt: str,
     history: list[dict[str, Any]],
+    show_thoughts: bool = False,
 ) -> tuple[str, dict[str, Any] | None, str, int, int]:
     ep = base_url.rstrip("/")
     if not ep.endswith("/chat/completions"):
@@ -245,7 +227,7 @@ def _call_openai_compat(
     body: dict[str, Any] = {
         "model": model,
         "messages": messages,
-        "tools": OPENAI_TOOLS,
+        "tools": [_action_tool(show_thoughts)],
         "tool_choice": "auto",
     }
     data = _http_post_json(ep, headers, body, timeout=60.0)
@@ -277,6 +259,7 @@ def _call_anthropic(
     model: str,
     system_prompt: str,
     history: list[dict[str, Any]],
+    show_thoughts: bool = False,
 ) -> tuple[str, dict[str, Any] | None, str, int, int]:
     ep = base_url.rstrip("/")
     if not ep.endswith("/messages"):
@@ -292,7 +275,7 @@ def _call_anthropic(
         "max_tokens": 1024,
         "system": system_prompt,
         "messages": history,
-        "tools": ANTHROPIC_TOOLS,
+        "tools": [_action_tool(show_thoughts, anthropic=True)],
     }
     data = _http_post_json(ep, headers, body, timeout=60.0)
     usage = data.get("usage") or {}
@@ -341,8 +324,9 @@ class _Run:
 class BuiltinAIDriver:
     """One active GameJack client per dashboard, with a persistent seat and cursor."""
 
-    def __init__(self, hub: Any) -> None:
+    def __init__(self, hub: Any, *, strict_isolation: bool = False) -> None:
         self._hub = hub
+        self._strict_isolation = strict_isolation
         self._lock = threading.Lock()
         self._control = threading.Lock()
         self._run: _Run | None = None
@@ -387,7 +371,7 @@ class BuiltinAIDriver:
         ws_uri = str(config.get("ws_uri") or f"ws://127.0.0.1:{os.getenv('GJ_PORT') or 8767}").strip()
         persona = str(config.get("persona") or "default").strip()
         default_p = (PERSONA_PRESETS.get(persona) or {}).get("prompt") or DEFAULT_SYSTEM_PROMPT
-        system_prompt = str(config.get("system_prompt") or "").strip() or default_p
+        custom_prompt = str(config.get("system_prompt") or "").strip()
         try:
             step_delay = max(0.05, min(10.0, float(config.get("step_delay", 0.15))))
         except (TypeError, ValueError, OverflowError):
@@ -415,7 +399,8 @@ class BuiltinAIDriver:
         cfg = {
             "provider": provider, "api_type": api_type, "base_url": base_url,
             "model": model, "api_key": api_key, "ws_uri": ws_uri,
-            "system_prompt": system_prompt, "step_delay": step_delay,
+            "system_prompt": custom_prompt or default_p, "step_delay": step_delay,
+            "commentary_hint": "" if custom_prompt else _COMMENTARY_HINTS.get(persona, ""),
             "history_turns": history_turns, "max_failures": max_failures,
         }
         with self._control:
@@ -487,9 +472,13 @@ class BuiltinAIDriver:
                 self._seat_token, self._seat_uri = client.token, uri
                 if run.stop.is_set():
                     return
-                recovery = joined.get("capabilities", {}).get("error_recovery", "legal_list")
+                capabilities = joined.get("capabilities") or {}
+                recovery = capabilities.get("error_recovery", "legal_list")
+                # Read this from each successful join, including resumed seats. An
+                # external server cannot override the dashboard's isolation mode.
+                cfg["show_thoughts"] = not self._strict_isolation and capabilities.get("thoughts") is True
                 self._update(run, error_recovery=recovery)
-                self._report(run, agent=agent, action="builtin_joined", intent="内置 AI 已入座",
+                self._report(run, agent=agent, action="builtin_joined",
                              outcome={"status": "ok", "summary": f"{client.seat} · {recovery}"})
                 run.task = asyncio.current_task()
                 try:
@@ -503,7 +492,7 @@ class BuiltinAIDriver:
                 error = str(exc) or type(exc).__name__
                 if cfg["api_key"]:
                     error = error.replace(cfg["api_key"], "***")
-                self._report(run, agent=agent, action="driver_error", intent="内置 AI 已停止",
+                self._report(run, agent=agent, action="driver_error",
                              outcome={"status": "fail", "summary": error})
         finally:
             try:
@@ -526,7 +515,7 @@ class BuiltinAIDriver:
     ) -> tuple[str, dict[str, Any] | None, str, int, int]:
         call = _call_anthropic if cfg["api_type"] == "anthropic" else _call_openai_compat
         job = asyncio.create_task(asyncio.to_thread(
-            call, cfg["base_url"], cfg["api_key"], cfg["model"], prompt, history,
+            call, cfg["base_url"], cfg["api_key"], cfg["model"], prompt, history, cfg["show_thoughts"],
         ))
         try:
             # Exactly one SDK reader. Receive unsolicited UI changes while the
@@ -549,6 +538,11 @@ class BuiltinAIDriver:
         self, run: _Run, cfg: dict[str, Any], client: GameJackClient, agent: str, recovery: str,
     ) -> None:
         prompt = cfg["system_prompt"] + ("\n\n游戏规则：" + client.rules if client.rules else "")
+        if cfg["show_thoughts"]:
+            prompt += ("\n请在 gamejack_act 中填写可向观众展示的简短中文 intent（当前目标）和 thought（判断依据）。"
+                       "避免披露私密信息。" + cfg["commentary_hint"])
+        else:
+            prompt += "\n只提交 gamejack_act 的 name 和 params，无需解释或额外文字。"
         history: list[dict[str, Any]] = []
         turns = in_tokens = out_tokens = failures = 0
         feedback = ""
@@ -576,7 +570,7 @@ class BuiltinAIDriver:
                 continue
             before_seq = frame["seq"]
             before_mode = frame["state"].get("mode")
-            intent = thought = ""
+            commentary: dict[str, str] = {}
             name = "wait"
             params: dict[str, Any] = {}
             failure = ""
@@ -595,7 +589,7 @@ class BuiltinAIDriver:
                 history = _append_user_history(history, text + feedback, cfg["history_turns"] * 2)
                 feedback = ""
                 start = time.monotonic()
-                tool, args, explanation, inputs, outputs = await self._decide(client, cfg, prompt, history)
+                tool, args, _, inputs, outputs = await self._decide(client, cfg, prompt, history)
                 if run.stop.is_set() or self._run is not run:
                     return
                 latency = int((time.monotonic() - start) * 1000)
@@ -616,17 +610,21 @@ class BuiltinAIDriver:
                 else:
                     name = str(args.get("name") or args.get("action")).strip()
                     params = args.get("params", {})
-                    intent = str(args.get("intent") or "").strip()
-                    thought = str(args.get("thought") or explanation).strip()
-                    history.append({"role": "assistant", "content": json.dumps(
-                        {"name": name, "params": params, "intent": intent}, ensure_ascii=False
-                    )[:500]})
+                    decision = {"name": name, "params": params}
+                    if cfg["show_thoughts"]:
+                        # Never turn free-form provider text into public commentary.
+                        for field in ("intent", "thought"):
+                            value = args.get(field)
+                            if isinstance(value, str) and value.strip():
+                                commentary[field] = value.strip()
+                        if "intent" in commentary:
+                            decision["intent"] = commentary["intent"]
+                    history.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)[:500]})
 
             if run.stop.is_set() or self._hub.ai_paused:
                 continue
             if not failure:
-                ack = await client.act(name, params, seq=before_seq,
-                                       thought=thought or None, intent=intent or None, timeout=12)
+                ack = await client.act(name, params, seq=before_seq, timeout=12, **commentary)
                 if ack["ok"]:
                     # The SDK may have consumed a push before the ack. Never
                     # decide on the previous snapshot after an accepted action.
@@ -645,7 +643,7 @@ class BuiltinAIDriver:
             summary = f"模式 {before_mode} → {after_mode}" if after_mode != before_mode else f"已执行 {name}"
             self._report(
                 run, agent=agent, before_seq=before_seq, seq=client.last_seq, latency_ms=latency,
-                action=name, params=params, intent=intent, thought=thought,
+                action=name, params=params,
                 outcome={"status": "fail" if failure else "ok", "summary": failure or summary},
             )
             if failure:

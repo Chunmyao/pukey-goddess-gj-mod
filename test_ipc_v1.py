@@ -126,6 +126,155 @@ class IPCRegressionTests(unittest.TestCase):
 
         asyncio.run(exercise())
 
+    async def _pending_wire_pick(self, player):
+        frame = await player.recv_frame()
+        payload = json.dumps({"type": "action", "id": "pick", "seq": frame["seq"],
+                              "name": "pick_cup", "params": {"cup": "mid"}})
+        await player._ws.send(payload)
+        # Only this test coroutine can simulate Lua. A blocked network loop
+        # would miss the command altogether when the IPC timeout cleans it up.
+        deadline = time.monotonic() + 2
+        while not self.ipc.cmd_path.exists():
+            if time.monotonic() >= deadline:
+                self.fail("The event loop did not resume while waiting for Lua")
+            await asyncio.sleep(0.005)
+        return payload, json.loads(self.ipc.cmd_path.read_bytes())
+
+    def test_slow_lua_keeps_health_and_ping_live_and_preserves_action_order(self):
+        from gamejack import GameJackClient
+        from pukey_gj_server import MockStateBackend, make_server
+        from schema_checks import install_wire_checks
+
+        install_wire_checks()
+        game = MockStateBackend()
+        self.publish(self.ipc.state_path, game.read_state())
+
+        async def exercise():
+            server = make_server(mock=False, port=0, ipc_dir=self.ipc.ipc_dir)
+            await server.start()
+            try:
+                uri = f"ws://127.0.0.1:{server.bound_port}"
+                async with GameJackClient(uri) as player, GameJackClient(uri) as observer:
+                    await player.connect()
+                    await observer.connect(role="spectator")
+                    await observer.recv_frame()
+                    payload, cmd = await self._pending_wire_pick(player)
+                    await player._ws.send(payload)  # same id while the first action is pending
+                    config = asyncio.create_task(server.configure("silent", True))
+                    pong = await observer._ws.ping()
+                    await asyncio.wait_for(pong, 1.5)
+                    status, _, body = await asyncio.wait_for(observer.http_get("/health"), 1.5)
+                    self.assertEqual(status, 200)
+                    self.assertTrue(json.loads(body)["ok"])
+                    self.assertFalse(config.done(), "Room changes must wait for Lua")
+                    self.assertEqual(json.loads(self.ipc.cmd_path.read_bytes()), cmd)
+
+                    self.assertTrue(game.send_command("pick_cup", {"cup": "mid"})[0])
+                    self.publish(self.ipc.state_path, game.read_state())
+                    self.publish(self.ipc.ack_path, {"cmd_id": cmd["cmd_id"], "ok": True,
+                                                     "state_seq": game.seq})
+                    ack, frame, duplicate = [await player.recv() for _ in range(3)]
+                    self.assertEqual(ack, {"type": "ack", "id": "pick", "ok": True, "seq": frame["seq"]})
+                    self.assertEqual(duplicate, dict(ack, duplicate=True))
+                    self.assertEqual((await config)["error_recovery"], "silent")
+                    status, _, body = await player.http_get("/query/state")
+                    self.assertEqual(status, 200)
+                    for snapshot in (frame, await observer.recv_frame(), json.loads(body)):
+                        self.assertEqual(snapshot["seq"], ack["seq"])
+                        self.assertEqual(snapshot["state"]["player"]["alcohol"], 9)
+                    self.assertFalse(self.ipc.cmd_path.exists())
+            finally:
+                await server.stop()
+
+        asyncio.run(exercise())
+
+    def test_lua_push_during_ack_cannot_overtake_settlement(self):
+        from gamejack import GameJackClient
+        from pukey_gj_server import MockStateBackend, make_server
+        from schema_checks import install_wire_checks
+
+        install_wire_checks()
+        game = MockStateBackend()
+        self.publish(self.ipc.state_path, game.read_state())
+
+        async def exercise():
+            server = make_server(port=0, ipc_dir=self.ipc.ipc_dir)
+            send = server._send_json
+
+            async def delay_ack(ws, message):
+                if message["type"] == "ack" and message["ok"]:
+                    # A second engine update arrives after the SDK takes its
+                    # snapshot, before the action's ack makes it over the wire.
+                    newer = game.read_state()
+                    newer["state_seq"] += 1
+                    newer["player"]["alcohol"] += 1
+                    self.publish(self.ipc.state_path, newer)
+                    await asyncio.sleep(0.32)  # two IPC watcher intervals
+                return await send(ws, message)
+
+            server._send_json = delay_ack
+            await server.start()
+            try:
+                uri = f"ws://127.0.0.1:{server.bound_port}"
+                async with GameJackClient(uri) as player, GameJackClient(uri) as observer:
+                    await player.connect()
+                    await observer.connect(role="spectator")
+                    await observer.recv_frame()
+                    _, cmd = await self._pending_wire_pick(player)
+                    self.assertTrue(game.send_command("pick_cup", {"cup": "mid"})[0])
+                    self.publish(self.ipc.state_path, game.read_state())
+                    self.publish(self.ipc.ack_path, {"cmd_id": cmd["cmd_id"], "ok": True,
+                                                     "state_seq": game.seq})
+                    ack = await player.recv()
+                    self.assertEqual(ack["type"], "ack")
+                    for client in (player, observer):
+                        frames = [await client.recv_frame() for _ in range(2)]
+                        self.assertEqual([f["seq"] for f in frames], [ack["seq"], ack["seq"] + 1])
+                        self.assertEqual([f["state"]["player"]["alcohol"] for f in frames], [9, 10])
+            finally:
+                await server.stop()
+
+        asyncio.run(exercise())
+
+    def test_live_shutdown_drains_pending_command_and_bind_failure_releases_worker(self):
+        from gamejack import GameJackClient
+        from pukey_gj_server import MockStateBackend, make_server
+        from schema_checks import install_wire_checks
+
+        install_wire_checks()
+        self.publish(self.ipc.state_path, MockStateBackend().read_state())
+
+        async def exercise():
+            server = make_server(port=0, ipc_dir=self.ipc.ipc_dir, spectator_token="observer")
+            await server.start()
+            worker = server._room_thread
+            flag = self.ipc.ipc_dir / "enable_omniscient"
+            try:
+                collision = make_server(port=server.bound_port, ipc_dir=self.ipc.ipc_dir)
+                try:
+                    with self.assertRaises(OSError):
+                        await collision.start()
+                    self.assertIsNone(collision._room_thread)
+                    self.assertTrue(flag.exists())
+                finally:
+                    await collision.stop()
+                async with GameJackClient(f"ws://127.0.0.1:{server.bound_port}") as player:
+                    await player.connect()
+                    _, cmd = await self._pending_wire_pick(player)
+                    stopping = asyncio.create_task(server.stop())
+                    await asyncio.wait_for(player._ws.wait_closed(), 1.5)
+                    self.assertFalse(stopping.done(), "Must drain the Lua transaction before stopping")
+                    self.publish(self.ipc.ack_path, {"cmd_id": cmd["cmd_id"], "ok": False,
+                                                     "error": "illegal_action"})
+                    await asyncio.wait_for(stopping, 2)
+            finally:
+                await server.stop()
+            self.assertFalse(worker.is_alive())
+            self.assertFalse(flag.exists())
+            self.assertFalse(self.ipc.cmd_path.exists())
+
+        asyncio.run(exercise())
+
     def test_03_bartender_accepts_exact_seq_and_ignores_other_ack(self):
         job, cmd = self.pending("bartender_pick_cup", "right")
         self.assertEqual(cmd["action"], "bartender_select_glass")

@@ -255,6 +255,56 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             data = await c.recv_frame()
             self.assertEqual((data["thoughts"][p.seat], data["intents"][p.seat]), ("test note","pick left"))
 
+    async def test_public_thoughts_opt_in_only_changes_spectator_notes(self):
+        await self.room(expose_thoughts="public")
+        player = await self.join()
+        await player.recv_frame()
+        public, _ = await self.observe()
+        self.assertTrue((await player.act("pick_cup", {"cup": "left"},
+                                         thought="visible note", intent="left"))["ok"])
+        for client in (player, public):
+            frame = await client.recv_frame()
+            self.assertNotIn("revealed", frame["state"])
+            self.assertNotIn("true_drink", json.dumps(frame))
+            if client is player:
+                self.assertNotIn("thoughts", frame)
+                self.assertNotIn("intents", frame)
+            else:
+                self.assertEqual(frame["thoughts"], {player.seat: "visible note"})
+                self.assertEqual(frame["intents"], {player.seat: "left"})
+                self.assertFalse(frame.get("self", {}).get("private"))
+                self.assertTrue(all(g["drink"] is None for g in frame["state"]["glasses"][1:]))
+                with self.assertRaises(AssertionError):
+                    validate(frame)  # Explicit opt-in is required for public notes.
+                with self.assertRaises(AssertionError):
+                    validate({**frame, "state": {"thoughts": {"player_1": "leak"}}}, public_notes=True)
+
+    def test_restricted_notes_require_a_possible_reader(self):
+        with self.assertRaisesRegex(ValueError, "spectator token"):
+            make_server(mock=True, expose_thoughts="restricted", spectator_token="")
+        isolated = make_server(mock=True, expose_thoughts="restricted", strict_isolation=True)
+        self.assertEqual(isolated.expose_thoughts, "off")
+
+    async def test_strict_isolation_overrides_public_and_hub_token(self):
+        with patch.dict(os.environ, GJ_SPECTATOR_TOKEN="watch"):
+            server = make_server(mock=True, port=0, strict_isolation=True, expose_thoughts="public")
+        await server.start()
+        self.addAsyncCleanup(server.stop)
+        self.uri = f"ws://127.0.0.1:{server.bound_port}"
+        self.assertEqual(server.expose_thoughts, "off")
+        with self.assertRaises(PermissionError):
+            await server.set_thought_policy("public")
+        player = await self.join()
+        await player.recv_frame()
+        await self.refused("spectator_view_denied", role="spectator", view="omniscient", token="watch")
+        public, _ = await self.observe()
+        self.assertTrue((await player.act("pick_cup", {"cup": "left"},
+                                         thought="never public", intent="left"))["ok"])
+        for client in (player, public):
+            frame = await client.recv_frame()
+            self.assertNotIn("thoughts", frame)
+            self.assertNotIn("intents", frame)
+
     async def test_02_single_black_box(self):
         await self.room()
         result = await run_v10_conformance(self.uri, players=1)

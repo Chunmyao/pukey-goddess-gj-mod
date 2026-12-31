@@ -45,13 +45,13 @@ class Menu(GameAdapter):
 
 
 class DriverV1(unittest.IsolatedAsyncioTestCase):
-    async def setUpRoom(self, *, recovery="legal_list", scenario="duel"):
+    async def setUpRoom(self, *, recovery="legal_list", scenario="duel", strict_isolation=False):
         self.server = (create_server(Menu, port=0) if scenario == "menu" else
                        make_server(mock=True, port=0, scenario=scenario, error_recovery=recovery))
         await self.server.start()
         self.addAsyncCleanup(self.server.stop)
         self.hub = Hub()
-        self.driver = ai.BuiltinAIDriver(self.hub)
+        self.driver = ai.BuiltinAIDriver(self.hub, strict_isolation=strict_isolation)
         self.addAsyncCleanup(asyncio.to_thread, self.driver.stop)
         self.cfg = dict(base_url="http://127.0.0.1", provider="custom", model="test",
                         ws_uri=f"ws://127.0.0.1:{self.server.bound_port}", step_delay=0.05)
@@ -69,10 +69,98 @@ class DriverV1(unittest.IsolatedAsyncioTestCase):
         return await asyncio.to_thread(self.driver.start, {**self.cfg, **overrides})
 
     def provider(self, responder):
-        def request(_base, _key, model, _system, history):
+        def request(_base, _key, model, _system, history, _show_thoughts):
             self.calls.append(history[-1]["content"])
             return responder(model)
         return patch.object(ai, "_call_openai_compat", request)
+
+    async def test_commentary_follows_join_on_every_restart_for_both_providers(self):
+        await self.setUpRoom()
+        requests = []
+        actions = []
+        sdk_act = GameJackClient.act
+
+        async def capture(client, *args, **kwargs):
+            ack = await sdk_act(client, *args, **kwargs)
+            actions.append((ack["ok"], kwargs))
+            return ack
+
+        def respond(_url, _headers, body, timeout):
+            # A provider can return undeclared fields and unrelated free text.
+            requests.append(json.loads(json.dumps(body)))
+            frame = json.loads(body["messages"][-1]["content"])
+            cup = frame["actions"][0]["params"]["cup"]["values"][0]
+            args = {"name": "pick_cup", "params": {"cup": cup},
+                    "intent": "test-intent", "thought": "test-thought"}
+            if body["model"] == "intent-only":
+                del args["thought"]
+            if "system" in body:
+                return {"content": [{"type": "text", "text": "private-text"},
+                                    {"type": "tool_use", "name": "gamejack_act", "input": args}]}
+            return {"choices": [{"message": {"content": "private-text", "tool_calls": [
+                {"function": {"name": "gamejack_act", "arguments": json.dumps(args)}}
+            ]}}]}
+
+        with patch.object(ai, "_http_post_json", respond), patch.object(GameJackClient, "act", capture):
+            for api_type, mode, persona, model in (
+                ("openai", "off", "commentator", "test"),
+                ("anthropic", "restricted", "cautious", "test"),
+                ("anthropic", "off", "cautious", "test"),
+                ("openai", "public", "commentator", "test"),
+                ("openai", "public", "default", "intent-only"),
+            ):
+                with self.subTest(api_type=api_type, mode=mode, model=model):
+                    if mode == "public" and self.server.expose_thoughts != mode:
+                        # Recycle the three-cup room; the next join needs a new token.
+                        await self.server.reset_room()
+                    self.server.expose_thoughts = mode
+                    await self.start(api_type=api_type, persona=persona, model=model, step_delay=3)
+                    await self.wait_for(lambda: len(actions) > 0)
+                    await asyncio.to_thread(self.driver.stop)
+                    body = requests.pop()
+                    ok, call = actions.pop()
+                    self.assertTrue(ok)
+                    if api_type == "openai":
+                        prompt = body["messages"][0]["content"]
+                        schema = body["tools"][0]["function"]["parameters"]
+                    else:
+                        prompt = body["system"]
+                        schema = body["tools"][0]["input_schema"]
+                    self.assertTrue({"name", "params"} <= schema["properties"].keys())
+                    for field in ("thought", "intent"):
+                        self.assertEqual(field in prompt, mode != "off")
+                        self.assertEqual(field in schema["properties"], mode != "off")
+                        if mode == "off" or (field == "thought" and model == "intent-only"):
+                            self.assertNotIn(field, call)
+                        else:
+                            self.assertEqual(call[field], "test-" + field)
+                    self.assertNotIn("private-text", json.dumps(call))
+                    self.assertNotIn("test-thought", json.dumps(list(self.hub.thought_history)))
+
+    async def test_strict_isolation_overrides_external_server_and_ignores_model_extras(self):
+        await self.setUpRoom(strict_isolation=True)
+        self.server.expose_thoughts = "public"
+        requests = []
+
+        def respond(_url, _headers, body, timeout):
+            requests.append(json.loads(json.dumps(body)))
+            args = {"name": "pick_cup", "params": {"cup": "left" if len(requests) == 1 else "mid"},
+                    "thought": "private-thought", "intent": "private-intent"}
+            return {"choices": [{"message": {"content": "private-text", "tool_calls": [
+                {"function": {"name": "gamejack_act", "arguments": json.dumps(args)}}
+            ]}}]}
+
+        with patch.object(ai, "_http_post_json", respond):
+            await self.start(system_prompt="自定义策略", strict_isolation=False, step_delay=.3)
+            await self.wait_for(lambda: self.server.game.backend.player_alc == 10)
+            await asyncio.to_thread(self.driver.stop)
+        self.assertEqual(len(requests), 2)
+        self.assertFalse(self.server._last_thoughts)
+        self.assertFalse(self.server._last_intents)
+        self.assertIn("自定义策略", requests[0]["messages"][0]["content"])
+        self.assertNotIn("thought", json.dumps(requests))
+        self.assertNotIn("intent", json.dumps(requests))
+        self.assertNotIn("private-text", json.dumps(requests))
 
     async def menu_change(self, change):
         await self.setUpRoom(scenario="menu")

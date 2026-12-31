@@ -118,19 +118,24 @@ def _check_player_or_public(value):
             _check_player_or_public(item)
 
 
-def validate(message, kind=None):
+def validate(message, kind=None, *, public_notes=False):
     payload = json.loads(json.dumps(message, allow_nan=False))
     actual = payload.get("type")
     if (kind and actual != kind) or not _matches(payload, SCHEMA):
         raise AssertionError(f"Schema mismatch: {actual!r} (expected {kind or 'v1.0 message'})")
     if actual == "frame":
         validate_v10_frame(payload)
-        if payload.get("role") != "spectator" or payload.get("view", "public") == "public":
+        if payload.get("role") != "spectator":
             _check_player_or_public(payload)
+        elif payload.get("view", "public") == "public":
+            # Only the two SDK-defined top-level maps may be made public.
+            # Validate the original, unmodified frame against the schema above.
+            allowed = {"thoughts", "intents"} if public_notes else set()
+            _check_player_or_public({k: v for k, v in payload.items() if k not in allowed})
     elif actual == "replay":
         for entry in payload["history"]:
             if entry.get("type") == "frame":
-                validate(entry, "frame")
+                validate(entry, "frame", public_notes=public_notes)
     counts[actual] += 1
     return message
 
@@ -143,7 +148,7 @@ def install_wire_checks():
 
     async def checked(server, ws, payload):
         try:
-            validate(payload)
+            validate(payload, public_notes=server.expose_thoughts == "public")
         except Exception as exc:
             # SDK fanout gathers exceptions. Fail the suite even for discarded sends.
             failures.append(str(exc))

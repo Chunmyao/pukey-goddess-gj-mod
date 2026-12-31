@@ -7,7 +7,7 @@ param(
     [ValidateSet("duel", "search")][string]$Scenario,
     [switch]$StrictIsolation,
     [switch]$AllowOmniscient,
-    [ValidateSet("off", "restricted")][string]$ExposeThoughts = "off",
+    [ValidateSet("off", "restricted", "public")][string]$ExposeThoughts = "off",
     [string]$RecordJsonl = "",
     [switch]$NoBrowser
 )

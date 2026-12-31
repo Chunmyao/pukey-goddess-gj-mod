@@ -16,6 +16,7 @@ import json
 import os
 import queue
 import secrets
+import socket
 import sys
 import threading
 import time
@@ -26,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from gamejack.client import GameJackClient
+from gamejack.protocol import ALLOWED_THOUGHT_EXPOSURE
 
 import builtin_ai_driver
 import mod_manager
@@ -287,7 +289,7 @@ HTML_PAGE = r"""<!doctype html>
   }
   .feed { flex: 1; overflow: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; min-height: 0; }
   .feed:empty::before {
-    content: "等待 AI 思考与操作流…";
+    content: "等待 AI 操作…";
     display: block; text-align: center; color: #4f5f7a; font-size: 12px;
     padding: 36px 12px; font-family: var(--mono);
   }
@@ -570,7 +572,7 @@ HTML_PAGE = r"""<!doctype html>
 
   <section class="card">
     <div class="card-hd">
-      <span>AI 思考流 &amp; 人类指挥</span>
+      <span>AI 操作与指挥 · <span id="thoughtBadge">等待连接</span></span>
       <span class="sub" id="dirMeta">持久指令 0 条</span>
     </div>
     <div class="ctrl-box">
@@ -665,6 +667,17 @@ HTML_PAGE = r"""<!doctype html>
             <button class="btn" id="btnToggleApiKey" onclick="toggleAiApiKey()">显示</button>
           </div>
         </div>
+        <div class="modal-field">
+          <label for="srvThoughts">AI 思考与意图（入座前设置）</label>
+          <div class="modal-row">
+            <select id="srvThoughts" disabled onchange="saveThoughtPolicy()">
+              <option value="off">关闭（默认）</option>
+              <option value="restricted" id="restrictedThoughts">仅授权观众</option>
+              <option value="public">所有观众可见（含未认证观众）</option>
+            </select>
+          </div>
+          <small id="thoughtHint" role="status">正在读取展示设置…</small>
+        </div>
         <details id="aiAdvDetails" style="border:1px solid var(--border);border-radius:8px;padding:8px 10px;background:rgba(15,23,42,.35)">
           <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--muted);user-select:none">高级设置（协议容错 / 高危保护 / AI 性格与观战节奏）</summary>
           <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px">
@@ -726,7 +739,7 @@ HTML_PAGE = r"""<!doctype html>
           </div>
         </details>
         <div class="modal-ft">
-          <span>直连游戏 WebSocket，右侧实时显示思考流/Token，支持网页暂停与人类指令。</span>
+          <span>右侧显示动作和用量。开启思考展示后，观众还可查看 AI 提供的简短说明。</span>
           <div style="display:flex;gap:6px;flex-shrink:0">
             <button class="btn danger" id="btnStopBuiltinAi" onclick="stopBuiltinAi()" style="display:none">停止 AI</button>
             <button class="btn primary" id="btnStartBuiltinAi" onclick="startBuiltinAi()">启动内置 AI</button>
@@ -1359,12 +1372,49 @@ function onAiPersonaChange() {
   }
 }
 
+let thoughtPolicy = null;
+function renderThoughtPolicy(data) {
+  thoughtPolicy = data.expose_thoughts ?? null;
+  const labels = {off:'思考关闭', restricted:'思考仅授权可见', public:'思考公开'};
+  const select = document.getElementById('srvThoughts');
+  select.value = thoughtPolicy || 'off';
+  select.disabled = !data.managed || data.strict_isolation;
+  document.getElementById('restrictedThoughts').disabled = !data.can_restrict;
+  document.getElementById('thoughtBadge').textContent = labels[thoughtPolicy] || '外接服务';
+  document.getElementById('thoughtHint').textContent = data.strict_isolation ? '严格隔离已锁定，禁止展示。'
+    : !data.managed ? '展示权限由外接游戏服务管理。'
+    : thoughtPolicy === 'public' ? '所有观众均可查看并录制。请勿在指令中填写敏感信息。'
+    : thoughtPolicy === 'restricted' ? '切换到已授权的玩家或上帝视角查看。'
+    : '关闭时内置 AI 不请求思考与意图。切换展示范围会清空当前时间轴。';
+}
+
+async function saveThoughtPolicy() {
+  const select = document.getElementById('srvThoughts');
+  const mode = select.value;
+  select.value = thoughtPolicy || 'off';
+  if (mode === 'public' && !window.confirm('所有观众都能查看并录制各席位的思考与意图，可能包含私有信息。确认公开？')) return;
+  select.disabled = true;
+  try {
+    const res = await webFetch('/server/thoughts', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({expose_thoughts: mode}),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || '切换失败');
+    renderThoughtPolicy(data);
+  } catch (err) {
+    await refreshServerOptions();
+    document.getElementById('thoughtHint').textContent = err.message;
+  }
+}
+
 async function refreshServerOptions() {
   try {
     const res = await webFetch('/server/options');
     if (!res.ok) return;
     const data = await res.json();
     if (data.ok === false) return;
+    renderThoughtPolicy(data);
     document.getElementById('srvErrRecovery').disabled = !data.managed;
     document.getElementById('srvDestructiveGuard').disabled = !data.managed;
     if (!data.managed) document.getElementById('srvOptHint').textContent = '外接服务请在服务端调整选项。';
@@ -1642,12 +1692,15 @@ function clearTimeline() {
 
 function onDashboardEvent(msg) {
   if (msg.type === 'hello') {
+    renderThoughtPolicy(msg);
     document.getElementById('mockNotice').hidden = !msg.mock;
     if (msg.scenario === 'search') {
       document.getElementById('mockText').textContent = '模拟酒吧仅用于地点调查与流程演示，不代表实机完整探索。';
       document.getElementById('resetRoom').textContent = '重置模拟酒吧';
     }
     clearTimeline();
+  } else if (msg.type === 'thought_policy') {
+    renderThoughtPolicy(msg);
   } else if (msg.type === 'status') {
     const b = document.getElementById('connBadge');
     b.textContent = msg.text || (msg.connected ? '已连接' : '断开');
@@ -1785,6 +1838,7 @@ class Hub:
         self.persistent_directives: list[dict[str, Any]] = []
         self.requested_view = self.spectator_view = "public"
         self.view_generation = 0
+        self.thought_options: dict[str, Any] = {}
         self.record_path: Path | None = None
 
     def set_record_path(self, path: str) -> None:
@@ -1803,6 +1857,8 @@ class Hub:
     def set_view(self, view: str) -> None:
         if view not in VIEW_NAMES:
             raise ValueError("无效的观战视角")
+        if self.thought_options.get("strict_isolation") and view != "public":
+            raise PermissionError("严格隔离仅允许公开观战")
         with self.lock:
             self.requested_view = view
             self.view_generation += 1
@@ -1886,10 +1942,14 @@ class Hub:
         if event.get("type") == "driver_status":
             event = {"type": "driver_status", "data": dashboard_status(event["data"])}
         elif event.get("type") == "thought":
-            # Only the SDK may release thoughts/intents, on authenticated
-            # spectator frames. Never bypass its policy via SSE or archives.
+            # Only SDK spectator frames may release notes. Never bypass
+            # visibility via driver telemetry, including in public mode.
             details = {k: v for k, v in event["data"].items() if k not in ("thought", "intent")}
             event = {"type": "driver_action", "data": details}
+        elif event.get("type") == "state" and self.thought_options.get("strict_isolation"):
+            # An external server may publish notes even in its public view.
+            frame = {k: v for k, v in event["frame"].items() if k not in ("thoughts", "intents")}
+            event = {**event, "frame": frame}
         raw = json.dumps(event, ensure_ascii=False)
         with self.lock:
             etype = event.get("type")
@@ -1945,7 +2005,7 @@ class Hub:
         q: queue.Queue[str | None] = queue.Queue(maxsize=200)
         with self.lock:
             q.put_nowait(json.dumps({"type": "hello", "boot_id": self.boot_id,
-                                     "mock": self.mock, "scenario": self.scenario}))
+                                     "mock": self.mock, "scenario": self.scenario, **self.thought_options}))
             q.put_nowait(json.dumps({"type": "driver_status", "data": dashboard_status(driver.status())}))
             q.put_nowait(json.dumps(self.latest_status, ensure_ascii=False))
             q.put_nowait(json.dumps({"type": "view_mode", "view": self.spectator_view}, ensure_ascii=False))
@@ -2002,23 +2062,40 @@ async def spectator_loop(uri: str, hub: Hub, token: str | None = None) -> None:
             await asyncio.sleep(1)
 
 
+_LOOPBACK_IPS = ("127.0.0.1", "::1")
+_LOCAL_HOSTS = (*_LOOPBACK_IPS, "localhost")
+
+
 class Dashboard(ThreadingHTTPServer):
     """HTTP requests run in worker threads, the SDK runs on the asyncio loop."""
 
     def __init__(
         self, address: tuple[str, int], uri: str, *, game_server: Any = None,
-        mock: bool = False, scenario: str = "duel",
+        mock: bool = False, scenario: str = "duel", strict_isolation: bool = False,
     ) -> None:
-        if address[0] not in {"127.0.0.1", "localhost"}:
+        host, port = address
+        if host == "localhost":
+            # Bind a checked literal so a second lookup cannot change the address.
+            addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            host = next((a[4][0] for a in addresses if a[4][0] in _LOOPBACK_IPS), "")
+        if host not in _LOOPBACK_IPS:
             raise ValueError("控制台仅可监听本机回环地址")
+        if host == "::1":
+            self.address_family = socket.AF_INET6
         self.uri = uri
         self.loop = asyncio.get_running_loop()
         self.game_server = game_server
         self.credential = secrets.token_urlsafe(32)
         self.hub = Hub(mock, scenario)
-        self.driver = builtin_ai_driver.BuiltinAIDriver(self.hub)
+        strict_isolation = strict_isolation or bool(game_server and game_server.strict_isolation)
+        self.hub.thought_options = {
+            "managed": game_server is not None, "strict_isolation": strict_isolation,
+            "can_restrict": bool(game_server and game_server.spectator_token),
+            "expose_thoughts": "off" if strict_isolation else getattr(game_server, "expose_thoughts", None),
+        }
+        self.driver = builtin_ai_driver.BuiltinAIDriver(self.hub, strict_isolation=strict_isolation)
         self.controls = threading.Lock()
-        super().__init__(address, Handler)
+        super().__init__((host, port), Handler)
 
     def run_on_game_loop(self, coroutine: Any) -> Any:
         future = asyncio.run_coroutine_threadsafe(coroutine, self.loop)
@@ -2036,6 +2113,22 @@ class Dashboard(ThreadingHTTPServer):
             self.hub.clear_timeline()
             result = self.run_on_game_loop(self.game_server.reset_room())
             return {**result, "status": dashboard_status(status)}
+
+    def set_thought_policy(self, mode: str) -> dict[str, Any]:
+        if self.game_server is None or self.hub.thought_options["strict_isolation"]:
+            raise PermissionError("外接服务或严格隔离模式下无法切换思考展示")
+        with self.controls:
+            if self.driver.status()["running"]:
+                raise ValueError("请先停止内置 AI，再切换思考展示")
+            changed = self.run_on_game_loop(self.game_server.set_thought_policy(mode))
+            with self.hub.lock:
+                if changed:
+                    self.hub.thought_options["expose_thoughts"] = mode
+                    # Discard queued frames from the old subscription as well as its replay.
+                    self.hub.set_view(self.hub.requested_view)
+                    self.hub.clear_timeline()
+                    self.hub.emit({"type": "thought_policy", **self.hub.thought_options})
+                return {"ok": True, **self.hub.thought_options}
 
     def mcp_config(self) -> dict[str, Any]:
         frozen = mod_manager.is_frozen()
@@ -2083,10 +2176,10 @@ class Handler(BaseHTTPRequestHandler):
         hosts = self.headers.get_all("Host", [])
         origins = self.headers.get_all("Origin", [])
         port = self.server.server_port
-        allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        allowed = {f"127.0.0.1:{port}", f"[::1]:{port}", f"localhost:{port}"}
         if port == 80:
-            allowed.update({"127.0.0.1", "localhost"})
-        if (self.client_address[0] != "127.0.0.1" or len(hosts) != 1
+            allowed.update({"127.0.0.1", "[::1]", "localhost"})
+        if (self.client_address[0] not in _LOOPBACK_IPS or len(hosts) != 1
                 or hosts[0].lower() not in allowed
                 or (origins and origins != ["http://" + hosts[0]])):
             self._error(403, "仅接受本机同源请求")
@@ -2153,11 +2246,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(mod_manager.mod_status())
         elif self.path == "/server/options":
             game = app.game_server
-            if game is None:
-                self._json({"ok": True, "managed": False})
-            else:
-                self._json({"ok": True, "managed": True, "error_recovery": game.error_recovery,
-                            "destructive_guard": game.game.destructive_guard})
+            options = {"ok": True, **hub.thought_options}
+            if game is not None:
+                options.update(error_recovery=game.error_recovery, destructive_guard=game.game.destructive_guard)
+            self._json(options)
         elif urllib.parse.urlsplit(self.path).path == "/directives":
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             try:
@@ -2222,6 +2314,8 @@ class Handler(BaseHTTPRequestHandler):
                 return {"ok": True, "status": dashboard_status(status)}
         if self.path == "/mock/reset":
             return app.reset_mock()
+        if self.path == "/server/thoughts":
+            return app.set_thought_policy(payload.get("expose_thoughts"))
         if self.path == "/server/options":
             game = app.game_server
             if game is None:
@@ -2246,7 +2340,7 @@ async def run_dashboard(args: argparse.Namespace) -> None:
 
     frozen = mod_manager.is_frozen()
     embedded = (args.with_server or args.mock or frozen) and not args.no_server
-    if args.host not in ("127.0.0.1", "localhost"):
+    if args.host not in _LOCAL_HOSTS:
         raise ValueError("控制台仅可监听本机回环地址")
     if args.mock and not embedded:
         raise ValueError("--mock 需使用内置 GameJack 服务")
@@ -2271,7 +2365,7 @@ async def run_dashboard(args: argparse.Namespace) -> None:
             host=args.ws_host, port=port, ipc_dir=Path(args.ipc_dir) if args.ipc_dir else None,
             mock=args.mock, players=args.players, scenario=args.scenario,
             spectator_token=token, error_recovery=args.error_recovery,
-            expose_thoughts="off" if args.strict_isolation else args.expose_thoughts,
+            expose_thoughts=args.expose_thoughts, strict_isolation=args.strict_isolation,
         )
         await game.start()
         port = game.bound_port
@@ -2282,15 +2376,17 @@ async def run_dashboard(args: argparse.Namespace) -> None:
     started = False
     try:
         dest = urllib.parse.urlsplit(uri)
-        if (dest.scheme not in ("ws", "wss") or dest.hostname not in ("127.0.0.1", "localhost", "::1")
+        if (dest.scheme not in ("ws", "wss") or dest.hostname not in _LOCAL_HOSTS
                 or dest.username is not None or dest.query or dest.fragment):
             raise ValueError("观战控制台只支持无 URL 凭据的本地 GameJack 服务")
-        app = Dashboard((args.host, args.port), uri, game_server=game, mock=args.mock, scenario=args.scenario)
+        app = Dashboard((args.host, args.port), uri, game_server=game, mock=args.mock,
+                        scenario=args.scenario, strict_isolation=args.strict_isolation)
         if args.record_jsonl:
             app.hub.set_record_path(args.record_jsonl)
         threading.Thread(target=app.serve_forever, daemon=True).start()
         started = True
-        url = f"http://{args.host}:{app.server_port}"
+        web_host = "[::1]" if args.host == "::1" else args.host
+        url = f"http://{web_host}:{app.server_port}"
         print(f"Pukey GameJack 1.0 dashboard: {url} (WS {uri})", flush=True)
         if (args.open_browser or frozen) and not args.no_browser:
             webbrowser.open(url)
@@ -2327,7 +2423,8 @@ def main() -> None:
     views = parser.add_mutually_exclusive_group()
     views.add_argument("--allow-omniscient", action="store_true", help="Generate an in-memory read-only credential")
     views.add_argument("--strict-isolation", action="store_true", help="Disable privileged spectator access")
-    parser.add_argument("--expose-thoughts", choices=["off", "restricted"], default="off")
+    parser.add_argument("--expose-thoughts", choices=sorted(ALLOWED_THOUGHT_EXPOSURE), default="off",
+                        help="Show action notes to spectators (public includes unauthenticated observers)")
     parser.add_argument("--open-browser", action="store_true")
     parser.add_argument("--no-browser", action="store_true")
     try:

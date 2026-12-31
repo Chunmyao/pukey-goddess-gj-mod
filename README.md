@@ -63,6 +63,20 @@ asyncio.run(demo())
 - 重启先关闭旧连接，用原席位凭证重连。旧 HTTP 请求可能仍在模型供应商处完成，其返回值不会出招或改写新批次统计。单次指令首次交给模型即消费，持久指令保留到清空或重置模拟房间。
 - 顶部「未接入」「运行中」「已暂停」「异常」反映内置驱动。外部 MCP 玩家单独运行，不受此暂停开关控制。默认从合法动作中移除标记为高危的菜单按钮。
 
+### 控制 AI 思考与意图的可见范围
+
+双击 `start.bat` 或 EXE 时，思考展示默认关闭。需要解说时，在「接入 AI」的「API Key 直玩」中找到「AI 思考与意图」，**入座前**选择「所有观众可见」并确认，再启动 AI。右栏会标明当前范围。关闭时仍显示动作和用量。
+
+| 启动参数 | 观众能看到什么 |
+| --- | --- |
+| `--expose-thoughts off`（默认） | 不展示说明。内置 AI 的工具参数只包含动作名与参数，提示词不再要求生成解说。 |
+| `--expose-thoughts restricted` | 授权的玩家视角仅接收该席位的说明，上帝视角接收全部席位的说明。需配置观战凭证。 |
+| `--expose-thoughts public` | **未经认证的公开观众也能查看并录制各席位的说明。** 模型可能提及手牌或指令，敏感对局请保持关闭。 |
+
+例如 `start.bat -Mock -ExposeThoughts public`、`PukeyGoddess-AI-Windows.exe --expose-thoughts public` 或 `python pukey_spectator_web.py --mock --expose-thoughts public`。命令行显式指定公开时直接生效。`--strict-isolation`（PowerShell 用 `-StrictIsolation`）优先级最高，禁用受限视角并锁定展示为关闭。
+
+内置 AI 每次入座读取 `joined.capabilities.thoughts`，仅提交模型在动作中明确提供的简短目标与判断依据。SDK 按策略在观战帧附加 `intents` 和 `thoughts`，玩家帧不含这些字段。内置服务切换范围前需停止 AI、断开其他玩家，切换时会清空内存时间轴和上一轮说明，已导出的文件不受影响。使用 `--uri` 时由外接游戏服务管理展示权限，控制台开启严格隔离只约束本地显示、记录和内置 AI，无法改变外部服务对其他观众的分发策略。
+
 ## 1.0 协议与权限
 
 目标为 [v1 RFC 草案](https://github.com/Chunmyao/gamejack-protocol/blob/03e612f00a6cafa3dca11b505ac4c33f6d848fd5/spec/RFC-1.0.zh-CN.md) 和[同版 Schema](https://github.com/Chunmyao/gamejack-protocol/blob/03e612f00a6cafa3dca11b505ac4c33f6d848fd5/spec/gamejack-1.0.schema.json)。`requirements.txt` 固定该提交的 Python SDK，运行时只有 SDK 和标准库，WebSocket 库由 SDK 管理。也可安装同级 v1 检出的版本 `python -m pip install ../gamejack-protocol/sdk/python`。参考实现见该提交的 `examples/game_2048.py`、`examples/ai_driver_2048.py` 与 `examples/mini_poker.py`。
@@ -80,10 +94,12 @@ asyncio.run(demo())
 
 Lua 先写完整临时文件并重命名为 `state.json`，再写入同一 `state_seq` 的 `ack.json`。Windows 的重命名不允许覆盖时，先保留完整的 `.previous`，再换入新文件。主路径在两次重命名之间可能短暂缺失，Python 会读取完整备用文件并复查序号。选杯还需观察到游戏状态变化。4 秒内未等到符合条件的快照会返回失败，不能据此认定游戏内操作没有发生，重试前先检查当前状态。
 
+实机模式下，独立线程串行执行 SDK 房间逻辑和文件桥轮询。等待 Lua 期间，网络线程仍响应 `/health` 和 WebSocket 心跳。后续动作、`sync`、状态查询和房间设置会等待本次结算完成。服务关闭时也会等待在途命令结束。离线测试用临时文件模拟慢回执，实际选杯动画耗时需在 Windows 游戏内测量。
+
 ### 本机与 Hub 配置
 
-- 默认只监听回环地址并检查 Host 和 Origin。游戏与网页端口分别设置。支持 `GJ_HOST`、`GJ_PORT`、`GJ_PLAYERS`、`GJ_MOCK=1`、`GJ_SCENARIO`、`GJ_IPC_DIR` 和 `GJ_ERROR_RECOVERY`。
-- 默认公开观战。Hub 注入独立的 `GJ_SPECTATOR_TOKEN` 后，可用 `join.token` 申请 `view="seat"`（另需 `seat`）或 `"omniscient"`，均只读。内嵌网页可用 `--allow-omniscient` 生成临时凭证。界面以服务确认的 `joined.view` 为准。仅 `--expose-thoughts restricted` 允许受限观众接收 `thoughts` 和 `intents`。`--strict-isolation` 禁用受限观战与思考公开。
+- 默认只监听 `127.0.0.1` 并检查 Host 和 Origin。控制台支持 `--host localhost` 和 `--host ::1`，后者对应 `http://[::1]:8780/`。游戏服务的监听地址和端口单独设置。支持 `GJ_HOST`、`GJ_PORT`、`GJ_PLAYERS`、`GJ_MOCK=1`、`GJ_SCENARIO`、`GJ_IPC_DIR` 和 `GJ_ERROR_RECOVERY`。
+- 默认公开观战。Hub 注入独立的 `GJ_SPECTATOR_TOKEN` 后，可用 `join.token` 申请 `view="seat"`（另需 `seat`）或 `"omniscient"`，均只读。内嵌网页可用 `--allow-omniscient` 生成临时凭证。界面以服务确认的 `joined.view` 为准。
 - 游戏服务的 `GET /health` 为无凭证探活。其余数据接口用 `Authorization: Bearer <token>`，拒绝 URL 令牌，默认无 CORS。`GET /query/state` 返回对应视角，`GET /query/hand` 仅玩家一可用，未知 `/assets/` 资源返回 404，模拟局结束后可访问 `GET /replay`。
 - 独立模拟服务只有同时设置 `--allow-debug`（或 `GJ_ALLOW_DEBUG=1`）和独立的 `GJ_DEBUG_TOKEN` 才启用 `POST /debug/state`，仅接受有界整数 `coins`、`player_alc` 和 `bartender_alc`。调试凭证不得与观战凭证相同。
 - 网页只在本机使用，首页提供该进程控制台的独立 Bearer 凭证。请勿端口转发。导出的回放和 `--record-jsonl` 文件可能包含指令、手牌与受限视角信息。切换视角会清空内存时间轴，已经写到磁盘的文件不会清除。
