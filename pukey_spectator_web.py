@@ -817,6 +817,7 @@ let isPaused = false;
 let currentView = 'public';
 let persistCount = 0;
 let lastIntent = '';
+let lastThoughtBySeat = {};
 let humanStream = null;
 let lastRenderedFrame = null;
 let liveLatestFrame = null;
@@ -2125,6 +2126,7 @@ function clearTimeline() {
   wireEntries = [];
   renderWireLog();
   lastIntent = '';
+  lastThoughtBySeat = {};
   renderFrame({seq:0, phase:'waiting', view:currentView, state:{}, actions:[]});
 }
 
@@ -2164,6 +2166,11 @@ function onDashboardEvent(msg) {
       {seq: msg.frame.seq, phase: msg.frame.phase, view: msg.frame.view, mode: msg.frame.state?.mode}
     );
     for (const seat of Object.keys({...msg.frame.thoughts, ...msg.frame.intents})) {
+      // Frames carry the last intent/thought on every heartbeat; only
+      // feed a new entry when it actually changes.
+      const key = (msg.frame.intents?.[seat] || '') + '\n' + (msg.frame.thoughts?.[seat] || '');
+      if (lastThoughtBySeat[seat] === key) continue;
+      lastThoughtBySeat[seat] = key;
       addFeed('thought', seat + ' · #' + msg.frame.seq, msg.frame.thoughts?.[seat] || '', msg.frame.intents?.[seat] || '');
     }
     if (replayMode && !replayImported) {
