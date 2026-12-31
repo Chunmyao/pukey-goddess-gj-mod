@@ -2354,7 +2354,9 @@ local function execute_command(cmd)
                     ok = true
                     log("dialogue_next race absorbed (already advanced); seen=" .. table.concat(seen_cmds, ","))
                 else
-                    err_msg = "No active dialogue command finished; seen=" .. table.concat(seen_cmds, ",")
+                    if not err_msg then
+                        err_msg = "No active dialogue command finished; seen=" .. table.concat(seen_cmds, ",")
+                    end
                     log("dialogue_next miss: " .. err_msg)
                 end
             end
