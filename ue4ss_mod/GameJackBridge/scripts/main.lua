@@ -261,8 +261,7 @@ local function read_nav_label(btn)
     for _, field_name in ipairs({ "NavText", "LabelText" }) do
         local txt_obj = safe_get(btn, field_name)
         if is_valid(txt_obj) then
-            local t, ok = safe_call(txt_obj, "GetText")
-            local s = ok and safe_text(t) or safe_text(safe_get(txt_obj, "Text"))
+            local s = safe_text(safe_get(txt_obj, "Text"))
             if s ~= "" then return s end
         end
     end
@@ -282,8 +281,7 @@ local function read_nav_label(btn)
             if found_txt ~= "" or not is_valid(child) then return end
             local cname = safe_class_short(child)
             if cname:find("TextBlock", 1, true) then
-                local tv, ok = safe_call(child, "GetText")
-                local s = ok and safe_text(tv) or safe_text(safe_get(child, "Text"))
+                local s = safe_text(safe_get(child, "Text"))
                 if s ~= "" then found_txt = s end
             end
         end)
@@ -496,8 +494,7 @@ local function collect_nav_buttons_from_widget(w, kind)
                 local lbl = ""
                 local tb = safe_get(cw, tb_field)
                 if is_valid(tb) then
-                    local tv, ok_t = safe_call(tb, "GetText")
-                    lbl = ok_t and safe_text(tv) or safe_text(safe_get(tb, "Text"))
+                    lbl = safe_text(safe_get(tb, "Text"))
                 end
                 if lbl == "" then
                     lbl = safe_text(safe_get(cw, text_field))
@@ -808,8 +805,7 @@ local function extract_widget_text(w)
         else
             local obj = safe_get(w, field)
             if is_valid(obj) then
-                local tv, ok = safe_call(obj, "GetText")
-                local s = ok and safe_text(tv) or safe_text(safe_get(obj, "Text"))
+                local s = safe_text(safe_get(obj, "Text"))
                 if s ~= "" then parts[#parts + 1] = s end
             end
         end
@@ -840,8 +836,7 @@ local function extract_widget_text(w)
                                 and not fn:find("WB_Choise_C", 1, true)
                                 and widget_is_visible(child)
                             then
-                                local tv, ok_t = safe_call(child, "GetText")
-                                local s = ok_t and safe_text(tv) or safe_text(safe_get(child, "Text"))
+                                local s = safe_text(safe_get(child, "Text"))
                                 if s ~= "" and #s >= 4 and not seen_txt[s] then
                                     seen_txt[s] = true
                                     parts[#parts + 1] = s
@@ -909,8 +904,7 @@ local function extract_hand_choice_prompt(dlg_sub, search_sub, dialogue_text, di
                         for _, f in ipairs(spec[2]) do
                             local tb = safe_get(dw, f)
                             if is_valid(tb) and widget_is_visible(tb) then
-                                local tv, ok_t = safe_call(tb, "GetText")
-                                push_txt(ok_t and safe_text(tv) or safe_text(safe_get(tb, "Text")))
+                                push_txt(safe_text(safe_get(tb, "Text")))
                             end
                         end
                     end
@@ -930,13 +924,8 @@ local function extract_hand_choice_prompt(dlg_sub, search_sub, dialogue_text, di
         end
     end
 
-    -- 4. Approach message fallback on UBCS_DialogueSubsystem.
-    if #parts == 0 and is_valid(dlg_sub) then
-        local am, ok_am = safe_call(dlg_sub, "GetApproachMessage")
-        if ok_am then push_txt(safe_text(am)) end
-    end
-
-    -- 5. Context fallback from the focused/interacting search object (never exposes hidden fields).
+    -- 4. Context fallback from the focused/interacting search object (never exposes hidden fields).
+    --    (Avoids calling FText-returning UFunction GetApproachMessage, which crashes UE4SS FText::ToFString.)
     if #parts == 0 then
         local cur = find_interacting_object(search_sub)
         if is_valid(cur) then
@@ -1128,7 +1117,7 @@ local function build_snapshot()
     -- Story dialogue in search mode: publish a minimal snapshot and skip
     -- every heavy scan (top UI, widgets, spots, hand, chobi instances).
     -- Full scans during ChoiceDialogue confirm crash the game.
-    if dialogue_visible and dialogue_text ~= "" and not main_active and not (search_active and not search_in_event) then
+    if dialogue_visible and dialogue_text ~= "" and not main_active and (dialogue_waiting or not (search_active and not search_in_event)) then
         -- Still surface hand_choice (不喝/喝下) so agents can pick; other
         -- top-UI kinds stay hidden in minimal mode.
         local top_w_m, top_kind_m, nav_btns_m = detect_top_ui()
@@ -1260,18 +1249,8 @@ local function build_snapshot()
         if top_kind == "hand_choice" then
             local cur_obj = find_interacting_object(search_sub)
             local pdata = is_valid(cur_obj) and safe_get(cur_obj, "InteractPointData") or nil
-            local rej_txt = ""
-            local acc_txt = ""
-            if is_valid(cur_obj) then
-                local r_val, ok_r = safe_call(cur_obj, "GetChoiceRejectText", "")
-                if ok_r then rej_txt = safe_text(r_val) end
-                local a_val, ok_a = safe_call(cur_obj, "GetChoiceAcceptText", "")
-                if ok_a then acc_txt = safe_text(a_val) end
-            end
-            if pdata ~= nil then
-                if rej_txt == "" then rej_txt = safe_text(safe_get(pdata, "ChoiceRejectText")) end
-                if acc_txt == "" then acc_txt = safe_text(safe_get(pdata, "ChoiceAcceptText")) end
-            end
+            local rej_txt = pdata ~= nil and safe_text(safe_get(pdata, "ChoiceRejectText")) or ""
+            local acc_txt = pdata ~= nil and safe_text(safe_get(pdata, "ChoiceAcceptText")) or ""
             for _, btn in ipairs(ui_buttons_out) do
                 if btn.label == "左侧选项" and rej_txt ~= "" then
                     btn.label = rej_txt
@@ -1433,16 +1412,6 @@ local function build_snapshot()
                 local sd = nil
                 pcall(function() sd = sv:get() end)
                 if not sd then return end
-                if best_desc == "" and is_valid(skill_lib) then
-                    local d_lib, ok_dl = safe_call(skill_lib, "GetSkillDescriptionMain", sd, rank)
-                    if ok_dl then
-                        local t = safe_text(d_lib)
-                        if t ~= "" then
-                            best_desc = t
-                            best_rank = rank
-                        end
-                    end
-                end
                 local rdm = safe_get(sd, "RankDataMap")
                 if rdm then
                     rdm:ForEach(function(rk, rv)
@@ -1623,8 +1592,7 @@ local function build_snapshot()
             local pid = (type(pid_raw) == "number") and math.floor(pid_raw) or 0
             if pid <= 0 then return end
 
-            local action_txt_val, ok_at = safe_call(obj, "GetInteractActionText")
-            local label = ok_at and safe_text(action_txt_val) or safe_text(safe_get(obj, "InteractActionText"))
+            local label = safe_text(safe_get(obj, "InteractActionText"))
             if label == "" then
                 label = safe_text(safe_get(obj, "FocusingText"))
             end
@@ -2893,8 +2861,7 @@ local function execute_command(cmd)
         -- Re-interacting a consumed/inactive reward object crashes the game
         -- (e.g. ToiletMirror after taking soul, FamWallet in win search).
         if safe_class_short(target):find("Reward", 1, true) then
-            local at_val, ok_at = safe_call(target, "GetInteractActionText")
-            local lbl = ok_at and safe_text(at_val) or ""
+            local lbl = safe_text(safe_get(target, "InteractActionText"))
             if lbl ~= "返回吧台" then
                 local hw_res, ok_hw = safe_call(target, "HasAnyWardData")
                 if ok_hw then

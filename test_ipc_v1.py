@@ -434,7 +434,17 @@ class LuaContractTests(unittest.TestCase):
         self.assertIn("FocusingText", prompt_code)
         self.assertNotIn("SoulID", prompt_code)
         self.assertNotIn("RewardEffects", prompt_code)
-        self.assertIn('safe_call(cur_obj, "GetChoiceAcceptText"', source)
+        self.assertIn('safe_get(pdata, "ChoiceAcceptText")', source)
+        self.assertIn('safe_get(pdata, "ChoiceRejectText")', source)
+        for bad_ftext_fn in (
+            "GetChoiceAcceptText",
+            "GetChoiceRejectText",
+            "GetInteractActionText",
+            "GetApproachMessage",
+            "GetSkillDescriptionMain",
+            "GetText",
+        ):
+            self.assertNotIn(f'"{bad_ftext_fn}"', source)
         self.assertIn('safe_call(prog_sub, "GetCoin")', source)
         self.assertIn("BCS_ChobiCommand_VoiceSyncDialogue", source)
         self.assertIn('safe_get(cur_cmd, "Auto") ~= true', source)
