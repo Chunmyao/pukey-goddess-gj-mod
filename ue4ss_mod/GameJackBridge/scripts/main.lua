@@ -1168,6 +1168,41 @@ local function build_snapshot()
             coins_m = (ok_cv and type(cv) == "number") and math.floor(cv)
                 or math.floor(safe_get(prog_sub, "CurrentCoins") or 0)
         end
+        -- Bar-drink cup selection: WaitSelectGlass runs under dialogue; surface pick_cup.
+        local wait_glass_m = false
+        pcall(function()
+            local script_sub_m = find_subsystem("CBS_ScriptSubsystem")
+            if is_valid(script_sub_m) then
+                foreach_tarray(safe_get(script_sub_m, "RunningInstances"), function(_, inst)
+                    if wait_glass_m or not is_valid(inst) then return end
+                    local cur_cmd, ok_c = safe_call(inst, "GetCurrentCommand")
+                    if not ok_c or not is_valid(cur_cmd) then cur_cmd = safe_get(inst, "CurrentCommand") end
+                    if is_valid(cur_cmd) and safe_class_short(cur_cmd) == "BCS_ChobiCommand_WaitSelectGlass" then
+                        wait_glass_m = true
+                    end
+                end)
+            end
+        end)
+        local glasses_m = json.array()
+        if wait_glass_m then
+            mode_m = "select_glass"
+            local handler_m = is_valid(main_sub) and safe_get(main_sub, "GlassPlacementHandler") or nil
+            local slot_defs_m = { { "left", "GetGlassLeft" }, { "center", "GetGlassCenter" }, { "right", "GetGlassRight" } }
+            for idx_m, sd_m in ipairs(slot_defs_m) do
+                local g_m, ok_g_m = safe_call(handler_m, sd_m[2])
+                glasses_m[idx_m] = json.object({
+                    slot = sd_m[1],
+                    present = (ok_g_m and is_valid(g_m)) or false,
+                    selected_by = "none",
+                    opened_to_player = false,
+                    known_to_bartender = false,
+                    multiplier = 1.0,
+                    visible_drink = json.null,
+                    bartender_drink = json.null,
+                    omniscient_drink = json.null,
+                })
+            end
+        end
         local help_topics_m, help_targets_m = collect_help_topics(top_w_m, top_kind_m, true)
         bridge.active_help_targets = help_targets_m
         local help_topics_m_out = json.array()
@@ -1191,6 +1226,7 @@ local function build_snapshot()
                 in_event = search_in_event,
                 spots = json.array(),
             }),
+            glasses = glasses_m,
             ui = ui_m,
             help_topics = help_topics_m_out,
             can_open_game_menu = false,
