@@ -2334,14 +2334,9 @@ local function execute_command(cmd)
                     if ccls == "BCS_ChobiCommand_WaitNext"
                         or (ccls:find("Dialogue", 1, true)
                             and ccls ~= "BCS_ChobiCommand_VoiceSyncDialogue"
+                            and not ccls:find("Choice", 1, true)
                             and not ccls:find("Accept", 1, true)
-                            and safe_get(cur_cmd, "Auto") ~= true
-                            -- ChoiceDialogue first shows its prompt line with a
-                            -- next indicator; choices appear after advancing.
-                            -- Only finish it while no choice widget is up, so
-                            -- a real choice is never skipped by dialogue_next.
-                            and not (ccls:find("Choice", 1, true)
-                                and bridge.active_ui_kind == "hand_choice"))
+                            and safe_get(cur_cmd, "Auto") ~= true)
                     then
                         -- A plain Dialogue command can also carry voice.
                         -- Never cut it: report busy so the caller waits,
@@ -2362,6 +2357,24 @@ local function execute_command(cmd)
                     end
                 else
                     seen_cmds[#seen_cmds + 1] = "<nil>"
+                end
+            end
+
+            if not ok and is_valid(dlg_sub) then
+                -- ChoiceDialogue prompt lines advance through the dialogue
+                -- subsystem, not FinishExecute (that crashes the game).
+                local req, ok_req = safe_call(dlg_sub, "GetDialogueRequestId")
+                local rid = (ok_req and type(req) == "number") and math.floor(req) or nil
+                for _, method in ipairs({
+                    "RequestNextDialogue", "NextDialogue", "AdvanceDialogue",
+                    "RequestAdvanceDialogue", "OnDialogueNext", "HandleNextDialogue",
+                }) do
+                    local _, ok_m = safe_call(dlg_sub, method, rid)
+                    if ok_m then
+                        ok = true
+                        log("dialogue_next via dlg_sub." .. method)
+                        break
+                    end
                 end
             end
 
