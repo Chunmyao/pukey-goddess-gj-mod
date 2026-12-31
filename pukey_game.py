@@ -500,6 +500,37 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
     # Human player seat actions (`player_1`).
     ui = raw.get("ui") if isinstance(raw.get("ui"), dict) else None
     buttons = ui.get("buttons") if (ui and isinstance(ui.get("buttons"), list)) else []
+    help_topic_labels = {
+        "drink_deck": "酒单",
+        "fam_trick": "梵诡",
+        "round": "回合",
+        "coin": "金币",
+        "drunk_trick": "酒诡",
+        "active_fam_trick": "生效中的梵诡",
+        "bar_drink": "陪我喝一杯",
+        "level": "等级",
+        "soul_trick": "灵魂酒诡",
+    }
+
+    def _with_help(acts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if mode in ("help_dialog", "tutorial_dialog", "duel_waiting", "idle"):
+            return acts
+        raw_topics = raw.get("help_topics")
+        if not isinstance(raw_topics, list):
+            return acts
+        topics = [str(t) for t in raw_topics if isinstance(t, str) and t]
+        if not topics:
+            return acts
+        desc_topics = ", ".join(f"{t}={help_topic_labels.get(t, t)}" for t in topics)
+        acts.append(
+            {
+                "name": "open_help",
+                "label": "查看规则帮助(?)",
+                "description": f"打开当前界面可用的规则帮助弹窗（可选：{desc_topics}）",
+                "params": {"topic": {"type": "enum", "values": topics}},
+            }
+        )
+        return acts
 
     if mode in UI_MODES:
         if mode == "comic_event":
@@ -555,7 +586,7 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
                     "params": {},
                 }
             )
-        return actions
+        return _with_help(actions)
 
     if mode == "search_mode":
         search_raw = raw.get("search") if isinstance(raw.get("search"), dict) else {}
@@ -585,7 +616,7 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
                     "params": {},
                 }
             )
-        return actions
+        return _with_help(actions)
 
     if mode == "board_reroll":
         actions.append(
@@ -604,7 +635,7 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
                 "params": {},
             }
         )
-        return actions
+        return _with_help(actions)
 
     if mode == "trick_phase":
         hand = raw.get("hand") if isinstance(raw.get("hand"), list) else []
@@ -654,7 +685,7 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
                 "params": {},
             }
         )
-        return actions
+        return _with_help(actions)
 
     if mode == "trick_target":
         glasses = raw.get("glasses") if isinstance(raw.get("glasses"), list) else []
@@ -681,7 +712,7 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
                     "params": {},
                 }
             )
-        return actions
+        return _with_help(actions)
 
     if mode == "select_glass":
         glasses = raw.get("glasses") if isinstance(raw.get("glasses"), list) else []
@@ -699,7 +730,7 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
                     "params": {"cup": {"type": "enum", "values": selectable_slots}},
                 }
             )
-        return actions
+        return _with_help(actions)
 
     if mode == "discard":
         hand = raw.get("hand") if isinstance(raw.get("hand"), list) else []
@@ -731,7 +762,7 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
                     "params": {},
                 }
             )
-        return actions
+        return _with_help(actions)
 
     if mode == "dialogue":
         actions.append(

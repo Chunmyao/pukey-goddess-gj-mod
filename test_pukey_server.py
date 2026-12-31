@@ -134,6 +134,27 @@ def check_widgets() -> dict:
     }
     trick_target_acts = [a["name"] for a in _build_available_actions(trick_target_raw, "player_1")]
     assert trick_target_acts == ["pick_cup", "cancel_trick"], f"trick_target mismatch: {trick_target_acts}"
+    # Verify unified open_help action appears when help_topics is non-empty and stays hidden inside help_dialog.
+    help_acts = _build_available_actions(
+        {
+            "mode": "board_reroll",
+            "active_seat": "player_1",
+            "help_topics": ["drink_deck", "fam_trick", "coin"],
+        },
+        "player_1",
+    )
+    oh = next((a for a in help_acts if a["name"] == "open_help"), None)
+    assert oh is not None and oh["params"]["topic"] == {"type": "enum", "values": ["drink_deck", "fam_trick", "coin"]}
+    help_dialog_acts = _build_available_actions(
+        {
+            "mode": "help_dialog",
+            "active_seat": "player_1",
+            "help_topics": ["drink_deck"],
+            "ui": {"kind": "help_dialog", "text": "帮助", "buttons": [{"index": 0, "label": "确定"}]},
+        },
+        "player_1",
+    )
+    assert all(a["name"] != "open_help" for a in help_dialog_acts)
     # Cross-check: every widget kind declared in main.lua detect_top_ui() must exist in UI_MODES.
     lua_src = (ROOT / "ue4ss_mod" / "GameJackBridge" / "scripts" / "main.lua").read_text(encoding="utf-8")
     m_block = re.search(r"local priority = \{(.*?)\n\s*\}", lua_src, re.S)

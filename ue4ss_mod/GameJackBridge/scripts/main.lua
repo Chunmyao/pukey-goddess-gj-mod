@@ -54,6 +54,7 @@ local bridge = {
     last_cmd_id = nil,
     last_state_write_ok = true,
     active_nav_buttons = {}, -- array of { widget = UObject, kind = string, label = string }
+    active_help_targets = {}, -- map topic -> { widget = UObject, kind_id = int, is_open_btn = bool }
     active_ui_widget = nil,
     active_ui_kind = nil,
     cached_subsystems = {},
@@ -417,28 +418,6 @@ local function collect_nav_buttons_from_widget(w, kind)
         foreach_tarray(safe_get(w, "ChoiceButtons"), function(i, b)
             push_btn(b, "选项_" .. tostring(i), "OnButtonClicked", { use_uinav_select = true, choice_index = i - 1 })
         end)
-        local help_btns = {}
-        foreach_tarray(safe_get(w, "HelpButtons"), function(_, hb)
-            if is_valid(hb) then
-                help_btns[#help_btns + 1] = hb
-            end
-        end)
-        for i, hb in ipairs(help_btns) do
-            local hlbl = (#help_btns == 1) and "帮助(?)" or ("帮助(?)_" .. tostring(i))
-            push_btn(hb, hlbl, "help_open", { force_label = hlbl, allow_fading = true })
-        end
-        if #help_btns == 0 then
-            local help_navs = {}
-            foreach_tarray(safe_get(w, "HelpNavButtons"), function(_, hn)
-                if is_valid(hn) then
-                    help_navs[#help_navs + 1] = hn
-                end
-            end)
-            for i, hn in ipairs(help_navs) do
-                local hlbl = (#help_navs == 1) and "帮助(?)" or ("帮助(?)_" .. tostring(i))
-                push_btn(hn, hlbl, "OnButtonClicked", { force_label = hlbl, use_uinav_select = true, allow_fading = true })
-            end
-        end
     elseif kind == "coin_flip" then
         push_btn(safe_get(w, "Button_24"), "停止硬币", "coin_flip_press")
     elseif kind == "tips_list" then
@@ -610,19 +589,35 @@ local function collect_nav_buttons_from_widget(w, kind)
     return buttons
 end
 
-local function find_open_game_menu_button()
-    local ok, btns = pcall(FindAllOf, "BCS_GameMenuOpenButton")
-    if not ok or type(btns) ~= "table" then return nil end
-    for _, b in ipairs(btns) do
-        if is_valid(b) then
-            local nm = safe_full_name(b)
-            if not nm:find("Default__", 1, true) and widget_is_visible(b) then
-                return b
-            end
-        end
-    end
-    return nil
+local HELP_KIND_TO_TOPIC = {
+    [0] = "drink_deck",
+    [1] = "fam_trick",
+    [2] = "round",
+    [3] = "coin",
+    [4] = "drunk_trick",
+    [5] = "active_fam_trick",
+    [7] = "bar_drink",
+    [8] = "level",
+    [9] = "soul_trick",
+}
+
+local HELP_TOPIC_TO_KIND = {}
+for k, v in pairs(HELP_KIND_TO_TOPIC) do
+    HELP_TOPIC_TO_KIND[v] = k
 end
+
+local HELP_BLOCKED_UI_KINDS = {
+    help_dialog = true,
+    tutorial_dialog = true,
+    settings_menu = true,
+    title_menu = true,
+    game_menu = true,
+    confirm_dialog = true,
+    credits_dialog = true,
+    boot_notice = true,
+    language_select = true,
+    difficulty_select = true,
+}
 
 local function find_player_controller()
     local ok, pcs = pcall(FindAllOf, "PlayerController")
@@ -632,6 +627,156 @@ local function find_player_controller()
             local nm = safe_full_name(pc)
             if not nm:find("Default__", 1, true) then
                 return pc
+            end
+        end
+    end
+    return nil
+end
+
+local function is_help_widget_live(w)
+    if not is_valid(w) then return false end
+    if safe_full_name(w):find("Default__", 1, true) then return false end
+    local en, ok_e = safe_call(w, "GetIsEnabled")
+    if ok_e and en == false then return false end
+    local vis, ok_v = safe_call(w, "IsVisible")
+    if ok_v and vis == false then return false end
+    local rend, ok_r = safe_call(w, "IsRendered")
+    if ok_r and rend == false then return false end
+    local cur = w
+    for _ = 1, 16 do
+        local p, ok_p = safe_call(cur, "GetParent")
+        if not ok_p or not is_valid(p) then break end
+        local pvis, ok_pv = safe_call(p, "IsVisible")
+        if ok_pv and pvis == false then return false end
+        local pve, ok_pve = safe_call(p, "GetVisibility")
+        if ok_pve and type(pve) == "number" and (pve == 1 or pve == 2) then return false end
+        cur = p
+    end
+    return true
+end
+
+local function collect_help_topics(top_w, top_kind, minimal_only)
+    local topics = {}
+    local targets = {}
+    if top_kind and HELP_BLOCKED_UI_KINDS[top_kind] then
+        return topics, targets
+    end
+    local help_lib = nil
+    pcall(function()
+        local cand = StaticFindObject("/Script/Bacchus.Default__BCS_HelpDialogLibrary")
+        if is_valid(cand) then help_lib = cand end
+    end)
+    local world_ctx = find_player_controller() or find_subsystem("BCS_MainGameSubsystem") or find_subsystem("BCS_PlayerProgressSubsystem")
+
+    local function can_show_kind(kind_id)
+        if kind_id == nil or not is_valid(help_lib) or not is_valid(world_ctx) then
+            return true
+        end
+        local res, ok_c = safe_call(help_lib, "CanShowHelp", world_ctx, kind_id)
+        if ok_c and type(res) == "boolean" then
+            return res
+        end
+        return true
+    end
+
+    local function register_topic(topic, widget, kind_id, is_open_btn, skip_can_show)
+        if not topic or topic == "" then return end
+        if not skip_can_show and not can_show_kind(kind_id) then return end
+        local existing = targets[topic]
+        if existing then
+            if is_open_btn and not existing.is_open_btn and is_valid(widget) then
+                targets[topic] = { widget = widget, kind_id = kind_id, is_open_btn = true }
+            end
+            return
+        end
+        targets[topic] = { widget = widget, kind_id = kind_id, is_open_btn = is_open_btn == true }
+        topics[#topics + 1] = topic
+    end
+
+    -- 1. ChoiceList HelpButtons (safe even during minimal dialogue snapshot).
+    if top_kind == "choice_list" and is_valid(top_w) then
+        foreach_tarray(safe_get(top_w, "HelpButtons"), function(_, hb)
+            if is_valid(hb) and widget_is_visible(hb) then
+                local hk = safe_get(hb, "HelpKind")
+                local kind_int = (type(hk) == "number") and math.floor(hk) or nil
+                local topic = (kind_int ~= nil) and HELP_KIND_TO_TOPIC[kind_int] or "bar_drink"
+                register_topic(topic, hb, kind_int, true, true)
+            end
+        end)
+    end
+    if minimal_only then
+        return topics, targets
+    end
+
+    -- 2. All actually rendered BCS_HelpOpenButton instances (WB_Guide_Button_C in dialogue/search/coin/gameover/choice).
+    local ok_hb, hb_list = pcall(FindAllOf, "BCS_HelpOpenButton")
+    if ok_hb and type(hb_list) == "table" then
+        for _, hb in ipairs(hb_list) do
+            if is_help_widget_live(hb) then
+                local hk = safe_get(hb, "HelpKind")
+                if type(hk) == "number" then
+                    local kind_int = math.floor(hk)
+                    local topic = HELP_KIND_TO_TOPIC[kind_int]
+                    if topic then
+                        register_topic(topic, hb, kind_int, true, false)
+                    end
+                end
+            end
+        end
+    end
+
+    -- 3. Multi-help HUD widgets: BCS_HandChoiceWidget (8 HelpNav_*) and BCS_HandCardsWidget (4 HelpNav_*).
+    local nav_specs = {
+        {
+            cls = "BCS_HandChoiceWidget",
+            fields = {
+                { "HelpNav_DrinkDeck",       "drink_deck",       0 },
+                { "HelpNav_FamTrick",        "fam_trick",        1 },
+                { "HelpNav_FamTrick2",       "fam_trick",        1 },
+                { "HelpNav_ActiveFamTrick",  "active_fam_trick", 5 },
+                { "HelpNav_ActiveFamTrick2", "active_fam_trick", 5 },
+                { "HelpNav_Round",           "round",            2 },
+                { "HelpNav_Coin",            "coin",             3 },
+                { "HelpNav_Level",           "level",            8 },
+            },
+        },
+        {
+            cls = "BCS_HandCardsWidget",
+            fields = {
+                { "HelpNav_DrunkTrick",      "drunk_trick",      4 },
+                { "HelpNav_ActiveFamTrick",  "active_fam_trick", 5 },
+                { "HelpNav_ActiveFamTrick2", "active_fam_trick", 5 },
+                { "HelpNav_Coin",            "coin",             3 },
+            },
+        },
+    }
+    for _, spec in ipairs(nav_specs) do
+        local ok_w, wlist = pcall(FindAllOf, spec.cls)
+        if ok_w and type(wlist) == "table" then
+            for _, w in ipairs(wlist) do
+                if is_top_viewport_widget_visible(w) then
+                    for _, f in ipairs(spec.fields) do
+                        local nav = safe_get(w, f[1])
+                        if is_help_widget_live(nav) then
+                            register_topic(f[2], nav, f[3], false, false)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return topics, targets
+end
+
+local function find_open_game_menu_button()
+    local ok, btns = pcall(FindAllOf, "BCS_GameMenuOpenButton")
+    if not ok or type(btns) ~= "table" then return nil end
+    for _, b in ipairs(btns) do
+        if is_valid(b) then
+            local nm = safe_full_name(b)
+            if not nm:find("Default__", 1, true) and widget_is_visible(b) then
+                return b
             end
         end
     end
@@ -1020,6 +1165,10 @@ local function build_snapshot()
             coins_m = (ok_cv and type(cv) == "number") and math.floor(cv)
                 or math.floor(safe_get(prog_sub, "CurrentCoins") or 0)
         end
+        local help_topics_m, help_targets_m = collect_help_topics(top_w_m, top_kind_m, true)
+        bridge.active_help_targets = help_targets_m
+        local help_topics_m_out = json.array()
+        for i, t in ipairs(help_topics_m) do help_topics_m_out[i] = t end
         return json.object({
             state_seq = bridge.state_seq + 1,
             mode = mode_m,
@@ -1040,6 +1189,7 @@ local function build_snapshot()
                 spots = json.array(),
             }),
             ui = ui_m,
+            help_topics = help_topics_m_out,
             can_open_game_menu = false,
         })
     end
@@ -1686,6 +1836,11 @@ local function build_snapshot()
         if ok_gm and type(gm) == "number" and gm >= 1 then gauge_max = math.floor(gm) end
     end
 
+    local help_topics, help_targets = collect_help_topics(top_w, top_kind, false)
+    bridge.active_help_targets = help_targets
+    local help_topics_out = json.array()
+    for i, t in ipairs(help_topics) do help_topics_out[i] = t end
+
     return json.object({
         state_seq = bridge.state_seq + 1,
         mode = mode,
@@ -1731,6 +1886,7 @@ local function build_snapshot()
             text = dialogue_visible and dialogue_text or "",
         }),
         ui = ui_info,
+        help_topics = help_topics_out,
         can_open_game_menu = (function()
             if top_kind and ui_modes[top_kind] then return false end
             if is_valid(find_open_game_menu_button()) then return true end
@@ -2801,6 +2957,42 @@ local function execute_command(cmd)
             end
         end
         if not ok then err_msg = "open_game_menu failed (no visible open button or UISubsystem rejected)" end
+
+    elseif action == "open_help" then
+        local topic = tostring(params.topic or "")
+        local target = bridge.active_help_targets and bridge.active_help_targets[topic] or nil
+        local kind_id = (target and target.kind_id) or HELP_TOPIC_TO_KIND[topic]
+        if target and target.is_open_btn and is_valid(target.widget) then
+            local _, ok_hc = safe_call(target.widget, "HandleClicked")
+            if ok_hc then
+                ok = true
+            else
+                local _, ok_oh = safe_call(target.widget, "OpenHelp")
+                ok = ok_oh
+            end
+        end
+        if not ok and kind_id ~= nil then
+            local help_lib = nil
+            pcall(function()
+                local cand = StaticFindObject("/Script/Bacchus.Default__BCS_HelpDialogLibrary")
+                if is_valid(cand) then help_lib = cand end
+            end)
+            local world_ctx = find_player_controller() or find_subsystem("BCS_MainGameSubsystem") or find_subsystem("BCS_PlayerProgressSubsystem")
+            if is_valid(help_lib) and is_valid(world_ctx) then
+                local _, ok_sh = safe_call(help_lib, "ShowHelp", world_ctx, kind_id)
+                ok = ok_sh
+            end
+        end
+        if not ok and target and is_valid(target.widget) then
+            local _, ok_p = safe_call(target.widget, "OnButtonPressed")
+            local ok_c = false
+            if is_valid(target.widget) then
+                _, ok_c = safe_call(target.widget, "OnButtonClicked")
+            end
+            ok = ok_p or ok_c
+        end
+        log("open_help topic=" .. topic .. " kind=" .. tostring(kind_id) .. " ok=" .. tostring(ok))
+        if not ok then err_msg = "open_help failed for topic=" .. topic end
 
     else
         write_ack(cmd_id, false, "illegal_action", "Unknown bridge action: " .. action)

@@ -1204,6 +1204,7 @@ function formatExecution(act, params) {
     search_interact: p.spot ? `调查：${p.spot}` : '调查地点',
     ui_back: '返回 / 关闭界面',
     open_game_menu: '打开菜单',
+    open_help: p.topic ? `查看帮助：${p.topic}` : '查看帮助',
     wait: '等待',
   };
   if (labels[act]) return labels[act];
