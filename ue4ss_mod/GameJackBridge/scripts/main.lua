@@ -921,6 +921,44 @@ local function build_snapshot()
     local dialogue_waiting = ok_dw and dlg_wait == true
     local dialogue_text = is_valid(dlg_sub) and safe_text(safe_get(dlg_sub, "CurrentDialogueText")) or ""
 
+    -- Story dialogue in search mode: publish a minimal snapshot and skip
+    -- every heavy scan (top UI, widgets, spots, hand, chobi instances).
+    -- Full scans during ChoiceDialogue confirm crash the game.
+    if dialogue_visible and dialogue_text ~= "" and not main_active then
+        bridge.active_ui_widget = nil
+        bridge.active_ui_kind = nil
+        bridge.active_nav_buttons = {}
+        local wins_m = is_valid(prog_sub) and math.floor(safe_get(prog_sub, "CurrentLevelWinCount") or 0) or 0
+        local coins_m = 0
+        if is_valid(prog_sub) then
+            local cv, ok_cv = safe_call(prog_sub, "GetCoin")
+            coins_m = (ok_cv and type(cv) == "number") and math.floor(cv)
+                or math.floor(safe_get(prog_sub, "CurrentCoins") or 0)
+        end
+        return json.object({
+            state_seq = bridge.state_seq + 1,
+            mode = "dialogue",
+            active_seat = "player_1",
+            in_main_game = false,
+            in_event = search_in_event,
+            round = wins_m + 1,
+            turn = 1,
+            coins = coins_m,
+            dialogue = json.object({
+                visible = true,
+                waiting_for_next = dialogue_waiting,
+                text = dialogue_text,
+            }),
+            search = json.object({
+                active = search_active,
+                in_event = search_in_event,
+                spots = json.array(),
+            }),
+            ui = json.null,
+            can_open_game_menu = false,
+        })
+    end
+
     local top_w, top_kind, nav_btns = detect_top_ui()
     bridge.active_ui_widget = top_w
     bridge.active_ui_kind = top_kind
