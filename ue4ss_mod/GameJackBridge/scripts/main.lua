@@ -639,6 +639,12 @@ local function extract_widget_text(w)
         "Text_Heading", "Text_DescMain", "Text_DescSub",
         "HeadingTextBlock", "PageText",
         "Text_AlcoholMax", "Text_LP", "Text_InitialHandCount", "Text_HandLimit",
+        "CoinText", "PlayerLevelText", "PlayerLevelMaxText", "XPText",
+        "GameLevelRoundText", "TurnText",
+        "AlcoholMaxValueText", "AlcoholMaxBonusText",
+        "LPValueText", "LPBonusText",
+        "InitialHandValueText", "InitialHandBonusText",
+        "HandLimitValueText", "HandLimitBonusText",
     }
     for _, field in ipairs(fields) do
         if (field == "SoulPopupNameText" or field == "SoulPopupDescriptionText") and not soul_popup_visible then
