@@ -445,11 +445,11 @@ local function collect_nav_buttons_from_widget(w, kind)
     elseif kind == "status_check" then
         push_btn(safe_get(w, "BackButton"), "返回")
     elseif kind == "game_menu" then
-        push_btn(safe_get(w, "BackButton"), "返回", "OnButtonClicked", { use_uinav_select = true })
-        push_btn(safe_get(w, "TrickListButton"), "酒诡列表", "OnButtonClicked", { use_uinav_select = true })
-        push_btn(safe_get(w, "SettingButton"), "设置", "OnButtonClicked", { use_uinav_select = true })
-        push_btn(safe_get(w, "TitleButton"), "返回标题", "OnButtonClicked", { use_uinav_select = true })
-        push_btn(safe_get(w, "QuitButton"), "退出游戏", "OnButtonClicked", { use_uinav_select = true })
+        push_btn(safe_get(w, "BackButton"), "返回", "OnButtonClicked", { use_uinav_select = true, allow_fading = true })
+        push_btn(safe_get(w, "TrickListButton"), "酒诡列表", "OnButtonClicked", { use_uinav_select = true, allow_fading = true })
+        push_btn(safe_get(w, "SettingButton"), "设置", "OnButtonClicked", { use_uinav_select = true, allow_fading = true })
+        push_btn(safe_get(w, "TitleButton"), "返回标题", "OnButtonClicked", { use_uinav_select = true, allow_fading = true })
+        push_btn(safe_get(w, "QuitButton"), "退出游戏", "OnButtonClicked", { use_uinav_select = true, allow_fading = true })
     elseif kind == "title_menu" then
         -- Only expose in-game actions; exclude external browser links (Discord/Twitter/Issue/StreamGuide).
         local has_save, ok_hs = safe_call(find_subsystem("BCS_PlayerProgressSubsystem"), "DoesSaveDataExist")
