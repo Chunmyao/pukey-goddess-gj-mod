@@ -2378,6 +2378,20 @@ local function execute_command(cmd)
                         break
                     end
                 end
+                if ok then
+                    -- Finish-animation alone does not advance a ChoiceDialogue
+                    -- prompt; it waits for the confirm input. Inject Enter.
+                    local ok_pc, pcs = pcall(FindAllOf, "PlayerController")
+                    if ok_pc and type(pcs) == "table" then
+                        for _, pc in ipairs(pcs) do
+                            if is_valid(pc) and not safe_full_name(pc):find("Default__", 1, true) then
+                                local _, ok_key = safe_call(pc, "InputKey", { KeyName = "Enter" }, 0, 1.0, false)
+                                log("dialogue_next InputKey Enter ok=" .. tostring(ok_key))
+                                break
+                            end
+                        end
+                    end
+                end
             end
 
             if not ok then
