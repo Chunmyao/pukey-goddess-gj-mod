@@ -1491,6 +1491,8 @@ local function build_snapshot()
         mode = "dialogue"
     elseif has_wait_select_glass and main_active then
         mode = "select_glass"
+    elseif dialogue_visible and dialogue_text ~= "" and not main_active then
+        mode = "dialogue"
     elseif search_active and (not search_in_event or not input_locked) and not main_active then
         mode = "search_mode"
     elseif main_active and not in_event then
@@ -1654,9 +1656,9 @@ local function build_snapshot()
             spots = search_spots,
         }),
         dialogue = json.object({
-            visible = (mode == "dialogue" or mode == "comic_event" or has_active_dialogue_cmd) and dialogue_visible,
-            waiting_for_next = (mode == "dialogue" or mode == "comic_event" or has_active_dialogue_cmd) and (has_active_dialogue_cmd or (#debug_chobi_cmds == 0 and dialogue_waiting)),
-            text = ((mode == "dialogue" or mode == "comic_event" or has_active_dialogue_cmd) and dialogue_visible) and dialogue_text or "",
+            visible = dialogue_visible,
+            waiting_for_next = dialogue_visible and (has_active_dialogue_cmd or dialogue_waiting),
+            text = dialogue_visible and dialogue_text or "",
         }),
         ui = ui_info,
         can_open_game_menu = (function()
