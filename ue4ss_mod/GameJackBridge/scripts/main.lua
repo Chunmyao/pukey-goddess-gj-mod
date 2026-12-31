@@ -395,7 +395,7 @@ local function collect_nav_buttons_from_widget(w, kind)
                             elseif lbl == "" then
                                 lbl = row_name ~= "" and row_name or cls
                             end
-                            push_btn(child, lbl, "OnButtonClicked", { force_label = lbl, allow_fading = true })
+                            push_btn(child, lbl, "OnButtonClicked", { force_label = lbl, allow_fading = true, use_uinav_select = true })
                         end
                     end
                 end
