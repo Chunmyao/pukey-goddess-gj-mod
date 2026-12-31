@@ -451,6 +451,15 @@ class LuaContractTests(unittest.TestCase):
         self.assertIn('if mode == "board_reroll" and bridge.is_shuffled then', source)
         self.assertIn("RichTextBlock", source)
 
+    def test_turn_floor_advances_after_shuffle_and_resets(self):
+        source = self.source
+        self.assertIn("turn_floor = 1", source)
+        self.assertIn("last_shuffled_turn = 0", source)
+        self.assertIn("local was_shuffled = bridge.is_shuffled", source)
+        self.assertIn("local next_floor = (bridge.last_shuffled_turn or 1) + 1", source)
+        self.assertIn("turn = math.max(native_turn, bridge.turn_floor)", source)
+        self.assertIn("BCS_MainGameSubsystem:ResetCurrentTurn", source)
+
 
 if __name__ == "__main__":
     unittest.main()

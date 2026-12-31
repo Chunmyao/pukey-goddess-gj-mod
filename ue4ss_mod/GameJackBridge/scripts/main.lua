@@ -48,6 +48,8 @@ local bridge = {
     state_seq = 0,
     initial_seq = 0,
     is_shuffled = false,
+    turn_floor = 1,
+    last_shuffled_turn = 0,
     opened_after_shuffle = {}, -- set of glass full_name explicitly re-opened via OpenToPlayer after Shuffle
     pre_shuffle_drinks = nil, -- sorted array of {id, name, alcohol} captured before shuffle
     hooks_installed = {},
@@ -1847,7 +1849,17 @@ local function build_snapshot()
     end
     local wins = is_valid(prog_sub) and math.floor(safe_get(prog_sub, "CurrentLevelWinCount") or 0) or 0
     local in_challenge, ok_ch = safe_call(prog_sub, "IsInChallengeMode")
-    local turn = is_valid(main_sub) and math.floor(safe_get(main_sub, "CurrentTurn") or 0) + 1 or 0
+    local native_turn = is_valid(main_sub) and (math.floor(safe_get(main_sub, "CurrentTurn") or 0) + 1) or 0
+    local turn = native_turn
+    if main_active then
+        if native_turn > bridge.turn_floor then
+            bridge.turn_floor = native_turn
+        end
+        turn = math.max(native_turn, bridge.turn_floor)
+    else
+        bridge.turn_floor = 1
+        bridge.last_shuffled_turn = 0
+    end
     local gauge = is_valid(main_sub) and math.floor(safe_get(main_sub, "FamRuleGauge") or 0) or 0
     local gauge_max = 3
     if is_valid(main_sub) then
@@ -3069,19 +3081,34 @@ end
 local function install_hooks()
     install_hook("/Script/Bacchus.BCS_MainGameSubsystem:Start", function()
         bridge.is_shuffled = false
+        bridge.turn_floor = 1
+        bridge.last_shuffled_turn = 0
         bridge.opened_after_shuffle = {}
         bridge.pre_shuffle_drinks = nil
     end)
     install_hook("/Script/Bacchus.BCS_MainGameSubsystem:RestartRoundForDraw", function()
         bridge.is_shuffled = false
+        bridge.turn_floor = 1
+        bridge.last_shuffled_turn = 0
         bridge.opened_after_shuffle = {}
         bridge.pre_shuffle_drinks = nil
     end)
+    install_hook("/Script/Bacchus.BCS_MainGameSubsystem:ResetCurrentTurn", function()
+        bridge.turn_floor = 1
+        bridge.last_shuffled_turn = 0
+    end)
     install_hook("/Script/Bacchus.BCS_MainGameSubsystem:SetupDrinkDeck",
         function()
+            local was_shuffled = bridge.is_shuffled
             bridge.is_shuffled = false
             bridge.opened_after_shuffle = {}
             bridge.pre_shuffle_drinks = nil
+            if was_shuffled then
+                local next_floor = (bridge.last_shuffled_turn or 1) + 1
+                if next_floor > bridge.turn_floor then
+                    bridge.turn_floor = next_floor
+                end
+            end
         end,
         function()
             local main_sub = find_subsystem("BCS_MainGameSubsystem")
@@ -3091,6 +3118,10 @@ local function install_hooks()
     install_hook("/Script/Bacchus.BCS_GlassPlacementHandler:Shuffle", function()
         local main_sub = find_subsystem("BCS_MainGameSubsystem")
         capture_pre_shuffle_deck(main_sub)
+        local native_turn = is_valid(main_sub) and (math.floor(safe_get(main_sub, "CurrentTurn") or 0) + 1) or 1
+        local cur_turn = math.max(native_turn, bridge.turn_floor or 1)
+        bridge.last_shuffled_turn = cur_turn
+        bridge.turn_floor = cur_turn
         bridge.is_shuffled = true
         bridge.opened_after_shuffle = {}
     end)
