@@ -1965,6 +1965,15 @@ local function execute_command(cmd)
                 local ok_fn, fnv = pcall(function() return entry.widget:GetFName():ToString() end)
                 if ok_fn then tname = fnv end
                 if tab_index[tname] ~= nil then
+                    safe_call(entry.widget, "SetKeyboardFocus")
+                    safe_call(entry.widget, "OnTabFocusChanged", true)
+                    safe_call(entry.widget, "HandleSectionHovered")
+                    safe_call(bridge.active_ui_widget, "HandleTabClicked")
+                    local cur_tab, ok_cur = safe_call(bridge.active_ui_widget, "GetCurrentTab")
+                    log("settings uinav tab " .. tname .. " current=" .. tostring(cur_tab) .. "/" .. tostring(ok_cur))
+                    if ok_cur and cur_tab == tab_index[tname] then
+                        call_ok = true
+                    else
                     local pages = { TabBasic = "PageBasic", TabSound = "PageSound", TabLanguage = "PageLanguage" }
                     local parent_path = safe_full_name(bridge.active_ui_widget):match("%s(.+)$") or ""
                     local ulist = {}
@@ -2005,7 +2014,7 @@ local function execute_command(cmd)
                     local _, ok_sel = safe_call(entry.widget, "SetTabSelected", true)
                     log("settings SetTabSelected " .. tname .. " ok=" .. tostring(ok_sel))
                     if ok_sel then call_ok = true end
-                    if ok_h then call_ok = true end
+                    end
                 end
                 for _, hn in ipairs({"OnTabClicked", "OnTabSelected", "SelectTab", "ChangeTab", "OnClickedTab", "HandleTabClicked"}) do
                     if call_ok then break end
