@@ -412,7 +412,7 @@ class MockStateBackend:
 
 
 def _slot(cup: str) -> str:
-    return "center" if cup == "mid" else cup
+    return "center" if cup in ("mid", "center") else cup
 
 
 def _cup(slot: str) -> str:

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 
-_CUPS = {"left": "left", "mid": "center", "right": "right"}
+_CUPS = {"left": "left", "mid": "center", "center": "center", "right": "right"}
 _PICKS = {"pick_cup": "select_glass", "bartender_pick_cup": "bartender_select_glass"}
 _WAIT_FOR_UPDATE = {
     *_PICKS, "click_nav", "ui_back", "board_accept", "board_reroll", "dialogue_next",
@@ -168,7 +168,7 @@ class FileIPCBackend:
         if action in _PICKS:
             cup = params.get("cup")
             if not isinstance(cup, str) or cup not in _CUPS:
-                return False, "invalid_params", "cup must be left, mid, or right"
+                return False, "invalid_params", "cup must be left, mid/center, or right"
             params = {"slot": _CUPS[cup]}
 
         cmd_id = uuid.uuid4().hex

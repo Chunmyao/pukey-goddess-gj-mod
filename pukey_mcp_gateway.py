@@ -223,7 +223,15 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         # Always return structured JSON instead of bare/HTML 501 responses.
         self._send_json(
             code,
-            {"error": (message or HTTPStatus(code).phrase).lower().replace(" ", "_"), "detail": explain or message or ""},
+            {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {
+                    "code": -32600 if code < 500 else -32603,
+                    "message": message or HTTPStatus(code).phrase,
+                    "data": explain or message or "",
+                },
+            },
         )
 
     def _send_json(self, status: int, obj: Any, extra_headers: dict[str, str] | None = None) -> None:
