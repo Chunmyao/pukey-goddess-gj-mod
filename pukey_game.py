@@ -48,6 +48,42 @@ SEARCH_POINT_NAMES: dict[int, str] = {
     33: "ToiletPaintingDoorSide",
 }
 SEARCH_POINT_IDS: dict[str, int] = {name: pid for pid, name in SEARCH_POINT_NAMES.items()}
+# Human-readable spot descriptions (what/where; rewards stay hidden).
+SEARCH_POINT_DESCRIPTIONS: dict[int, str] = {
+    1: "吧台入口",
+    2: "后屋的门",
+    3: "留声机",
+    4: "留声机盒子",
+    5: "书堆",
+    6: "墙上的镜子",
+    7: "右侧的画",
+    8: "左侧的画",
+    9: "盔甲",
+    10: "吧台架子",
+    11: "梵的钱包（可能触发选择）",
+    12: "厕所镜子（灵魂奖励点）",
+    13: "吧台凳子（和梵交谈）",
+    14: "去厕所的门",
+    15: "回吧台开始决斗",
+    16: "关键道具点（吧台侧）",
+    17: "关键道具点（另一处）",
+    18: "特殊地点",
+    19: "厕所的画",
+    20: "兔子玩偶（吧台桌上）",
+    21: "兔子玩偶（盒子旁）",
+    22: "兔子玩偶（梵房间侧）",
+    23: "兔子玩偶（梵桌下）",
+    24: "兔子玩偶（厕所）",
+    25: "兔子玩偶（宝箱旁）",
+    26: "梵房间的门（内侧）",
+    27: "梵房间的文件",
+    28: "兔子玩偶（梵房间椅子）",
+    29: "梵房间的备忘录",
+    30: "兔子玩偶（盔甲凳子）",
+    31: "吧台的画",
+    32: "梵房间的画",
+    33: "厕所画（门侧）",
+}
 FAM_ROOM_POINT_IDS = {11, 23, 26, 27, 28, 29, 32}
 TOILET_POINT_IDS = {12, 19, 24, 33}
 
@@ -778,6 +814,7 @@ def project(raw: dict[str, Any], seat_id: str | None) -> tuple[dict, dict, dict]
                 "area": _spot_area(pid, inside_fam),
                 "point_id": pid,
                 "label": sp.get("label") or sname,
+                "description": SEARCH_POINT_DESCRIPTIONS.get(pid, sname),
                 "interacted": bool(sp.get("interacted")),
                 "can_interact": bool(sp.get("can_interact")),
                 "inside_fam_room": inside_fam,
