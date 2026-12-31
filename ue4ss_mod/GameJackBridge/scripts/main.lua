@@ -410,23 +410,33 @@ local function collect_nav_buttons_from_widget(w, kind)
         push_btn(safe_get(w, "NoButton"), "取消", "OnButtonClicked", { submit_answer = false })
     elseif kind == "tutorial_dialog" then
         push_btn(safe_get(w, "OkButton"), "确定", "Confirm", { use_widget_confirm = true })
-        push_btn(safe_get(w, "HelpNav"), "帮助", "OnButtonClicked")
+        push_btn(safe_get(w, "HelpNav"), "帮助(?)", "OnButtonClicked", { force_label = "帮助(?)", use_uinav_select = true, allow_fading = true })
     elseif kind == "soul_result" or kind == "soul_trick_result" or kind == "help_dialog" or kind == "item_get" then
         push_btn(safe_get(w, "OkButton"), "确定", "Confirm", { use_widget_confirm = true })
     elseif kind == "choice_list" then
         foreach_tarray(safe_get(w, "ChoiceButtons"), function(i, b)
             push_btn(b, "选项_" .. tostring(i), "OnButtonClicked", { use_uinav_select = true, choice_index = i - 1 })
-            for _, fn in ipairs({"HelpButton", "HelpNav", "QuestionButton", "InfoButton", "HelpIcon"}) do
-                local hb = safe_get(b, fn)
-                if is_valid(hb) then
-                    push_btn(hb, "帮助(?)", "OnButtonClicked", { force_label = "帮助(?)" })
-                end
+        end)
+        local help_btns = {}
+        foreach_tarray(safe_get(w, "HelpButtons"), function(_, hb)
+            if is_valid(hb) then
+                help_btns[#help_btns + 1] = hb
             end
         end)
-        for _, fn in ipairs({"HelpButton", "HelpNav", "QuestionButton", "InfoButton"}) do
-            local hb = safe_get(w, fn)
-            if is_valid(hb) then
-                push_btn(hb, "帮助(?)", "OnButtonClicked", { force_label = "帮助(?)" })
+        for i, hb in ipairs(help_btns) do
+            local hlbl = (#help_btns == 1) and "帮助(?)" or ("帮助(?)_" .. tostring(i))
+            push_btn(hb, hlbl, "help_open", { force_label = hlbl, allow_fading = true })
+        end
+        if #help_btns == 0 then
+            local help_navs = {}
+            foreach_tarray(safe_get(w, "HelpNavButtons"), function(_, hn)
+                if is_valid(hn) then
+                    help_navs[#help_navs + 1] = hn
+                end
+            end)
+            for i, hn in ipairs(help_navs) do
+                local hlbl = (#help_navs == 1) and "帮助(?)" or ("帮助(?)_" .. tostring(i))
+                push_btn(hn, hlbl, "OnButtonClicked", { force_label = hlbl, use_uinav_select = true, allow_fading = true })
             end
         end
     elseif kind == "coin_flip" then
@@ -2041,6 +2051,15 @@ local function execute_command(cmd)
                 _, call_ok = safe_call(bridge.active_ui_widget, "RequestClose")
             elseif m == "settings_default" and is_valid(bridge.active_ui_widget) then
                 _, call_ok = safe_call(bridge.active_ui_widget, "ResetCurrentTabToDefaults")
+            elseif m == "help_open" and is_valid(entry.widget) then
+                local _, ok_hc = safe_call(entry.widget, "HandleClicked")
+                if ok_hc then
+                    call_ok = true
+                else
+                    local _, ok_oh = safe_call(entry.widget, "OpenHelp")
+                    call_ok = ok_oh
+                end
+                log("help_open HandleClicked/OpenHelp ok=" .. tostring(call_ok))
             end
             if not call_ok then
                 if m == "OnButtonClicked" or m == "settings_decide" or m == "settings_close" or m == "settings_default" then
