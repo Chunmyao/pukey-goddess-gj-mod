@@ -925,9 +925,34 @@ local function build_snapshot()
     -- every heavy scan (top UI, widgets, spots, hand, chobi instances).
     -- Full scans during ChoiceDialogue confirm crash the game.
     if dialogue_visible and dialogue_text ~= "" and not main_active then
-        bridge.active_ui_widget = nil
-        bridge.active_ui_kind = nil
-        bridge.active_nav_buttons = {}
+        -- Still surface hand_choice (不喝/喝下) so agents can pick; other
+        -- top-UI kinds stay hidden in minimal mode.
+        local top_w_m, top_kind_m, nav_btns_m = detect_top_ui()
+        local ui_m = json.null
+        local mode_m = "dialogue"
+        if top_kind_m == "hand_choice" and is_valid(top_w_m) then
+            bridge.active_ui_widget = top_w_m
+            bridge.active_ui_kind = top_kind_m
+            bridge.active_nav_buttons = nav_btns_m
+            mode_m = "hand_choice"
+            local btns_m = json.array()
+            for i, b in ipairs(nav_btns_m) do
+                btns_m[i] = json.object({
+                    index = i - 1,
+                    label = b.label,
+                    class_name = b.class_name,
+                })
+            end
+            ui_m = json.object({
+                kind = "hand_choice",
+                text = extract_widget_text(top_w_m),
+                buttons = btns_m,
+            })
+        else
+            bridge.active_ui_widget = nil
+            bridge.active_ui_kind = nil
+            bridge.active_nav_buttons = {}
+        end
         local wins_m = is_valid(prog_sub) and math.floor(safe_get(prog_sub, "CurrentLevelWinCount") or 0) or 0
         local coins_m = 0
         if is_valid(prog_sub) then
@@ -937,7 +962,7 @@ local function build_snapshot()
         end
         return json.object({
             state_seq = bridge.state_seq + 1,
-            mode = "dialogue",
+            mode = mode_m,
             active_seat = "player_1",
             in_main_game = false,
             in_event = search_in_event,
@@ -954,7 +979,7 @@ local function build_snapshot()
                 in_event = search_in_event,
                 spots = json.array(),
             }),
-            ui = json.null,
+            ui = ui_m,
             can_open_game_menu = false,
         })
     end
