@@ -2532,10 +2532,6 @@ local function execute_command(cmd)
                 ))
             end
         end
-        if is_valid(player_pawn) then
-            safe_call(target, "OnActorBeginOverlap", player_pawn)
-            safe_call(player_pawn, "OnActorBeginOverlap", target)
-        end
         if safe_get(target, "bIsFocused") ~= true then
             safe_call(target, "StartFocus")
         end
