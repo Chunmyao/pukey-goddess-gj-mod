@@ -1592,13 +1592,17 @@ local function build_snapshot()
     end)
 
     local coins = 0
+    local coins_getcoin, coins_current = -1, -1
     if is_valid(prog_sub) then
         local c_val, ok_c = safe_call(prog_sub, "GetCoin")
         if ok_c and type(c_val) == "number" then
-            coins = math.floor(c_val)
-        else
-            coins = math.floor(safe_get(prog_sub, "CurrentCoins") or 0)
+            coins_getcoin = math.floor(c_val)
         end
+        local cur = safe_get(prog_sub, "CurrentCoins")
+        if type(cur) == "number" then
+            coins_current = math.floor(cur)
+        end
+        coins = coins_getcoin >= 0 and coins_getcoin or math.max(coins_current, 0)
     end
     local wins = is_valid(prog_sub) and math.floor(safe_get(prog_sub, "CurrentLevelWinCount") or 0) or 0
     local in_challenge, ok_ch = safe_call(prog_sub, "IsInChallengeMode")
@@ -1622,6 +1626,8 @@ local function build_snapshot()
         round = wins + 1,
         turn = turn,
         coins = coins,
+        debug_coins_getcoin = coins_getcoin,
+        debug_coins_current = coins_current,
         fam_rule_gauge = gauge,
         fam_rule_gauge_max = gauge_max,
         active_fam_rules = rules_out,
@@ -1749,6 +1755,11 @@ local function execute_command(cmd)
         if entry.enabled == false then
             write_ack(cmd_id, false, "illegal_action", "button locked/disabled: " .. tostring(idx))
             return
+        end
+        if is_valid(entry.widget) then
+            safe_call(entry.widget, "SetKeyboardFocus")
+            safe_call(entry.widget, "OnHovered")
+            safe_call(entry.widget, "OnButtonHovered")
         end
         local call_ok = false
         if entry.kind == "boot_notice" then
@@ -2482,6 +2493,10 @@ local function execute_command(cmd)
                     tostring(ok_tp)
                 ))
             end
+        end
+        if is_valid(player_pawn) then
+            safe_call(target, "OnActorBeginOverlap", player_pawn)
+            safe_call(player_pawn, "OnActorBeginOverlap", target)
         end
         if safe_get(target, "bIsFocused") ~= true then
             safe_call(target, "StartFocus")

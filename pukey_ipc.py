@@ -18,7 +18,7 @@ _WAIT_FOR_UPDATE = {
 }
 _CODES = {"illegal_action", "invalid_params", "stale_frame", "not_your_turn", "seat_invalid"}
 _POLL_SECONDS = 0.02
-_MAX_STATE_AGE = 5.0  # UE4SS writes a heartbeat every 150 ms, even in a static menu.
+_MAX_STATE_AGE = 20.0  # Heartbeat is 150 ms, but alt-tab/pause stalls it; 5s false-positived as disconnected.
 Result = tuple[bool, str | None, str]
 State = dict[str, Any]
 
@@ -84,13 +84,57 @@ def decision_state(state: State | None) -> State:
 
 
 class FileIPCBackend:
+    _locks: dict[str, object] = {}
+
     def __init__(self, ipc_dir: Path) -> None:
         self.ipc_dir = Path(ipc_dir)
+        self._acquire_ipc_lock()
         self.state_path = self.ipc_dir / "state.json"
         self.cmd_path = self.ipc_dir / "cmd.json"
         self.ack_path = self.ipc_dir / "ack.json"
         self.settled_state: State | None = None
         self._seen_seq = 0
+
+    def _acquire_ipc_lock(self) -> None:
+        """Refuse a second suite process on the same IPC directory.
+
+        Two suites (different ports, same ipc dir) would overwrite each
+        other's cmd.json and fight over the seat. Same-process backends
+        (room recycle) share the lock via the class registry.
+        """
+        key = str(self.ipc_dir.resolve()).lower()
+        if key in FileIPCBackend._locks:
+            return
+        self.ipc_dir.mkdir(parents=True, exist_ok=True)
+        handle = open(self.ipc_dir / ".suite.lock", "a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            handle.close()
+            raise RuntimeError(
+                f"Another GameJack suite already owns IPC dir {self.ipc_dir}"
+            ) from exc
+        FileIPCBackend._locks[key] = handle
+
+    def close(self) -> None:
+        key = str(self.ipc_dir.resolve()).lower()
+        handle = FileIPCBackend._locks.pop(key, None)
+        if handle is not None:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            handle.close()
 
     def read_state(self) -> State | None:
         state = _record(self.state_path, max_age=_MAX_STATE_AGE)

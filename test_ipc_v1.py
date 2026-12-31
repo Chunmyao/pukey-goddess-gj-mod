@@ -23,6 +23,7 @@ class IPCRegressionTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.ipc = FileIPCBackend(Path(tmp.name))
+        self.addCleanup(self.ipc.close)
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.addCleanup(self.pool.shutdown)
         self.before = {"state_seq": 20, "mode": "select_glass", "player": {"alcohol": 4}}
@@ -371,6 +372,21 @@ class IPCRegressionTests(unittest.TestCase):
         self.assertIsNone(self.ipc.read_state())
         self.publish(self.ipc.state_path, dict(self.before, state_seq=31))
         self.assertEqual(self.ipc.read_state()["state_seq"], 31)
+
+    def test_03_second_suite_process_on_same_ipc_dir_is_refused(self):
+        import subprocess
+        import sys
+
+        code = (
+            "from pathlib import Path; from pukey_ipc import FileIPCBackend; "
+            f"FileIPCBackend(Path({str(self.ipc.ipc_dir)!r}))"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, timeout=30,
+            cwd=Path(__file__).parent,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("already owns IPC dir", result.stderr)
 
 
 class LuaContractTests(unittest.TestCase):
