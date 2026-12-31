@@ -23,16 +23,51 @@ Result = tuple[bool, str | None, str]
 State = dict[str, Any]
 
 
+def _read_bytes(path: Path) -> bytes:
+    """Read a bridge file without blocking the Lua rename swap.
+
+    CPython opens files without FILE_SHARE_DELETE on Windows, so while a
+    poll holds state.json open the Lua bridge cannot rename it aside and
+    the snapshot write fails with Permission denied (observed 85 times in
+    one session, leaving stale frames). Open with full sharing instead.
+    """
+    if os.name != "nt":
+        return path.read_bytes()
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    handle = kernel32.CreateFileW(
+        str(path), 0x80000000, 0x7, None, 3, 0x80, None,  # GENERIC_READ, SHARE_R|W|DELETE, OPEN_EXISTING
+    )
+    if handle == wintypes.HANDLE(-1).value:
+        raise OSError(ctypes.get_last_error(), f"CreateFileW failed for {path}")
+    try:
+        chunks = []
+        buffer = ctypes.create_string_buffer(65536)
+        read = wintypes.DWORD(0)
+        while kernel32.ReadFile(handle, buffer, len(buffer), ctypes.byref(read), None):
+            if read.value == 0:
+                break
+            chunks.append(buffer.raw[: read.value])
+        return b"".join(chunks)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def _record(path: Path, *, max_age: float | None = None) -> State | None:
     # During the Windows CRT rename fallback the old complete file may briefly
     # be the only one present. Retry the primary if the swap ended mid-read.
     for candidate in (path, path.with_name(path.name + ".previous"), path):
         try:
-            with candidate.open("rb") as stream:
-                if max_age is not None and time.time() - os.fstat(stream.fileno()).st_mtime > max_age:
-                    continue
-                raw = stream.read()
-            # Release the Windows file handle before parsing a large snapshot.
+            if max_age is not None and time.time() - candidate.stat().st_mtime > max_age:
+                continue
+            raw = _read_bytes(candidate)
             data = json.loads(raw)
             return data if isinstance(data, dict) else None
         except (ValueError, OSError):

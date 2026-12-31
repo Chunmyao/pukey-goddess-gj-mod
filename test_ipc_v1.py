@@ -328,6 +328,40 @@ class IPCRegressionTests(unittest.TestCase):
         self.publish(self.ipc.state_path, dict(self.before, state_seq=21))
         self.assertEqual(self.ipc.read_state()["state_seq"], 21)
 
+    def test_03_polling_reader_never_blocks_lua_rename_swap(self):
+        # Regression: CPython opens without FILE_SHARE_DELETE, so a polling
+        # reader made the Lua rename-aside fail with Permission denied and
+        # snapshots went stale (85 failures in one live session).
+        import threading
+
+        stop = threading.Event()
+        errors = []
+
+        def poll():
+            while not stop.is_set():
+                try:
+                    self.ipc.read_state()
+                except Exception as exc:  # pragma: no cover - failure path
+                    errors.append(exc)
+                    return
+
+        reader = threading.Thread(target=poll, daemon=True)
+        reader.start()
+        try:
+            previous = self.ipc.ipc_dir / "state.json.previous"
+            tmp = self.ipc.ipc_dir / "state.json.tmp"
+            for seq in range(21, 121):
+                tmp.write_text(json.dumps(dict(self.before, state_seq=seq)), encoding="utf-8")
+                previous.unlink(missing_ok=True)
+                os.rename(self.ipc.state_path, previous)
+                os.rename(tmp, self.ipc.state_path)
+                previous.unlink(missing_ok=True)
+        finally:
+            stop.set()
+            reader.join(timeout=2)
+        self.assertEqual(errors, [])
+        self.assertEqual(self.ipc.read_state()["state_seq"], 120)
+
 
 class LuaContractTests(unittest.TestCase):
     @classmethod

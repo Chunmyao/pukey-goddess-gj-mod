@@ -198,18 +198,29 @@ local function write_atomic_json(tmp_path, dst_path, tbl)
 
     -- Windows CRT rename cannot replace an existing file. Keep a complete
     -- fallback for readers during the swap. Never truncate the live JSON.
+    -- A reader polling without FILE_SHARE_DELETE makes the rename-aside
+    -- fail with Permission denied; retry briefly instead of dropping the
+    -- whole snapshot (stale frames, coin/dialogue residue).
     local previous = dst_path .. ".previous"
     if not file_exists(dst_path) then return false, mv_err end
-    os.remove(previous)
-    local saved, save_err = os.rename(dst_path, previous)
-    if not saved then return false, save_err end
-    ok_mv, mv_err = os.rename(tmp_path, dst_path)
-    if not ok_mv then
-        os.rename(previous, dst_path)
-        return false, mv_err
+    local save_err
+    for _ = 1, 25 do
+        os.remove(previous)
+        local saved
+        saved, save_err = os.rename(dst_path, previous)
+        if saved then
+            ok_mv, mv_err = os.rename(tmp_path, dst_path)
+            if ok_mv then
+                os.remove(previous)
+                return true
+            end
+            os.rename(previous, dst_path)
+            save_err = mv_err
+        end
+        local until_clock = os.clock() + 0.002
+        while os.clock() < until_clock do end
     end
-    os.remove(previous)
-    return true
+    return false, save_err
 end
 
 local function read_file_all(path)
