@@ -1937,23 +1937,11 @@ local function execute_command(cmd)
                 local ok_fn, fnv = pcall(function() return entry.widget:GetFName():ToString() end)
                 if ok_fn then tname = fnv end
                 if tab_index[tname] ~= nil then
-                    local tab_ids = { TabBasic = "Basic", TabSound = "Sound", TabLanguage = "Language" }
-                    local fname = FName(tab_ids[tname])
-                    local ret, ok_s = safe_call(bridge.active_ui_widget, "SelectTabByID", fname, false)
-                    log("settings SelectTabByID self " .. tab_ids[tname] .. " ok=" .. tostring(ok_s) .. " ret=" .. tostring(ret))
-                    if ok_s and ret == true then call_ok = true end
-                    if not call_ok then
-                        local ok_u, ulist = pcall(FindAllOf, "UserWidget")
-                        if ok_u and type(ulist) == "table" then
-                            for _, child in ipairs(ulist) do
-                                if is_valid(child) and safe_class_short(child):find("TabList", 1, true) then
-                                    local r2, ok2 = safe_call(child, "SelectTabByID", fname, false)
-                                    log("settings SelectTabByID child " .. safe_class_short(child) .. " ok=" .. tostring(ok2) .. " ret=" .. tostring(r2))
-                                    if ok2 and r2 == true then call_ok = true end
-                                end
-                            end
-                        end
-                    end
+                    local _, ok_sel = safe_call(entry.widget, "SetTabSelected", true)
+                    log("settings SetTabSelected " .. tname .. " ok=" .. tostring(ok_sel))
+                    local _, ok_hc = safe_call(bridge.active_ui_widget, "HandleTabClicked")
+                    log("settings HandleTabClicked() ok=" .. tostring(ok_hc))
+                    if ok_sel and ok_hc then call_ok = true end
                     local _, ok_h = safe_call(bridge.active_ui_widget, "HandleTabClicked", entry.widget)
                     log("settings tab index " .. tname .. "=" .. tostring(tab_index[tname]) .. " ok=" .. tostring(ok_h))
                     if ok_h then call_ok = true end
