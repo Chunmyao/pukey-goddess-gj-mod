@@ -69,6 +69,14 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         ],
         "needs_key": True,
     },
+    "lmstudio": {
+        "label": "LM Studio (本地免 Key)",
+        "api_type": "openai",
+        "base_url": "http://127.0.0.1:1234/v1",
+        "model": "local-model",
+        "models": ["local-model"],
+        "needs_key": False,
+    },
     "custom": {
         "label": "自定义 OpenAI 兼容",
         "api_type": "openai",

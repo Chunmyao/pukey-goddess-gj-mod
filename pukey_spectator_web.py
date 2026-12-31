@@ -31,6 +31,7 @@ from gamejack.protocol import ALLOWED_THOUGHT_EXPOSURE
 
 import builtin_ai_driver
 import mod_manager
+import pukey_mcp_gateway
 
 HTML_PAGE = r"""<!doctype html>
 <html lang="zh-CN">
@@ -293,6 +294,27 @@ HTML_PAGE = r"""<!doctype html>
     display: block; text-align: center; color: #4f5f7a; font-size: 12px;
     padding: 36px 12px; font-family: var(--mono);
   }
+  .wire-panel {
+    display: flex; flex-direction: column; flex: 0 0 185px; min-height: 120px; max-height: 42%;
+    border-top: 1px solid var(--border-strong); background: rgba(6,8,13,.65);
+  }
+  .wire-hd {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+    padding: 6px 10px; border-bottom: 1px solid var(--border); font-size: 11px; font-weight: 700; color: var(--muted);
+  }
+  .wire-actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+  .wire-actions button.btn { padding: 2px 6px; font-size: 10.5px; }
+  .wire-log {
+    flex: 1; overflow: auto; padding: 6px 10px; margin: 0;
+    font-family: var(--mono); font-size: 11px; line-height: 1.45; color: #cbd5e1;
+  }
+  .wire-row { display: flex; gap: 6px; padding: 2px 0; border-bottom: 1px solid rgba(148,163,184,.08); word-break: break-all; }
+  .wire-ts { color: #64748b; flex-shrink: 0; }
+  .wire-tag { font-weight: 700; flex-shrink: 0; min-width: 48px; }
+  .wire-tag.frame { color: var(--info); }
+  .wire-tag.action { color: var(--ok); }
+  .wire-tag.status { color: var(--warn); }
+  .wire-empty { color: #4f5f7a; text-align: center; padding: 14px 6px; }
   .item {
     padding: 9px 11px; border-radius: 9px; background: var(--panel-2); border: 1px solid var(--border);
     font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-word;
@@ -431,30 +453,33 @@ HTML_PAGE = r"""<!doctype html>
   <div class="brand">
     <div class="logo">酒</div>
     <div>
-      <h1>酒鬼女神的酒诡 — GameJack 旁观与人类指挥台</h1>
-      <small>GameJack 1.0 · 仅传递游戏数据，无画面上传</small>
+      <h1 id="brandTitle">酒鬼女神的酒诡 — GameJack 旁观与人类指挥台</h1>
+      <small id="brandSub">GameJack 1.0 · 仅传递游戏数据，无画面上传</small>
     </div>
   </div>
   <span class="badge" id="connBadge">连接中…</span>
   <span class="badge" id="pauseBadge">AI 未接入</span>
   <button class="btn primary" id="btnConnectAi" onclick="openAiModal()">接入 AI</button>
+  <button class="btn danger" id="btnQuitAi" onclick="quitAi()" title="停止内置 AI 并释放当前占用的玩家席位">让 AI 退出</button>
   <div class="btn-group">
-    <span class="grp-lbl">视角</span>
+    <span class="grp-lbl" id="grpView">视角</span>
     <button class="btn active" id="tabPublic" onclick="switchView('public')">公开观战</button>
     <button class="btn" id="tabSeat" onclick="switchView('seat')">玩家视角</button>
     <button class="btn" id="tabGod" onclick="switchView('omniscient')">上帝视角</button>
   </div>
   <div class="btn-group">
-    <span class="grp-lbl">视图</span>
+    <span class="grp-lbl" id="grpMode">视图</span>
     <button class="btn" id="btnCapture" onclick="toggleHumanCapture()">同屏对比</button>
   </div>
   <div class="btn-group">
-    <span class="grp-lbl">回放</span>
+    <span class="grp-lbl" id="grpReplay">回放</span>
     <button class="btn" id="btnReplayToggle" onclick="toggleReplayMode()">时间轴</button>
-    <button class="btn" onclick="document.getElementById('replayFileInput').click()">导入</button>
+    <button class="btn" id="btnImportReplay" onclick="document.getElementById('replayFileInput').click()">导入</button>
     <input type="file" id="replayFileInput" accept=".json,.jsonl" style="display:none" onchange="importReplayFile(this)">
-    <button class="btn" onclick="exportReplay()">导出</button>
+    <button class="btn" id="btnExportReplay" onclick="exportReplay()">导出</button>
   </div>
+  <button class="btn danger" id="btnShutdown" onclick="shutdownServer()" title="优雅关闭本地控制台与内嵌游戏服务">关闭服务</button>
+  <button class="btn" id="btnLang" onclick="toggleLang()" aria-label="Toggle language">EN</button>
 </header>
 <div id="mockNotice" hidden style="padding:8px 16px;background:var(--panel-2);color:var(--warn)">
   <span id="mockText">模拟酒桌仅用于接入与流程演示，不代表实机完整胜负结算</span>
@@ -465,53 +490,53 @@ HTML_PAGE = r"""<!doctype html>
 <main>
   <section class="card">
     <div class="card-hd">
-      <span>当前语义画面</span>
+      <span id="lblStageTitle">当前语义画面</span>
       <span class="sub" id="frameMeta">frame - · mode -</span>
     </div>
     <div class="card-body">
       <div class="status-strip">
-        <span class="kv"><span class="k">模式</span><span class="v" id="stMode">-</span></span>
-        <span class="kv"><span class="k">回合</span><span class="v" id="stTurn">-</span></span>
-        <span class="kv"><span class="k">金币</span><span class="v" id="stGold">-</span></span>
-        <span class="kv"><span class="k">视角</span><span class="v" id="stView">公开观战</span></span>
+        <span class="kv"><span class="k" id="lblMode">模式</span><span class="v" id="stMode">-</span></span>
+        <span class="kv"><span class="k" id="lblTurn">回合</span><span class="v" id="stTurn">-</span></span>
+        <span class="kv"><span class="k" id="lblGold">金币</span><span class="v" id="stGold">-</span></span>
+        <span class="kv"><span class="k" id="lblView">视角</span><span class="v" id="stView">公开观战</span></span>
         <span class="badge info" id="stFlag" style="display:none;margin-left:auto"></span>
       </div>
 
       <div class="stage-wrap">
         <div class="compare-stage" id="compareStage">
           <div class="pane human-pane" id="humanPane">
-            <div class="pane-label"><span>人类视角 · 游戏窗口实时采集</span><span>仅浏览器本地渲染 · 零像素传给 AI</span></div>
+            <div class="pane-label"><span id="lblHumanPane">人类视角 · 游戏窗口实时采集</span><span id="lblHumanSub">仅浏览器本地渲染 · 零像素传给 AI</span></div>
             <div class="human-video-box"><video id="humanVideo" autoplay playsinline muted></video></div>
           </div>
 
           <div class="pane ai-pane" id="aiPane">
-            <div class="pane-label"><span>观战数据</span><span id="aiPaneMeta">Information Parity</span></div>
+            <div class="pane-label"><span id="lblAiPane">观战数据</span><span id="aiPaneMeta">Information Parity</span></div>
             <div class="semantic-scroll">
               <div class="summary-bar" id="summaryText">等待连接游戏服务…（点击右上角「接入 AI」可启动游戏、管理 Mod 或直连模型）</div>
 
               <div class="bars" id="barsArea" style="display:none">
                 <div class="meter">
-                  <div class="meter-top"><span>人类玩家</span><span id="pAlc">-</span></div>
+                  <div class="meter-top"><span id="lblPlayerMeter">人类玩家</span><span id="pAlc">-</span></div>
                   <div class="track"><div class="fill" id="pBar" style="width:0%"></div></div>
                 </div>
                 <div class="meter">
-                  <div class="meter-top"><span>恶魔酒保</span><span id="bAlc">-</span></div>
+                  <div class="meter-top"><span id="lblDemonMeter">恶魔酒保</span><span id="bAlc">-</span></div>
                   <div class="track"><div class="fill demon" id="bBar" style="width:0%"></div></div>
                 </div>
               </div>
 
               <div id="glassesArea" style="display:none">
-                <div class="section-title">桌面酒杯</div>
+                <div class="section-title" id="lblGlasses">桌面酒杯</div>
                 <div class="glasses" id="glassesGrid"></div>
               </div>
 
               <div id="handArea" style="display:none">
-                <div class="section-title">手牌（酒诡卡）</div>
+                <div class="section-title" id="lblHand">手牌（酒诡卡）</div>
                 <div class="chips" id="handList"></div>
               </div>
 
               <div id="dialogueArea" style="display:none">
-                <div class="section-title">剧情 / 对话</div>
+                <div class="section-title" id="lblDialogue">剧情 / 对话</div>
                 <div class="dialogue-box" id="dialogueText"></div>
               </div>
 
@@ -526,7 +551,7 @@ HTML_PAGE = r"""<!doctype html>
               </div>
 
               <div id="actionsArea">
-                <div class="section-title">当前可执行动作</div>
+                <div class="section-title" id="lblActions">当前可执行动作</div>
                 <div class="chips" id="actionsList"><span class="chip">暂无</span></div>
               </div>
             </div>
@@ -537,7 +562,7 @@ HTML_PAGE = r"""<!doctype html>
           <div class="json-drawer-hd">
             <span>GameJack 1.0 frame JSON</span>
             <button class="btn" onclick="copyRawJson()" id="btnCopyJson">复制</button>
-            <button class="btn" onclick="toggleRawJson(false)">关闭</button>
+            <button class="btn" id="btnCloseJson" onclick="toggleRawJson(false)">关闭</button>
           </div>
           <pre id="rawJson">{}</pre>
         </div>
@@ -558,12 +583,12 @@ HTML_PAGE = r"""<!doctype html>
         </select>
         <input type="range" id="replaySlider" min="0" max="0" value="0" oninput="seekReplay(Number(this.value))">
         <span class="kv" id="replayInfo">0 / 0</span>
-        <button class="btn resume" onclick="exitReplayMode()">返回实时</button>
+        <button class="btn resume" id="btnExitReplay" onclick="exitReplayMode()">返回实时</button>
         <div class="replay-note" id="replayNote"></div>
       </div>
 
       <div id="eventsArea" class="events-bar">
-        <span class="ev-label">增量事件</span>
+        <span class="ev-label" id="lblEvents">增量事件</span>
         <div class="ev-list" id="eventsList"><span class="ev-empty">本帧无增量事件</span></div>
         <button class="btn" id="btnRawJson" onclick="toggleRawJson()" style="padding:2px 8px;font-size:11px;font-family:var(--mono)">JSON</button>
       </div>
@@ -572,30 +597,45 @@ HTML_PAGE = r"""<!doctype html>
 
   <section class="card">
     <div class="card-hd">
-      <span>AI 操作与指挥 · <span id="thoughtBadge">等待连接</span></span>
+      <span><span id="lblRightTitle">AI 操作与指挥</span> · <span id="thoughtBadge">等待连接</span></span>
       <span class="sub" id="dirMeta">持久指令 0 条</span>
     </div>
     <div class="ctrl-box">
       <div class="ctrl-row">
         <button class="btn danger" id="btnPause" disabled onclick="togglePause()">暂停 AI</button>
-        <button class="btn" onclick="clearDirectives()">清空指令</button>
+        <button class="btn" id="btnClearDir" onclick="clearDirectives()">清空指令</button>
       </div>
       <div class="ctrl-row">
         <input type="text" id="dirInput" placeholder="给 AI 发一句指令（例如：先点新游戏选普通难度）" onkeydown="if(event.key==='Enter')sendDirective()">
-        <label class="chk"><input type="checkbox" id="dirPersist"> 持久</label>
-        <button class="btn primary" onclick="sendDirective()">发送</button>
+        <label class="chk"><input type="checkbox" id="dirPersist"> <span id="lblPersist">持久</span></label>
+        <button class="btn primary" id="btnSendDir" onclick="sendDirective()">发送</button>
       </div>
     </div>
     <div class="feed" id="feed"></div>
+    <div class="wire-panel" id="wirePanel">
+      <div class="wire-hd">
+        <span><span id="lblWireTitle">实时通信日志</span> (<span id="wireCount">0</span>)</span>
+        <div class="wire-actions">
+          <button class="btn active" id="fltAll" onclick="setWireFilter('all')">全部</button>
+          <button class="btn" id="fltFrame" onclick="setWireFilter('frame')">frame</button>
+          <button class="btn" id="fltAction" onclick="setWireFilter('action')">action</button>
+          <button class="btn" id="fltStatus" onclick="setWireFilter('status')">status</button>
+          <button class="btn" id="btnWirePause" onclick="toggleWirePause()">暂停</button>
+          <button class="btn" id="btnWireExport" onclick="exportWireLog()">导出</button>
+          <button class="btn" id="btnWireClear" onclick="clearWireLog()">清空</button>
+        </div>
+      </div>
+      <div class="wire-log" id="wireLog"><div class="wire-empty">等待通信事件…</div></div>
+    </div>
   </section>
 </main>
 
 <div class="modal-backdrop" id="aiModal" onclick="if(event.target===this)closeAiModal()">
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="aiModalTitle">
     <div class="modal-hd">
-      <h2 id="aiModalTitle">接入 AI（API Key 直玩 / MCP 配置）</h2>
-      <button class="btn" onclick="refreshAiConfig()">刷新状态</button>
-      <button class="btn" onclick="closeAiModal()">关闭</button>
+      <h2 id="aiModalTitle">接入 AI（API Key 直玩 / MCP / SDK）</h2>
+      <button class="btn" id="btnRefreshAi" onclick="refreshAiConfig()">刷新状态</button>
+      <button class="btn" id="btnCloseAi" onclick="closeAiModal()">关闭</button>
     </div>
     <div class="modal-bd">
       <div class="modal-status">
@@ -613,6 +653,7 @@ HTML_PAGE = r"""<!doctype html>
         <button class="tab" id="tabCodex" onclick="selectAiTab('codex')">Codex TOML</button>
         <button class="tab" id="tabStdio" onclick="selectAiTab('stdio')">stdio JSON</button>
         <button class="tab" id="tabPrompt" onclick="selectAiTab('prompt')">Prompt</button>
+        <button class="tab" id="tabSdk" onclick="selectAiTab('sdk')">SDK / WS</button>
       </div>
 
       <div class="direct-pane active" id="directAiPane">
@@ -623,7 +664,7 @@ HTML_PAGE = r"""<!doctype html>
         <div class="driver-err" id="aiDriverErr"></div>
         <div class="modal-grid2">
           <div class="modal-field">
-            <label for="aiPreset">模型厂商预设</label>
+            <label for="aiPreset" id="lblPreset">模型厂商预设</label>
             <div class="modal-row">
               <select id="aiPreset" onchange="onAiPresetChange()">
                 <option value="deepseek">DeepSeek</option>
@@ -631,12 +672,13 @@ HTML_PAGE = r"""<!doctype html>
                 <option value="gemini">Google Gemini</option>
                 <option value="anthropic">Anthropic Claude</option>
                 <option value="openrouter">OpenRouter</option>
+                <option value="lmstudio">LM Studio (本地免 Key)</option>
                 <option value="custom">自定义 OpenAI 兼容</option>
               </select>
             </div>
           </div>
           <div class="modal-field">
-            <label for="aiApiType">接口协议</label>
+            <label for="aiApiType" id="lblApiType">接口协议</label>
             <div class="modal-row">
               <select id="aiApiType">
                 <option value="openai">OpenAI 兼容 (/chat/completions)</option>
@@ -653,7 +695,7 @@ HTML_PAGE = r"""<!doctype html>
             </div>
           </div>
           <div class="modal-field">
-            <label for="aiModel">模型名 (Model)</label>
+            <label for="aiModel" id="lblModel">模型名 (Model)</label>
             <div class="modal-row">
               <input type="text" id="aiModel" list="aiModelList" placeholder="deepseek-chat">
               <datalist id="aiModelList"></datalist>
@@ -661,14 +703,14 @@ HTML_PAGE = r"""<!doctype html>
           </div>
         </div>
         <div class="modal-field">
-          <label for="aiApiKey">API Key（仅保存在当前进程内存，不写盘、不入 Git/回放）</label>
+          <label for="aiApiKey" id="lblApiKey">API Key（仅保存在当前进程内存，不写盘、不入 Git/回放）</label>
           <div class="modal-row">
             <input type="password" id="aiApiKey" placeholder="sk-..." autocomplete="off">
             <button class="btn" id="btnToggleApiKey" onclick="toggleAiApiKey()">显示</button>
           </div>
         </div>
         <div class="modal-field">
-          <label for="srvThoughts">AI 思考与意图（入座前设置）</label>
+          <label for="srvThoughts" id="lblThoughts">AI 思考与意图（入座前设置）</label>
           <div class="modal-row">
             <select id="srvThoughts" disabled onchange="saveThoughtPolicy()">
               <option value="off">关闭（默认）</option>
@@ -679,11 +721,11 @@ HTML_PAGE = r"""<!doctype html>
           <small id="thoughtHint" role="status">正在读取展示设置…</small>
         </div>
         <details id="aiAdvDetails" style="border:1px solid var(--border);border-radius:8px;padding:8px 10px;background:rgba(15,23,42,.35)">
-          <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--muted);user-select:none">高级设置（协议容错 / 高危保护 / AI 性格与观战节奏）</summary>
+          <summary id="lblAdvSummary" style="cursor:pointer;font-size:12px;font-weight:600;color:var(--muted);user-select:none">高级设置（协议容错 / 高危保护 / AI 性格与观战节奏）</summary>
           <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px">
             <div class="modal-grid2">
               <div class="modal-field">
-                <label for="srvErrRecovery">错误恢复模式（下次入座生效）</label>
+                <label for="srvErrRecovery" id="lblErrRecovery">错误恢复模式（下次入座生效）</label>
                 <div class="modal-row">
                   <select id="srvErrRecovery" onchange="saveServerOptions()">
                     <option value="legal_list">容错 · 附合法动作表（默认）</option>
@@ -693,15 +735,15 @@ HTML_PAGE = r"""<!doctype html>
                 </div>
               </div>
               <div class="modal-field">
-                <label>安全保护（对所有 AI 生效）</label>
+                <label id="lblSecGuard">安全保护（对所有 AI 生效）</label>
                 <div class="modal-row" style="height:32px;align-items:center">
-                  <label class="chk" style="font-size:12px"><input type="checkbox" id="srvDestructiveGuard" checked onchange="saveServerOptions()"> 高危菜单保护（拦截删除存档等）</label>
+                  <label class="chk" style="font-size:12px"><input type="checkbox" id="srvDestructiveGuard" checked onchange="saveServerOptions()"> <span id="lblGuardChk">高危菜单保护（拦截删除存档等）</span></label>
                 </div>
               </div>
             </div>
             <div class="modal-grid2">
               <div class="modal-field">
-                <label for="aiPersona">AI 性格预设</label>
+                <label for="aiPersona" id="lblPersona">AI 性格预设</label>
                 <div class="modal-row">
                   <select id="aiPersona" onchange="onAiPersonaChange()">
                     <option value="default">标准策略（默认）</option>
@@ -712,7 +754,7 @@ HTML_PAGE = r"""<!doctype html>
                 </div>
               </div>
               <div class="modal-field">
-                <label for="aiStepDelay">出招节奏 / 记忆轮数</label>
+                <label for="aiStepDelay" id="lblPace">出招节奏 / 记忆轮数</label>
                 <div class="modal-row">
                   <select id="aiStepDelay" title="每步出招间隔">
                     <option value="0.15">极速 (0.15s)</option>
@@ -728,18 +770,18 @@ HTML_PAGE = r"""<!doctype html>
               </div>
             </div>
             <div class="modal-field">
-              <label for="aiMaxFailures">连续失败后自动暂停（严格模式首次出错即停）</label>
+              <label for="aiMaxFailures" id="lblMaxFail">连续失败后自动暂停（严格模式首次出错即停）</label>
               <input type="number" id="aiMaxFailures" min="1" max="100" value="5">
             </div>
             <div class="modal-field">
-              <label for="aiSystemPrompt">自定义系统提示词（留空则沿用上方性格预设）</label>
+              <label for="aiSystemPrompt" id="lblSysPrompt">自定义系统提示词（留空则沿用上方性格预设）</label>
               <textarea id="aiSystemPrompt" rows="2" placeholder="可选：自定义 AI 性格、解说口吻或策略偏好…" style="width:100%;resize:vertical;background:#090d16;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-size:12px;font-family:inherit"></textarea>
             </div>
             <div id="srvOptHint" style="font-size:11px;color:var(--muted);min-height:14px"></div>
           </div>
         </details>
         <div class="modal-ft">
-          <span>右侧显示动作和用量。开启思考展示后，观众还可查看 AI 提供的简短说明。</span>
+          <span id="lblModalFooter">右侧显示动作和用量。开启思考展示后，观众还可查看 AI 提供的简短说明。</span>
           <div style="display:flex;gap:6px;flex-shrink:0">
             <button class="btn danger" id="btnStopBuiltinAi" onclick="stopBuiltinAi()" style="display:none">停止 AI</button>
             <button class="btn primary" id="btnStartBuiltinAi" onclick="startBuiltinAi()">启动内置 AI</button>
@@ -748,7 +790,7 @@ HTML_PAGE = r"""<!doctype html>
       </div>
 
       <div class="mcp-pane" id="mcpAiPane">
-        <p>外部客户端通过 GameJack 1.0 SDK 的 stdio 工具接入。请先停止内置 AI，避免占用同一席位。网页指令与暂停仅控制内置 AI。</p>
+        <p id="mcpDesc">外部客户端通过 GameJack 1.0 SDK 的 stdio 工具或原生 WebSocket 接入。请先停止/退出内置 AI，避免占用同一席位。网页指令与暂停仅控制内置 AI。</p>
         <div class="modal-code">
           <pre id="aiConfigCode"></pre>
         </div>
@@ -778,6 +820,314 @@ let lastIntent = '';
 let humanStream = null;
 let lastRenderedFrame = null;
 let liveLatestFrame = null;
+let serverShutDown = false;
+let uiLang = 'zh';
+let lastDriverStatus = null;
+let lastThoughtPolicyData = null;
+
+try {
+  if (typeof localStorage !== 'undefined') {
+    const savedLang = localStorage.getItem('pukey_gj_lang');
+    if (savedLang === 'en' || savedLang === 'zh') uiLang = savedLang;
+  }
+} catch {}
+
+const I18N = {
+  zh: {
+    brandTitle: '酒鬼女神的酒诡 — GameJack 旁观与人类指挥台',
+    brandSub: 'GameJack 1.0 · 仅传递游戏数据，无画面上传',
+    btnConnectAi: '接入 AI',
+    btnQuitAi: '让 AI 退出',
+    btnShutdown: '关闭服务',
+    btnLang: 'EN',
+    grpView: '视角',
+    tabPublic: '公开观战',
+    tabSeat: '玩家视角',
+    tabGod: '上帝视角',
+    grpMode: '视图',
+    btnCapture: '同屏对比',
+    btnCaptureStop: '停止对比',
+    grpReplay: '回放',
+    btnReplayToggle: '时间轴',
+    btnReplayExit: '退出回放',
+    btnImportReplay: '导入',
+    btnExportReplay: '导出',
+    lblStageTitle: '当前语义画面',
+    lblMode: '模式',
+    lblTurn: '回合',
+    lblGold: '金币',
+    lblView: '视角',
+    lblHumanPane: '人类视角 · 游戏窗口实时采集',
+    lblHumanSub: '仅浏览器本地渲染 · 零像素传给 AI',
+    lblAiPane: '观战数据',
+    lblPlayerMeter: '人类玩家',
+    lblDemonMeter: '恶魔酒保',
+    lblGlasses: '桌面酒杯',
+    lblHand: '手牌（酒诡卡）',
+    lblDialogue: '剧情 / 对话',
+    lblActions: '当前可执行动作',
+    lblEvents: '增量事件',
+    btnCopyJson: '复制',
+    btnCloseJson: '关闭',
+    btnExitReplay: '返回实时',
+    lblRightTitle: 'AI 操作与指挥',
+    btnPause: '暂停 AI',
+    btnResume: '继续 AI',
+    btnClearDir: '清空指令',
+    dirPlaceholder: '给 AI 发一句指令（例如：先点新游戏选普通难度）',
+    lblPersist: '持久',
+    btnSendDir: '发送',
+    lblWireTitle: '实时通信日志',
+    fltAll: '全部',
+    wirePause: '暂停',
+    wireResume: '继续',
+    wireExport: '导出',
+    wireClear: '清空',
+    wireEmpty: '等待通信事件…',
+    aiModalTitle: '接入 AI（API Key 直玩 / MCP / SDK）',
+    btnRefreshAi: '刷新状态',
+    btnCloseAi: '关闭',
+    btnLaunchGame: '启动游戏',
+    btnInstallMod: '安装 Mod',
+    btnUninstallMod: '卸载 Mod',
+    tabDirect: 'API Key 直玩',
+    tabCodex: 'Codex TOML',
+    tabStdio: 'stdio JSON',
+    tabPrompt: 'Prompt',
+    tabSdk: 'SDK / WS',
+    lblPreset: '模型厂商预设',
+    lblApiType: '接口协议',
+    lblModel: '模型名 (Model)',
+    lblApiKey: 'API Key（仅保存在当前进程内存，不写盘、不入 Git/回放）',
+    lblThoughts: 'AI 思考与意图（入座前设置）',
+    lblAdvSummary: '高级设置（协议容错 / 高危保护 / AI 性格与观战节奏）',
+    lblErrRecovery: '错误恢复模式（下次入座生效）',
+    lblSecGuard: '安全保护（对所有 AI 生效）',
+    lblGuardChk: '高危菜单保护（拦截删除存档等）',
+    lblPersona: 'AI 性格预设',
+    lblPace: '出招节奏 / 记忆轮数',
+    lblMaxFail: '连续失败后自动暂停（严格模式首次出错即停）',
+    lblSysPrompt: '自定义系统提示词（留空则沿用上方性格预设）',
+    lblModalFooter: '右侧显示动作和用量。开启思考展示后，观众还可查看 AI 提供的简短说明。',
+    btnStopBuiltinAi: '停止 AI',
+    btnStartBuiltinAi: '启动内置 AI',
+    btnRestartBuiltinAi: '重新启动',
+    mcpDesc: '外部客户端通过 GameJack 1.0 SDK 的 stdio 工具或原生 WebSocket 接入。请先停止/退出内置 AI，避免占用同一席位。网页指令与暂停仅控制内置 AI。',
+    btnCopyConfig: '复制当前配置',
+    shutdownConfirm: '确定要关闭本地控制台和内嵌游戏服务吗？（关闭后需重新运行 start.bat 启动）',
+    serverStopped: '服务已关闭',
+    aiQuitDone: '已停止内置 AI 并释放玩家席位',
+    aiQuitFail: '让 AI 退出失败',
+    keyOptional: '本地服务可留空 (Optional)',
+    viewNames: {public: '公开观战', seat: '玩家视角', omniscient: '上帝视角'},
+    driverLabels: {'未接入': '未接入', '运行中': '运行中', '已暂停': '已暂停', '异常': '异常'},
+    thoughtLabels: {off: '思考关闭', restricted: '思考仅授权可见', public: '思考公开', ext: '外接服务'},
+  },
+  en: {
+    brandTitle: 'PUKEY GODDESS — GameJack Spectator & Command Deck',
+    brandSub: 'GameJack 1.0 · Semantic-only stream, zero pixels sent to AI',
+    btnConnectAi: 'Connect AI',
+    btnQuitAi: 'Quit AI',
+    btnShutdown: 'Shutdown',
+    btnLang: '中文',
+    grpView: 'View',
+    tabPublic: 'Public',
+    tabSeat: 'Seat',
+    tabGod: 'Omniscient',
+    grpMode: 'Split',
+    btnCapture: 'Compare',
+    btnCaptureStop: 'Stop Split',
+    grpReplay: 'Replay',
+    btnReplayToggle: 'Timeline',
+    btnReplayExit: 'Exit Replay',
+    btnImportReplay: 'Import',
+    btnExportReplay: 'Export',
+    lblStageTitle: 'Live Semantic View',
+    lblMode: 'Mode',
+    lblTurn: 'Turn',
+    lblGold: 'Coins',
+    lblView: 'View',
+    lblHumanPane: 'Human View · Local Window Capture',
+    lblHumanSub: 'Rendered locally in browser · 0 pixels sent to AI',
+    lblAiPane: 'Spectator Data',
+    lblPlayerMeter: 'Player',
+    lblDemonMeter: 'Demon Bartender',
+    lblGlasses: 'Table Glasses',
+    lblHand: 'Hand (Trick Cards)',
+    lblDialogue: 'Dialogue',
+    lblActions: 'Legal Actions',
+    lblEvents: 'Events',
+    btnCopyJson: 'Copy',
+    btnCloseJson: 'Close',
+    btnExitReplay: 'Back to Live',
+    lblRightTitle: 'AI Control & Feed',
+    btnPause: 'Pause AI',
+    btnResume: 'Resume AI',
+    btnClearDir: 'Clear',
+    dirPlaceholder: 'Send a directive to built-in AI (e.g. play cautiously)',
+    lblPersist: 'Persist',
+    btnSendDir: 'Send',
+    lblWireTitle: 'Live Wire Log',
+    fltAll: 'All',
+    wirePause: 'Pause',
+    wireResume: 'Resume',
+    wireExport: 'Export',
+    wireClear: 'Clear',
+    wireEmpty: 'Waiting for wire events…',
+    aiModalTitle: 'Connect AI (API Key / MCP / SDK)',
+    btnRefreshAi: 'Refresh',
+    btnCloseAi: 'Close',
+    btnLaunchGame: 'Launch Game',
+    btnInstallMod: 'Install Mod',
+    btnUninstallMod: 'Uninstall Mod',
+    tabDirect: 'API Key Direct',
+    tabCodex: 'Codex TOML',
+    tabStdio: 'stdio JSON',
+    tabPrompt: 'Prompt',
+    tabSdk: 'SDK / WS',
+    lblPreset: 'Provider Preset',
+    lblApiType: 'API Protocol',
+    lblModel: 'Model',
+    lblApiKey: 'API Key (RAM only, never written to disk or replays)',
+    lblThoughts: 'AI Thoughts & Intent (set before joining)',
+    lblAdvSummary: 'Advanced (Error Recovery / Destructive Guard / Persona & Pace)',
+    lblErrRecovery: 'Error Recovery (next join)',
+    lblSecGuard: 'Safety Guard (all AIs)',
+    lblGuardChk: 'Block destructive menu buttons (e.g. Delete Save)',
+    lblPersona: 'AI Persona',
+    lblPace: 'Step Delay / Memory Turns',
+    lblMaxFail: 'Auto-pause after consecutive failures',
+    lblSysPrompt: 'Custom System Prompt (blank = use persona preset)',
+    lblModalFooter: 'Actions & token usage appear on the right. Notes show only when enabled.',
+    btnStopBuiltinAi: 'Stop AI',
+    btnStartBuiltinAi: 'Start Built-in AI',
+    btnRestartBuiltinAi: 'Restart AI',
+    mcpDesc: 'Connect external clients via GameJack 1.0 SDK stdio MCP or raw WebSocket. Stop/Quit built-in AI first to free the seat.',
+    btnCopyConfig: 'Copy Config',
+    shutdownConfirm: 'Shut down the local dashboard and embedded game server? (Re-run start.bat to restart.)',
+    serverStopped: 'Server stopped',
+    aiQuitDone: 'Stopped built-in AI and freed player seats',
+    aiQuitFail: 'Quit AI failed',
+    keyOptional: 'Optional for local server',
+    viewNames: {public: 'Public', seat: 'Seat', omniscient: 'Omniscient'},
+    driverLabels: {'未接入': 'Idle', '运行中': 'Running', '已暂停': 'Paused', '异常': 'Error'},
+    thoughtLabels: {off: 'Thoughts Off', restricted: 'Restricted', public: 'Thoughts Public', ext: 'External Server'},
+  },
+};
+
+function tr() { return I18N[uiLang] || I18N.zh; }
+
+function applyLang() {
+  const t = tr();
+  const ids = [
+    'brandTitle', 'brandSub', 'btnConnectAi', 'btnQuitAi', 'btnShutdown', 'btnLang',
+    'grpView', 'tabPublic', 'tabSeat', 'tabGod', 'grpMode', 'grpReplay',
+    'btnImportReplay', 'btnExportReplay', 'lblStageTitle', 'lblMode', 'lblTurn', 'lblGold', 'lblView',
+    'lblHumanPane', 'lblHumanSub', 'lblAiPane', 'lblPlayerMeter', 'lblDemonMeter',
+    'lblGlasses', 'lblHand', 'lblDialogue', 'lblActions', 'lblEvents',
+    'btnCopyJson', 'btnCloseJson', 'btnExitReplay', 'lblRightTitle', 'btnClearDir',
+    'lblPersist', 'btnSendDir', 'lblWireTitle', 'fltAll', 'aiModalTitle',
+    'btnRefreshAi', 'btnCloseAi', 'btnLaunchGame', 'btnInstallMod', 'btnUninstallMod',
+    'tabDirect', 'tabCodex', 'tabStdio', 'tabPrompt', 'tabSdk',
+    'lblPreset', 'lblApiType', 'lblModel', 'lblApiKey', 'lblThoughts',
+    'lblAdvSummary', 'lblErrRecovery', 'lblSecGuard', 'lblGuardChk', 'lblPersona',
+    'lblPace', 'lblMaxFail', 'lblSysPrompt', 'lblModalFooter', 'btnStopBuiltinAi',
+    'mcpDesc', 'btnCopyConfig',
+  ];
+  for (const id of ids) {
+    const node = document.getElementById(id);
+    if (node && t[id] != null) node.textContent = t[id];
+  }
+  document.getElementById('dirInput').placeholder = t.dirPlaceholder;
+  document.getElementById('btnCapture').textContent = humanStream ? t.btnCaptureStop : t.btnCapture;
+  document.getElementById('btnReplayToggle').textContent = replayMode ? t.btnReplayExit : t.btnReplayToggle;
+  document.getElementById('btnWirePause').textContent = wirePaused ? t.wireResume : t.wirePause;
+  document.getElementById('btnWireExport').textContent = t.wireExport;
+  document.getElementById('btnWireClear').textContent = t.wireClear;
+  document.getElementById('stView').textContent = t.viewNames[currentView] || t.viewNames.public;
+  if (lastDriverStatus) renderDriverStatus(lastDriverStatus);
+  else {
+    document.getElementById('btnPause').textContent = isPaused ? t.btnResume : t.btnPause;
+    document.getElementById('btnStartBuiltinAi').textContent = t.btnStartBuiltinAi;
+  }
+  if (lastThoughtPolicyData) renderThoughtPolicy(lastThoughtPolicyData);
+  if (aiTab !== 'direct') renderAiSnippet();
+  renderWireLog();
+  try {
+    if (document.documentElement) document.documentElement.lang = uiLang === 'en' ? 'en' : 'zh-CN';
+  } catch {}
+}
+
+function toggleLang() {
+  uiLang = uiLang === 'zh' ? 'en' : 'zh';
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem('pukey_gj_lang', uiLang);
+  } catch {}
+  applyLang();
+}
+
+/* ---- Live Wire Log ---- */
+let wireEntries = [];
+let wireFilter = 'all';
+let wirePaused = false;
+
+function pushWireLog(cat, summary, rawObj) {
+  if (wirePaused) return;
+  const now = new Date();
+  const pad = n => String(n).padStart(2, '0');
+  const ts = `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+  wireEntries.unshift({ts, cat, summary, raw: rawObj});
+  if (wireEntries.length > 200) wireEntries.pop();
+  renderWireLog();
+}
+
+function renderWireLog() {
+  const countEl = document.getElementById('wireCount');
+  const box = document.getElementById('wireLog');
+  if (!box || !countEl) return;
+  const list = wireFilter === 'all' ? wireEntries : wireEntries.filter(e => e.cat === wireFilter);
+  countEl.textContent = String(list.length);
+  if (!list.length) {
+    box.innerHTML = `<div class="wire-empty">${esc(tr().wireEmpty)}</div>`;
+    return;
+  }
+  box.innerHTML = list.slice(0, 100).map(e =>
+    `<div class="wire-row"><span class="wire-ts">${esc(e.ts)}</span><span class="wire-tag ${esc(e.cat)}">${esc(e.cat)}</span><span>${esc(e.summary)}</span></div>`
+  ).join('');
+}
+
+function setWireFilter(flt) {
+  wireFilter = flt;
+  document.getElementById('fltAll').classList.toggle('active', flt === 'all');
+  document.getElementById('fltFrame').classList.toggle('active', flt === 'frame');
+  document.getElementById('fltAction').classList.toggle('active', flt === 'action');
+  document.getElementById('fltStatus').classList.toggle('active', flt === 'status');
+  renderWireLog();
+}
+
+function toggleWirePause() {
+  wirePaused = !wirePaused;
+  const btn = document.getElementById('btnWirePause');
+  btn.textContent = wirePaused ? tr().wireResume : tr().wirePause;
+  btn.classList.toggle('active', wirePaused);
+}
+
+function clearWireLog() {
+  wireEntries = [];
+  renderWireLog();
+}
+
+function exportWireLog() {
+  if (typeof Blob === 'undefined' || typeof URL === 'undefined') return;
+  const lines = wireEntries.slice().reverse().map(e => JSON.stringify({ts: e.ts, cat: e.cat, summary: e.summary, data: e.raw}));
+  const blob = new Blob([lines.join('\n') + (lines.length ? '\n' : '')], {type: 'application/x-ndjson'});
+  const obj = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = obj;
+  link.download = 'pukey_gj_wire_log.jsonl';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(obj), 1000);
+}
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -914,6 +1264,46 @@ async function togglePause() {
   });
   const data = await res.json();
   if (data.status) renderDriverStatus(data.status);
+}
+
+async function quitAi() {
+  const btn = document.getElementById('btnQuitAi');
+  btn.disabled = true;
+  try {
+    const res = await webFetch('/ai/quit', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+    const data = await res.json();
+    if (!res.ok || data.ok === false) throw new Error(data.error || tr().aiQuitFail);
+    if (data.status) renderDriverStatus(data.status);
+    const detail = `${tr().aiQuitDone}${data.disconnected ? ` (${data.disconnected})` : ''}`;
+    addFeed('directive', 'AI', detail);
+    pushWireLog('status', detail, {disconnected: data.disconnected, released: data.released});
+    refreshServerOptions();
+  } catch (err) {
+    addFeed('directive', tr().aiQuitFail, String(err));
+    pushWireLog('status', `${tr().aiQuitFail}: ${err}`, {error: String(err)});
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function shutdownServer() {
+  if (typeof window !== 'undefined' && window.confirm && !window.confirm(tr().shutdownConfirm)) return;
+  const btn = document.getElementById('btnShutdown');
+  btn.disabled = true;
+  try {
+    const res = await webFetch('/server/shutdown', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+    const data = await res.json();
+    if (!res.ok || data.ok === false) throw new Error(data.error || 'Shutdown failed');
+    serverShutDown = true;
+    const b = document.getElementById('connBadge');
+    b.textContent = tr().serverStopped;
+    b.className = 'badge warn';
+    addFeed('directive', 'System', tr().serverStopped);
+    pushWireLog('status', tr().serverStopped, data);
+  } catch (err) {
+    btn.disabled = false;
+    addFeed('directive', 'Shutdown', String(err));
+  }
 }
 
 async function resetMock() {
@@ -1316,7 +1706,7 @@ function applyAiPresetFields(key, forceModel) {
   if (forceModel || !document.getElementById('aiModel').value.trim()) {
     document.getElementById('aiModel').value = p.model || '';
   }
-  document.getElementById('aiApiKey').placeholder = 'sk-...';
+  document.getElementById('aiApiKey').placeholder = p.needs_key === false ? tr().keyOptional : 'sk-...';
 }
 
 function onAiPresetChange() {
@@ -1337,23 +1727,30 @@ function toggleAiApiKey() {
 
 function renderDriverStatus(st) {
   if (!st) return;
+  lastDriverStatus = st;
   const label = st.label;
+  const displayLabel = uiLang === 'en' ? (tr().driverLabels[label] || label) : label;
   const reason = st.last_error || (st.paused ? st.pause_reason : '') || '';
   const badge = document.getElementById('aiDriverBadge');
   const top = document.getElementById('pauseBadge');
-  badge.textContent = label + (st.running ? ' · ' + (st.model || st.provider) : '');
-  top.textContent = 'AI ' + label;
+  badge.textContent = displayLabel + (st.running ? ' · ' + (st.model || st.provider) : '');
+  if (uiLang === 'en') {
+    top.textContent = 'AI ' + displayLabel;
+  } else {
+    top.textContent = 'AI ' + label;
+  }
   top.title = reason;
   top.className = badge.className = 'badge ' + (label === '运行中' ? 'ok' : 'warn');
   isPaused = !!(st.running && st.paused);
   const btn = document.getElementById('btnPause');
   btn.disabled = !st.running;
-  btn.textContent = isPaused ? '继续 AI' : '暂停 AI';
+  btn.textContent = isPaused ? tr().btnResume : tr().btnPause;
   btn.className = isPaused ? 'btn resume' : 'btn danger';
-  document.getElementById('aiDriverStats').textContent =
-    `轮次 ${st.turns ?? 0} · 输入 ${st.in_tokens ?? 0} tok · 输出 ${st.out_tokens ?? 0} tok`;
+  document.getElementById('aiDriverStats').textContent = uiLang === 'en'
+    ? `Turns ${st.turns ?? 0} · In ${st.in_tokens ?? 0} tok · Out ${st.out_tokens ?? 0} tok`
+    : `轮次 ${st.turns ?? 0} · 输入 ${st.in_tokens ?? 0} tok · 输出 ${st.out_tokens ?? 0} tok`;
   document.getElementById('btnStopBuiltinAi').style.display = st.running ? 'inline-block' : 'none';
-  document.getElementById('btnStartBuiltinAi').textContent = st.running ? '重新启动' : '启动内置 AI';
+  document.getElementById('btnStartBuiltinAi').textContent = st.running ? tr().btnRestartBuiltinAi : tr().btnStartBuiltinAi;
   const errEl = document.getElementById('aiDriverErr');
   if (reason) {
     errEl.style.display = 'block';
@@ -1374,18 +1771,25 @@ function onAiPersonaChange() {
 
 let thoughtPolicy = null;
 function renderThoughtPolicy(data) {
+  lastThoughtPolicyData = data;
   thoughtPolicy = data.expose_thoughts ?? null;
-  const labels = {off:'思考关闭', restricted:'思考仅授权可见', public:'思考公开'};
+  const labels = tr().thoughtLabels;
   const select = document.getElementById('srvThoughts');
   select.value = thoughtPolicy || 'off';
   select.disabled = !data.managed || data.strict_isolation;
   document.getElementById('restrictedThoughts').disabled = !data.can_restrict;
-  document.getElementById('thoughtBadge').textContent = labels[thoughtPolicy] || '外接服务';
-  document.getElementById('thoughtHint').textContent = data.strict_isolation ? '严格隔离已锁定，禁止展示。'
-    : !data.managed ? '展示权限由外接游戏服务管理。'
-    : thoughtPolicy === 'public' ? '所有观众均可查看并录制。请勿在指令中填写敏感信息。'
-    : thoughtPolicy === 'restricted' ? '切换到已授权的玩家或上帝视角查看。'
-    : '关闭时内置 AI 不请求思考与意图。切换展示范围会清空当前时间轴。';
+  document.getElementById('thoughtBadge').textContent = labels[thoughtPolicy] || labels.ext;
+  document.getElementById('thoughtHint').textContent = uiLang === 'en'
+    ? (data.strict_isolation ? 'Locked off by strict isolation.'
+      : !data.managed ? 'Managed by the external GameJack server.'
+      : thoughtPolicy === 'public' ? 'Visible to all observers (including unauthenticated). Avoid secrets in directives.'
+      : thoughtPolicy === 'restricted' ? 'Switch to an authorized Seat or Omniscient view to inspect notes.'
+      : 'Built-in AI does not request commentary when off. Switching clears the timeline.')
+    : (data.strict_isolation ? '严格隔离已锁定，禁止展示。'
+      : !data.managed ? '展示权限由外接游戏服务管理。'
+      : thoughtPolicy === 'public' ? '所有观众均可查看并录制。请勿在指令中填写敏感信息。'
+      : thoughtPolicy === 'restricted' ? '切换到已授权的玩家或上帝视角查看。'
+      : '关闭时内置 AI 不请求思考与意图。切换展示范围会清空当前时间轴。');
 }
 
 async function saveThoughtPolicy() {
@@ -1515,6 +1919,8 @@ async function stopBuiltinAi() {
 function renderAiSnippet() {
   const command = aiCfg.command || 'gj';
   const args = aiCfg.args || ['mcp'];
+  const wsUri = aiCfg.ws_uri || 'ws://127.0.0.1:8767';
+  const httpBase = wsUri.replace(/^ws(s?):\/\//, 'http$1://');
   const hint = document.getElementById('aiConfigHint');
   let txt;
   if (aiTab === 'prompt') {
@@ -1525,13 +1931,42 @@ function renderAiSnippet() {
       '调用 gamejack_act 时明确填写决策帧的 seq、动作 name 和 params。选杯用 pick_cup。',
       '如果动作被拒绝，先读取最新状态。连续失败时停止并说明原因。'
     ].join('\n');
-    hint.textContent = '复制给接入 MCP 的客户端。';
+    hint.textContent = uiLang === 'en' ? 'Paste into any GameJack MCP client.' : '复制给接入 MCP 的客户端。';
+  } else if (aiTab === 'sdk') {
+    txt = [
+      '# 1. Python SDK (GameJackClient)',
+      'import asyncio',
+      'from gamejack import GameJackClient',
+      '',
+      'async def main():',
+      `    async with GameJackClient(${JSON.stringify(wsUri)}) as client:`,
+      '        joined = await client.connect(name="my-agent")',
+      '        frame = await client.recv_frame()',
+      '        ack = await client.act("pick_cup", {"cup": "mid"}, seq=frame["seq"])',
+      '        print(ack)',
+      '',
+      'asyncio.run(main())',
+      '',
+      '# 2. Raw WebSocket v1.0 JSON',
+      `# WS:   ${wsUri}`,
+      `# HTTP: ${httpBase}/health  |  /query/state  |  /query/hand  (Authorization: Bearer <token>)`,
+      '{"type":"join","v":"1.0","name":"my-agent"}',
+      '{"type":"action","id":"a1","seq":1,"name":"pick_cup","params":{"cup":"mid"}}',
+      '',
+      '# 3. Black-box conformance check (on an empty room)',
+      `gj check ${wsUri} --players 1`,
+    ].join('\n');
+    hint.textContent = uiLang === 'en'
+      ? 'Works with Python SDK or any language WebSocket client.'
+      : '适用于自写 Python Agent、启发式脚本或任意语言原生 WebSocket 客户端。';
   } else {
     txt = aiTab === 'codex'
       ? ['[mcp_servers.gamejack_pukey]', 'command = ' + JSON.stringify(command),
          'args = ' + JSON.stringify(args)].join('\n')
       : JSON.stringify({mcpServers: {gamejack_pukey: {command, args}}}, null, 2);
-    hint.textContent = command === 'gj' ? '需在客户端环境中安装 GameJack 1.0 SDK。' : '使用当前 Python 环境中的 GameJack 1.0 SDK。';
+    hint.textContent = command === 'gj'
+      ? (uiLang === 'en' ? 'Requires GameJack 1.0 SDK installed in the client environment.' : '需在客户端环境中安装 GameJack 1.0 SDK。')
+      : (uiLang === 'en' ? 'Uses the GameJack 1.0 SDK from the current Python environment.' : '使用当前 Python 环境中的 GameJack 1.0 SDK。');
   }
   document.getElementById('aiConfigCode').textContent = txt;
 }
@@ -1543,6 +1978,7 @@ function selectAiTab(tab) {
   document.getElementById('tabCodex').classList.toggle('active', tab === 'codex');
   document.getElementById('tabStdio').classList.toggle('active', tab === 'stdio');
   document.getElementById('tabPrompt').classList.toggle('active', tab === 'prompt');
+  document.getElementById('tabSdk').classList.toggle('active', tab === 'sdk');
   document.getElementById('directAiPane').classList.toggle('active', isDirect);
   document.getElementById('mcpAiPane').classList.toggle('active', !isDirect);
   if (!isDirect) renderAiSnippet();
@@ -1686,6 +2122,8 @@ function clearTimeline() {
   toggleRawJson(false);
   document.getElementById('rawJson').textContent = '{}';
   document.getElementById('feed').replaceChildren();
+  wireEntries = [];
+  renderWireLog();
   lastIntent = '';
   renderFrame({seq:0, phase:'waiting', view:currentView, state:{}, actions:[]});
 }
@@ -1699,22 +2137,32 @@ function onDashboardEvent(msg) {
       document.getElementById('resetRoom').textContent = '重置模拟酒吧';
     }
     clearTimeline();
+    pushWireLog('status', `hello (${msg.mock ? 'mock:' + (msg.scenario || 'duel') : 'live'})`, msg);
   } else if (msg.type === 'thought_policy') {
     renderThoughtPolicy(msg);
+    pushWireLog('status', `thought_policy=${msg.expose_thoughts || 'off'}`, msg);
   } else if (msg.type === 'status') {
     const b = document.getElementById('connBadge');
     b.textContent = msg.text || (msg.connected ? '已连接' : '断开');
     b.className = 'badge ' + (msg.connected ? 'ok' : 'warn');
+    pushWireLog('status', msg.text || (msg.connected ? 'connected' : 'disconnected'), msg);
   } else if (msg.type === 'view_mode') {
     renderViewTabs(msg.view || 'public');
+    pushWireLog('status', `view=${msg.view || 'public'}`, msg);
   } else if (msg.type === 'driver_status') {
     renderDriverStatus(msg.data);
+    pushWireLog('status', `driver=${msg.data?.label || '-'}`, msg.data);
   } else if (msg.type === 'clear') {
     clearTimeline();
   } else if (msg.type === 'state' && msg.frame) {
     if (msg.frame.phase === 'waiting' && msg.frame.seq === 0) clearTimeline();
     else document.getElementById('resetHint').textContent = '';
     liveLatestFrame = msg.frame;
+    pushWireLog(
+      'frame',
+      `#${msg.frame.seq ?? '-'} [${msg.frame.state?.mode || msg.frame.phase || 'playing'}] ${msg.frame.state?.summary || ''}`.trim(),
+      {seq: msg.frame.seq, phase: msg.frame.phase, view: msg.frame.view, mode: msg.frame.state?.mode}
+    );
     for (const seat of Object.keys({...msg.frame.thoughts, ...msg.frame.intents})) {
       addFeed('thought', seat + ' · #' + msg.frame.seq, msg.frame.thoughts?.[seat] || '', msg.frame.intents?.[seat] || '');
     }
@@ -1753,6 +2201,7 @@ function onDashboardEvent(msg) {
     const fallback = (!intent && !thought && !execText) ? (d.reason || d.text || JSON.stringify(d)) : '';
     const isAct = !!d.action;
     addFeed(isAct ? 'action' : 'thought', metaParts.join(' · '), thought || fallback, intent, execText, sameIntent, d.outcome || null);
+    pushWireLog('action', `${d.action || d.tool || 'note'} ${d.outcome?.summary || ''}`.trim(), d);
   } else if (msg.type === 'directive' && msg.data) {
     const d = msg.data;
     if (typeof d.persistent_count === 'number') {
@@ -1760,6 +2209,7 @@ function onDashboardEvent(msg) {
       document.getElementById('dirMeta').textContent = `持久指令 ${persistCount} 条`;
     }
     addFeed('directive', `人类指令 #${d.id}${d.persistent ? '（持久）' : '（单次）'}`, d.text);
+    pushWireLog('status', `directive #${d.id}: ${d.text}`, d);
   } else if (msg.type === 'directives_cleared') {
     persistCount = 0;
     document.getElementById('dirMeta').textContent = '持久指令 0 条';
@@ -1791,14 +2241,17 @@ async function connectDashboard() {
         }
       }
     } catch (err) {
+      if (serverShutDown) return;
       console.warn('控制台连接中断', err);
     }
+    if (serverShutDown) return;
     const b = document.getElementById('connBadge');
-    b.textContent = '控制台断开，正在重连…';
+    b.textContent = uiLang === 'en' ? 'Disconnected, reconnecting…' : '控制台断开，正在重连…';
     b.className = 'badge warn';
     await new Promise(resolve => setTimeout(resolve, 1500));
   }
 }
+if (uiLang !== 'zh') applyLang();
 connectDashboard();
 </script>
 </body>
@@ -2028,6 +2481,21 @@ class Hub:
             if q in self.clients:
                 self.clients.remove(q)
 
+    def close_clients(self) -> None:
+        with self.lock:
+            clients = list(self.clients)
+            self.clients.clear()
+        for q in clients:
+            while not q.empty():
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                pass
+
 
 async def spectator_loop(uri: str, hub: Hub, token: str | None = None) -> None:
     while True:
@@ -2072,6 +2540,7 @@ class Dashboard(ThreadingHTTPServer):
     def __init__(
         self, address: tuple[str, int], uri: str, *, game_server: Any = None,
         mock: bool = False, scenario: str = "duel", strict_isolation: bool = False,
+        stop_event: asyncio.Event | None = None, mcp_url: str = "",
     ) -> None:
         host, port = address
         if host == "localhost":
@@ -2083,8 +2552,10 @@ class Dashboard(ThreadingHTTPServer):
         if host == "::1":
             self.address_family = socket.AF_INET6
         self.uri = uri
+        self.mcp_url = mcp_url
         self.loop = asyncio.get_running_loop()
         self.game_server = game_server
+        self.stop_event = stop_event
         self.credential = secrets.token_urlsafe(32)
         self.hub = Hub(mock, scenario)
         strict_isolation = strict_isolation or bool(game_server and game_server.strict_isolation)
@@ -2114,6 +2585,30 @@ class Dashboard(ThreadingHTTPServer):
             result = self.run_on_game_loop(self.game_server.reset_room())
             return {**result, "status": dashboard_status(status)}
 
+    def quit_ai(self) -> dict[str, Any]:
+        with self.controls:
+            status = self.driver.reset_session()
+            disconnected = 0
+            released = False
+            if self.game_server is not None:
+                res = self.run_on_game_loop(self.game_server.disconnect_players())
+                disconnected = int(res.get("disconnected", 0))
+                released = bool(res.get("released", False))
+            return {
+                "ok": True,
+                "disconnected": disconnected,
+                "released": released,
+                "status": dashboard_status(status),
+            }
+
+    def request_shutdown(self) -> dict[str, Any]:
+        if self.stop_event is None:
+            raise PermissionError("当前运行模式不支持网页关闭服务")
+        self.hub.emit({"type": "status", "connected": False, "text": "服务正在关闭…"})
+        self.hub.close_clients()
+        self.loop.call_soon_threadsafe(self.loop.call_later, 0.08, self.stop_event.set)
+        return {"ok": True, "message": "服务正在关闭…"}
+
     def set_thought_policy(self, mode: str) -> dict[str, Any]:
         if self.game_server is None or self.hub.thought_options["strict_isolation"]:
             raise PermissionError("外接服务或严格隔离模式下无法切换思考展示")
@@ -2136,6 +2631,7 @@ class Dashboard(ThreadingHTTPServer):
         args = [] if frozen else ["-m", "gamejack.cli"]
         args += ["mcp", "--uri", self.uri, "--session-file", ""]
         return {"command": command, "args": args, "ws_uri": self.uri,
+                "mcp_url": self.mcp_url,
                 "mock": self.hub.mock, "game_online": self.hub.latest_status["connected"]}
 
 
@@ -2312,6 +2808,10 @@ class Handler(BaseHTTPRequestHandler):
                     status = app.driver.stop()
                 hub.emit({"type": "driver_status", "data": status})
                 return {"ok": True, "status": dashboard_status(status)}
+        if self.path == "/ai/quit":
+            return app.quit_ai()
+        if self.path == "/server/shutdown":
+            return app.request_shutdown()
         if self.path == "/mock/reset":
             return app.reset_mock()
         if self.path == "/server/thoughts":
@@ -2379,25 +2879,65 @@ async def run_dashboard(args: argparse.Namespace) -> None:
         if (dest.scheme not in ("ws", "wss") or dest.hostname not in _LOCAL_HOSTS
                 or dest.username is not None or dest.query or dest.fragment):
             raise ValueError("观战控制台只支持无 URL 凭据的本地 GameJack 服务")
+        stop_event = asyncio.Event()
+        gateway: pukey_mcp_gateway.GatewayRunner | None = None
+        mcp_url = ""
         app = Dashboard((args.host, args.port), uri, game_server=game, mock=args.mock,
-                        scenario=args.scenario, strict_isolation=args.strict_isolation)
+                        scenario=args.scenario, strict_isolation=args.strict_isolation,
+                        stop_event=stop_event, mcp_url=mcp_url)
         if args.record_jsonl:
             app.hub.set_record_path(args.record_jsonl)
         threading.Thread(target=app.serve_forever, daemon=True).start()
         started = True
         web_host = "[::1]" if args.host == "::1" else args.host
         url = f"http://{web_host}:{app.server_port}"
+        if args.with_gateway:
+            base_dir = Path(__file__).resolve().parent
+            gw_cfg = pukey_mcp_gateway.GatewayConfig(
+                host=args.host,
+                port=args.gateway_port,
+                ws_uri=uri,
+                api_key=pukey_mcp_gateway.load_or_create_token(base_dir / "mcp_token.txt"),
+                thought_mode="off" if args.strict_isolation else "auto",
+                directives_url=f"{url}/directives",
+            )
+            gateway = pukey_mcp_gateway.GatewayRunner(gw_cfg, log_file=base_dir / "mcp_gateway.log")
+            gateway.start()
+            mcp_url = f"http://{web_host}:{gateway.bound_port}/mcp"
+            app.mcp_url = mcp_url
         print(f"Pukey GameJack 1.0 dashboard: {url} (WS {uri})", flush=True)
+        if mcp_url:
+            print(f"Pukey MCP HTTP v1 gateway: {mcp_url} (token: mcp_token.txt)", flush=True)
         if (args.open_browser or frozen) and not args.no_browser:
             webbrowser.open(url)
-        await spectator_loop(uri, app.hub, token)
+        watch_task = asyncio.create_task(spectator_loop(uri, app.hub, token))
+        stop_task = asyncio.create_task(stop_event.wait())
+        try:
+            _, pending = await asyncio.wait({watch_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        finally:
+            if not watch_task.done():
+                watch_task.cancel()
+                await asyncio.gather(watch_task, return_exceptions=True)
     finally:
+        if gateway is not None:
+            try:
+                gateway.stop()
+            except Exception:
+                pass
         if app is not None:
+            app.hub.close_clients()
+            await asyncio.to_thread(app.driver.stop)
             if started:
                 await asyncio.to_thread(app.shutdown)
             app.server_close()
-            await asyncio.to_thread(app.driver.stop)
         if game is not None:
+            try:
+                await game.disconnect_players()
+            except Exception:
+                pass
             await game.stop()
 
 
@@ -2425,6 +2965,8 @@ def main() -> None:
     views.add_argument("--strict-isolation", action="store_true", help="Disable privileged spectator access")
     parser.add_argument("--expose-thoughts", choices=sorted(ALLOWED_THOUGHT_EXPOSURE), default="off",
                         help="Show action notes to spectators (public includes unauthenticated observers)")
+    parser.add_argument("--with-gateway", action="store_true", help="Start embedded GameJack 1.0 HTTP MCP gateway")
+    parser.add_argument("--gateway-port", type=int, default=8781, help="HTTP MCP gateway port (default 8781)")
     parser.add_argument("--open-browser", action="store_true")
     parser.add_argument("--no-browser", action="store_true")
     try:

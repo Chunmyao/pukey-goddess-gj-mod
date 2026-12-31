@@ -195,6 +195,31 @@ class PukeyGameJackServer(GameJackServer):
                              return_exceptions=True)
         return {"ok": True, "phase": "waiting", "seq": 0}
 
+    @room_operation
+    async def disconnect_players(self) -> dict:
+        """Disconnect active player connections and immediately free seats."""
+        async with self._lock:
+            old_players = list(self._connections.values())
+            had_seats = bool(old_players or self._seat_to_token or self.game.players)
+            self._connections.clear()
+            self._token_to_seat.clear()
+            self._seat_to_token.clear()
+            self._ack_cache.clear()
+            if self.game.phase == "waiting":
+                self.game.players.clear()
+                self.game._seqs.clear()
+                self.game._last_actions.clear()
+                self._empty_since = None
+            elif self.game.is_full:
+                self._empty_since = asyncio.get_running_loop().time() - (self.disconnect_timeout or 0.0) - 1.0
+        if old_players:
+            await asyncio.gather(
+                *(asyncio.wait_for(ws.close(code=4002, reason="ai_stopped_by_operator"), timeout=1.0)
+                  for ws in old_players),
+                return_exceptions=True,
+            )
+        return {"ok": True, "disconnected": len(old_players), "released": had_seats}
+
     async def _watch_ipc(self):
         while True:
             await asyncio.sleep(0.15)

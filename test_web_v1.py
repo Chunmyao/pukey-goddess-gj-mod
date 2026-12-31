@@ -345,6 +345,45 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(start.call_args.args[0]["max_failures"], 3)
             self.assertEqual(data["status"]["label"], "运行中")
 
+    async def test_ai_quit_releases_seat_and_lmstudio_preset(self):
+        status = await self.request("/ai/status")
+        self.assertIn("lmstudio", status["presets"])
+        self.assertFalse(status["presets"]["lmstudio"]["needs_key"])
+        await self.request("/ai/quit", {}, bearer=False, expected=401)
+        await self.request("/ai/quit", {}, bearer=False, headers={"Authorization": "Bearer wrong"}, expected=403)
+        async with GameJackClient(self.uri) as p1:
+            joined1 = validate(await p1.connect(name="p1"), "joined")
+            await p1.recv_frame()
+            quit_res = await self.request("/ai/quit", {})
+            self.assertTrue(quit_res["ok"])
+            self.assertEqual(quit_res["disconnected"], 1)
+            self.assertTrue(quit_res["released"])
+            self.assertEqual(quit_res["status"]["label"], "未接入")
+        await self.wait_for(lambda: not self.server._connections)
+        # Seat is freed immediately so a fresh client can join and thought policy can change.
+        pol = await self.request("/server/thoughts", {"expose_thoughts": "public"})
+        self.assertEqual(pol["expose_thoughts"], "public")
+        async with GameJackClient(self.uri) as p2:
+            joined2 = validate(await p2.connect(name="p2"), "joined")
+            self.assertNotEqual(joined2["token"], joined1["token"])
+
+    async def test_server_shutdown_endpoint(self):
+        await self.request("/server/shutdown", {}, bearer=False, expected=401)
+        await self.request("/server/shutdown", {}, expected=403)
+        stop_event = asyncio.Event()
+        with Dashboard(("127.0.0.1", 0), self.uri, game_server=self.server, mock=True,
+                       stop_event=stop_event) as web:
+            worker = threading.Thread(target=web.serve_forever, args=(0.02,), daemon=True)
+            worker.start()
+            try:
+                res = await self.request("/server/shutdown", {}, web=web)
+                self.assertTrue(res["ok"])
+                await asyncio.wait_for(stop_event.wait(), 2)
+                self.assertTrue(stop_event.is_set())
+            finally:
+                await asyncio.to_thread(web.shutdown)
+                worker.join(timeout=2)
+
 
 # Optional DOM smoke test. Run "python test_web_v1.py --smoke-js | node".
 # unittest needs only the SDK and the Python standard library.
@@ -387,8 +426,31 @@ assert.match(el.searchSpots.innerHTML,/Soul_Greed_01/);
 onDashboardEvent({type:"clear"});
 assert.equal(el.searchSpots.innerHTML,"");
 console.log("PASS privileged search data renders and clears on view change");
-for(const id of ["codex","stdio","prompt","direct"]) selectAiTab(id)
+for(const id of ["codex","stdio","prompt","sdk","direct"]) selectAiTab(id)
+selectAiTab("sdk");
+assert.match(el.aiConfigCode.textContent, /GameJackClient/);
+assert.match(el.aiConfigCode.textContent, /gj check/);
+selectAiTab("direct");
 console.log("PASS SDK MCP snippets / direct mode");
+context.setWireFilter("frame");
+onDashboardEvent({type:"state",frame:frame(4,9)});
+assert.equal(el.wireCount.textContent, "1");
+assert.match(el.wireLog.innerHTML, /#4/);
+context.toggleWirePause();
+onDashboardEvent({type:"state",frame:frame(5,9)});
+assert.equal(el.wireCount.textContent, "1");
+context.toggleWirePause();
+context.clearWireLog();
+assert.equal(el.wireCount.textContent, "0");
+context.setWireFilter("all");
+context.toggleLang();
+assert.equal(el.btnLang.textContent, "中文");
+assert.equal(el.btnShutdown.textContent, "Shutdown");
+assert.equal(el.btnQuitAi.textContent, "Quit AI");
+context.toggleLang();
+assert.equal(el.btnLang.textContent, "EN");
+assert.equal(el.btnShutdown.textContent, "关闭服务");
+console.log("PASS wire log filter/pause/clear and ZH/EN toggle");
 for(const match of js.matchAll(/getElementById\('([^']+)'\)/g))byID(match[1]);
 console.log("PASS all dashboard DOM references");
 (async () => {
