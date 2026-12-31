@@ -1929,8 +1929,16 @@ local function execute_command(cmd)
             end
         end
         if not call_ok and bridge.active_ui_kind == "settings_menu" and is_valid(entry.widget) then
+            local m = entry.click_method or "OnButtonClicked"
+            if m == "settings_decide" and is_valid(bridge.active_ui_widget) then
+                _, call_ok = safe_call(bridge.active_ui_widget, "Decide")
+            elseif m == "settings_close" and is_valid(bridge.active_ui_widget) then
+                _, call_ok = safe_call(bridge.active_ui_widget, "RequestClose")
+            elseif m == "settings_default" and is_valid(bridge.active_ui_widget) then
+                _, call_ok = safe_call(bridge.active_ui_widget, "ResetCurrentTabToDefaults")
+            end
             local lang_idx = { English = 0, ["日本語"] = 1, ["简体中文"] = 2, ["繁體中文"] = 3, ["한국어"] = 4, ["Русский"] = 5, ["Français"] = 6, Deutsch = 7, ["Español (España)"] = 8, ["Español (Latinoamérica)"] = 9, Italiano = 10, ["Português (Brasil)"] = 11, Polski = 12, ["Türkçe"] = 13, ["ไทย"] = 14 }
-            if entry.label and lang_idx[entry.label] ~= nil then
+            if not call_ok and entry.label and lang_idx[entry.label] ~= nil then
                 local vm = safe_get(bridge.active_ui_widget, "ViewModel")
                 if is_valid(vm) then
                     local _, ok_set = safe_call(vm, "SetSelectedIndex", 9, lang_idx[entry.label])
@@ -1941,77 +1949,64 @@ local function execute_command(cmd)
                     if ok_set then call_ok = true end
                 end
             end
-            local item_v = safe_get(entry.widget, "Item")
-            if type(item_v) == "number" then
-                local vm = safe_get(bridge.active_ui_widget, "ViewModel")
-                if is_valid(vm) then
-                    local _, ok_step = safe_call(vm, "StepSelectedIndex", item_v, 1)
-                    local vt, _ = safe_call(vm, "GetValueText", item_v)
-                    log("settings StepSelectedIndex item=" .. tostring(item_v) .. " ok=" .. tostring(ok_step) .. " val=" .. safe_text(vt))
-                    if ok_step then call_ok = true end
-                end
-            end
-            for _, dn in ipairs({"OnClicked", "OnPressed", "OnButtonClicked", "OnSelect", "OnSelected"}) do
-                local d = safe_get(entry.widget, dn)
-                if d ~= nil then
-                    local _, ok_b = safe_call(d, "Broadcast")
-                    log("settings click delegate " .. dn .. " ok=" .. tostring(ok_b))
-                    if ok_b then call_ok = true; break end
+            if not call_ok then
+                local item_v = safe_get(entry.widget, "Item")
+                if type(item_v) == "number" then
+                    local vm = safe_get(bridge.active_ui_widget, "ViewModel")
+                    if is_valid(vm) then
+                        local _, ok_step = safe_call(vm, "StepSelectedIndex", item_v, 1)
+                        local vt, _ = safe_call(vm, "GetValueText", item_v)
+                        log("settings StepSelectedIndex item=" .. tostring(item_v) .. " ok=" .. tostring(ok_step) .. " val=" .. safe_text(vt))
+                        if ok_step then call_ok = true end
+                    end
                 end
             end
             if not call_ok and is_valid(bridge.active_ui_widget) then
                 local tab_index = { TabBasic = 0, TabSound = 1, TabLanguage = 2 }
+                local tab_pressed_fn = { TabBasic = "OnSectionButtonPressed1", TabSound = "OnSectionButtonPressed2", TabLanguage = "OnSectionButtonPressed3" }
                 local tname = ""
                 local ok_fn, fnv = pcall(function() return entry.widget:GetFName():ToString() end)
                 if ok_fn then tname = fnv end
                 if tab_index[tname] ~= nil then
-                    safe_call(entry.widget, "SetKeyboardFocus")
-                    safe_call(entry.widget, "OnTabFocusChanged", true)
-                    safe_call(entry.widget, "HandleSectionHovered")
-                    safe_call(bridge.active_ui_widget, "HandleTabClicked")
+                    local target_idx = tab_index[tname]
+                    local _, ok_goto = safe_call(bridge.active_ui_widget, "GoToSection", target_idx)
                     local cur_tab, ok_cur = safe_call(bridge.active_ui_widget, "GetCurrentTab")
-                    log("settings uinav tab " .. tname .. " current=" .. tostring(cur_tab) .. "/" .. tostring(ok_cur))
-                    local pages = { TabBasic = "PageBasic", TabSound = "PageSound", TabLanguage = "PageLanguage" }
-                    local parent_path = safe_full_name(bridge.active_ui_widget):match("%s(.+)$") or ""
-                    local ulist = {}
-                    for _, cls in ipairs({ "HorizontalBox", "Overlay", "VerticalBox", "WB_Setting_TabButton_C", "WB_Setting_OptionRow_C", "WB_Setting_VolumeRow_C", "WB_Setting_ChoiceButtonLang_C", "UniformGridPanel" }) do
-                        local ok_u, part = pcall(FindAllOf, cls)
-                        if ok_u and type(part) == "table" then
-                            for _, w in ipairs(part) do ulist[#ulist + 1] = w end
+                    log("settings GoToSection " .. tname .. "(" .. tostring(target_idx) .. ") ok=" .. tostring(ok_goto) .. " current=" .. tostring(cur_tab) .. "/" .. tostring(ok_cur))
+                    if not (ok_cur and cur_tab == target_idx) then
+                        local _, ok_btn = safe_call(bridge.active_ui_widget, tab_pressed_fn[tname])
+                        cur_tab, ok_cur = safe_call(bridge.active_ui_widget, "GetCurrentTab")
+                        log("settings " .. tab_pressed_fn[tname] .. " ok=" .. tostring(ok_btn) .. " current=" .. tostring(cur_tab) .. "/" .. tostring(ok_cur))
+                    end
+                    local switcher = safe_get(bridge.active_ui_widget, "UINavSwitcher")
+                    if is_valid(switcher) then
+                        local sw_idx, ok_sw_get = safe_call(switcher, "GetActiveWidgetIndex")
+                        if not (ok_sw_get and sw_idx == target_idx) then
+                            local _, ok_sw_set = safe_call(switcher, "SetActiveWidgetIndex", target_idx)
+                            log("settings UINavSwitcher SetActiveWidgetIndex(" .. tostring(target_idx) .. ") ok=" .. tostring(ok_sw_set))
+                        else
+                            log("settings UINavSwitcher active=" .. tostring(sw_idx))
                         end
                     end
-                    do
-                        for _, child in ipairs(ulist) do
-                            if is_valid(child) then
-                                local fn = safe_full_name(child)
-                                local cname = fn:match("%.([%w_]+)$") or ""
-                                if parent_path ~= "" and fn:find(parent_path .. ".", 1, true) then
-                                    local groups = { PageBasic = "TabBasic", ColBasicLeft = "TabBasic", ColBasicRight = "TabBasic", PageSound = "TabSound", ColSoundLeft = "TabSound", ColSoundRight = "TabSound", PageLanguage = "TabLanguage", LanguageButtonPanel = "TabLanguage" }
-                                    if groups[cname] then
-                                        local vis = (groups[cname] == tname) and 0 or 1
-                                        local _, ok_vis = safe_call(child, "SetVisibility", vis)
-                                        log("settings page " .. cname .. " vis=" .. tostring(vis) .. " ok=" .. tostring(ok_vis))
-                                    end
-                                    local item_v2 = safe_get(child, "Item")
-                                    if type(item_v2) == "number" then
-                                        local item_tab = { [0]="TabBasic",[1]="TabBasic",[2]="TabBasic",[3]="TabBasic",[4]="TabBasic",[5]="TabSound",[6]="TabSound",[7]="TabSound",[8]="TabSound",[9]="TabLanguage",[10]="TabBasic",[11]="TabBasic",[12]="TabBasic",[13]="TabBasic",[14]="TabBasic",[15]="TabBasic" }
-                                        local vis = (item_tab[item_v2] == tname) and 0 or 1
-                                        safe_call(child, "SetVisibility", vis)
-                                    end
-                                    if cname:match("^ChoiceButton") or fn:find("ChoiceButtonLang", 1, true) then
-                                        safe_call(child, "SetVisibility", (tname == "TabLanguage") and 0 or 1)
-                                    end
-                                    if cname == "TabBasic" or cname == "TabSound" or cname == "TabLanguage" then
-                                        safe_call(child, "SetTabSelected", cname == tname)
-                                    end
-                                end
-                            end
-                        end
+                    if ok_cur and cur_tab == target_idx then
+                        call_ok = true
+                    else
+                        local _, ok_sel = safe_call(entry.widget, "SetTabSelected", true)
+                        log("settings fallback SetTabSelected " .. tname .. " ok=" .. tostring(ok_sel))
+                        if ok_goto or ok_sel then call_ok = true end
                     end
-                    local _, ok_sel = safe_call(entry.widget, "SetTabSelected", true)
-                    log("settings SetTabSelected " .. tname .. " ok=" .. tostring(ok_sel))
-                    if ok_sel then call_ok = true end
                 end
+            end
+            if not call_ok then
+                for _, dn in ipairs({"OnClicked", "OnPressed", "OnButtonClicked", "OnSelect", "OnSelected"}) do
+                    local d = safe_get(entry.widget, dn)
+                    if d ~= nil then
+                        local _, ok_b = safe_call(d, "Broadcast")
+                        log("settings click delegate " .. dn .. " ok=" .. tostring(ok_b))
+                        if ok_b then call_ok = true; break end
+                    end
+                end
+            end
+            if not call_ok and is_valid(bridge.active_ui_widget) then
                 for _, hn in ipairs({"OnTabClicked", "OnTabSelected", "SelectTab", "ChangeTab", "OnClickedTab", "HandleTabClicked"}) do
                     if call_ok then break end
                     local _, ok_h = safe_call(bridge.active_ui_widget, hn, entry.widget)
