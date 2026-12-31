@@ -1612,6 +1612,8 @@ local function build_snapshot()
         end
         search_remaining = math.floor(safe_get(search_sub, "CurrentCanSearchCount") or 0)
         search_max = math.floor(safe_get(search_sub, "MaxSearchCount") or 0)
+        local active_rabbit_raw, ok_rab = safe_call(search_sub, "GetActiveRabbitSpot")
+        local active_rabbit_pid = (ok_rab and type(active_rabbit_raw) == "number") and math.floor(active_rabbit_raw) or nil
 
         foreach_tarray(safe_get(search_sub, "InteractObjects"), function(_, obj)
             if not is_valid(obj) then return end
@@ -1655,6 +1657,11 @@ local function build_snapshot()
                         can_interact = false
                     end
                 end
+            end
+            if can_interact and active_rabbit_pid ~= nil
+                and safe_class_short(obj):find("Rabbit", 1, true)
+                and pid ~= active_rabbit_pid then
+                can_interact = false
             end
             if can_interact then
                 local out_ci = {}
@@ -2875,6 +2882,13 @@ local function execute_command(cmd)
         if is_lose_search and safe_get(target, "bCanInteractWhenLose") == false then
             write_ack(cmd_id, false, "illegal_action", "spot unavailable in lose search for point_id=" .. tostring(pid))
             return
+        end
+        if safe_class_short(target):find("Rabbit", 1, true) then
+            local active_rabbit_raw, ok_rab = safe_call(search_sub, "GetActiveRabbitSpot")
+            if ok_rab and type(active_rabbit_raw) == "number" and math.floor(active_rabbit_raw) ~= pid then
+                write_ack(cmd_id, false, "illegal_action", "rabbit spot not active for point_id=" .. tostring(pid))
+                return
+            end
         end
         -- Re-interacting a consumed/inactive reward object crashes the game
         -- (e.g. ToiletMirror after taking soul, FamWallet in win search).
