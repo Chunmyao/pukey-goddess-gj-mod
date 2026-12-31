@@ -1638,12 +1638,17 @@ local function build_snapshot()
             -- Consumed or inactive reward spots keep CanAcceptInteractInput=true
             -- and CanInteract=true in the game, but HasAnyWardData() is false
             -- (empty RewardEffects); calling Interacted() on them crashes
-            -- (e.g. ToiletMirror in lose search, FamWallet in win search).
+            -- (e.g. ToiletMirror after taking soul, FamWallet in win search).
+            -- Note: unique lose-search souls (e.g. SOULS_UNIQUE_ICE02 on ToiletMirror)
+            -- and non-soul spots (ToiletPainting) live in InteractPointData rather than
+            -- BCS_SoulSubsystem.SearchAssignments, so trust HasAnyWardData() when available.
             if can_interact and label ~= "返回吧台"
                 and safe_class_short(obj):find("Reward", 1, true) then
                 local hw_res, ok_hw = safe_call(obj, "HasAnyWardData")
-                if ok_hw and hw_res == false then
-                    can_interact = false
+                if ok_hw then
+                    if hw_res == false then
+                        can_interact = false
+                    end
                 elseif search_is_lose and is_valid(soul_sub) then
                     local sr, ok_sr = safe_call(soul_sub, "GetAssignedSoul", pid)
                     if ok_sr and safe_text(sr) == "" then
@@ -2872,17 +2877,18 @@ local function execute_command(cmd)
             return
         end
         -- Re-interacting a consumed/inactive reward object crashes the game
-        -- (e.g. ToiletMirror in lose search, FamWallet in win search).
+        -- (e.g. ToiletMirror after taking soul, FamWallet in win search).
         if safe_class_short(target):find("Reward", 1, true) then
             local at_val, ok_at = safe_call(target, "GetInteractActionText")
             local lbl = ok_at and safe_text(at_val) or ""
             if lbl ~= "返回吧台" then
                 local hw_res, ok_hw = safe_call(target, "HasAnyWardData")
-                if ok_hw and hw_res == false then
-                    write_ack(cmd_id, false, "illegal_action", "spot already consumed (no reward data) for point_id=" .. tostring(pid))
-                    return
-                end
-                if is_lose_search then
+                if ok_hw then
+                    if hw_res == false then
+                        write_ack(cmd_id, false, "illegal_action", "spot already consumed (no reward data) for point_id=" .. tostring(pid))
+                        return
+                    end
+                elseif is_lose_search then
                     local soul_sub = find_subsystem("BCS_SoulSubsystem")
                     if is_valid(soul_sub) then
                         local sr, ok_sr = safe_call(soul_sub, "GetAssignedSoul", pid)
