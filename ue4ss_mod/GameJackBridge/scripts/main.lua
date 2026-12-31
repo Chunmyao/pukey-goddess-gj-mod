@@ -943,7 +943,9 @@ local function build_snapshot()
         local ui_m = json.null
         local mode_m = "dialogue"
         if (top_kind_m == "hand_choice" or top_kind_m == "choice_list"
-            or top_kind_m == "tutorial_dialog" or top_kind_m == "help_dialog") and is_valid(top_w_m) then
+            or top_kind_m == "tutorial_dialog" or top_kind_m == "help_dialog"
+            or top_kind_m == "game_menu" or top_kind_m == "status_check"
+            or top_kind_m == "settings_menu" or top_kind_m == "trick_list") and is_valid(top_w_m) then
             bridge.active_ui_widget = top_w_m
             bridge.active_ui_kind = top_kind_m
             bridge.active_nav_buttons = nav_btns_m
