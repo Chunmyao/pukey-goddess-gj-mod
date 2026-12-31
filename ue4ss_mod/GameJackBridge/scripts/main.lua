@@ -2475,6 +2475,13 @@ local function execute_command(cmd)
             write_ack(cmd_id, false, "illegal_action", "spot unavailable in lose search for point_id=" .. tostring(pid))
             return
         end
+        -- Re-interacting a consumed reward object crashes the game
+        -- (ToiletMirror after taking the soul, 2026-12-31 16:17 JST).
+        if safe_get(target, "bIsInteracted") == true
+            and safe_class_short(target):find("Reward", 1, true) then
+            write_ack(cmd_id, false, "illegal_action", "spot already consumed for point_id=" .. tostring(pid))
+            return
+        end
         local can_input, ok_input = safe_call(target, "CanAcceptInteractInput")
         local can_i, ok_ci = safe_call(target, "CanInteract")
         if (ok_input and can_input == false) or (ok_ci and can_i == false) then
