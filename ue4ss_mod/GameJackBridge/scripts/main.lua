@@ -395,7 +395,7 @@ local function collect_nav_buttons_from_widget(w, kind)
                             elseif lbl == "" then
                                 lbl = row_name ~= "" and row_name or cls
                             end
-                            push_btn(child, lbl, "OnButtonClicked", { force_label = lbl, allow_fading = true, use_uinav_select = true })
+                            push_btn(child, lbl, "OnButtonClicked", { force_label = lbl, allow_fading = true, use_uinav_select = false })
                         end
                     end
                 end
@@ -1929,6 +1929,16 @@ local function execute_command(cmd)
             end
         end
         if not call_ok and bridge.active_ui_kind == "settings_menu" and is_valid(entry.widget) then
+            local item_v = safe_get(entry.widget, "Item")
+            if type(item_v) == "number" then
+                local vm = safe_get(bridge.active_ui_widget, "ViewModel")
+                if is_valid(vm) then
+                    local _, ok_step = safe_call(vm, "StepSelectedIndex", item_v, 1)
+                    local vt, _ = safe_call(vm, "GetValueText", item_v)
+                    log("settings StepSelectedIndex item=" .. tostring(item_v) .. " ok=" .. tostring(ok_step) .. " val=" .. safe_text(vt))
+                    if ok_step then call_ok = true end
+                end
+            end
             for _, dn in ipairs({"OnClicked", "OnPressed", "OnButtonClicked", "OnSelect", "OnSelected"}) do
                 local d = safe_get(entry.widget, dn)
                 if d ~= nil then
