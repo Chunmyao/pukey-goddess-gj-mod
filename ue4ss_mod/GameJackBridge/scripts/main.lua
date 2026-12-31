@@ -2618,6 +2618,17 @@ local function execute_command(cmd)
         if is_valid(dlg_sub) and not (ok_w and waiting == true) and ok_r and type(req_id) == "number" then
             local _, ok_rev = safe_call(dlg_sub, "RequestCompleteDialogueTextReveal", math.floor(req_id))
             ok = ok_rev
+            -- Reveal-complete alone does not advance prompt lines (e.g. round-open
+            -- "呃……！！"); also inject IA_Common_Next like the waiting branch.
+            local ia_next = StaticFindObject("/Game/Bacchus/Gameplay/Input/IA_Common_Next.IA_Common_Next")
+            if is_valid(ia_next) then
+                local ei_sub = find_subsystem("EnhancedInputLocalPlayerSubsystem")
+                if is_valid(ei_sub) then
+                    local _, ok_inj = safe_call(ei_sub, "InjectInputVectorForAction", ia_next, { X = 1.0, Y = 0.0, Z = 0.0 }, {}, {})
+                    log("dialogue_next reveal+inject IA_Common_Next ok=" .. tostring(ok_inj))
+                    if ok_inj then ok = true end
+                end
+            end
         else
             local candidates = {}
             local seen_addr = {}
