@@ -2389,14 +2389,18 @@ local function execute_command(cmd)
                         for _, pc in ipairs(pcs) do
                             if is_valid(pc) and not safe_full_name(pc):find("Default__", 1, true) then
                                 local variants = {
-                                    function() return pc:InputKey({ KeyName = FName("Enter") }, 0, 1.0, false) end,
-                                    function() return pc:InputKey({ KeyName = "Enter" }, 0, 1.0, false) end,
                                     function()
-                                        local k = StaticConstructObject(StaticFindObject("/Script/InputCore.Key"))
-                                        k.KeyName = FName("Enter")
-                                        return pc:InputKey(k, 0, 1.0, false)
+                                        local f = pc.InputKey
+                                        log("InputKey type=" .. type(f) .. " val=" .. tostring(f))
+                                        return f(pc, { KeyName = FName("Enter") }, 0, 1.0, false)
                                     end,
-                                    function() return pc:InputKey(FName("Enter"), 0, 1.0, false) end,
+                                    function() return pc:SendKeyEvent({ KeyName = FName("Enter") }, 0, 1.0, false) end,
+                                    function()
+                                        local cls = pc:GetClass()
+                                        local fn = cls:GetFunction("InputKey")
+                                        log("InputKey fn=" .. tostring(fn))
+                                        return fn(pc, { KeyName = FName("Enter") }, 0, 1.0, false)
+                                    end,
                                 }
                                 for vi, variant in ipairs(variants) do
                                     local ok_v, err_v = pcall(variant)
