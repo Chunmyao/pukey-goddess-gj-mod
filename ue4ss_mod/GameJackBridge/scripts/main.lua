@@ -1386,6 +1386,17 @@ local function build_snapshot()
             else
                 can_interact = not interacted
             end
+            -- Consumed reward spots keep can_interact=true in the game but
+            -- have no assigned soul left and no manual prompt; Interacted()
+            -- on them crashes. Report them unavailable (door excluded).
+            if can_interact and search_is_lose and label ~= "返回吧台"
+                and safe_class_short(obj):find("Reward", 1, true)
+                and is_valid(soul_sub) then
+                local sr, ok_sr = safe_call(soul_sub, "GetAssignedSoul", pid)
+                if ok_sr and safe_text(sr) == "" then
+                    can_interact = false
+                end
+            end
             if can_interact then
                 local ci_res, ok_ci = safe_call(obj, "CanInteract")
                 if ok_ci and ci_res == false then
@@ -2477,10 +2488,18 @@ local function execute_command(cmd)
         end
         -- Re-interacting a consumed reward object crashes the game
         -- (ToiletMirror after taking the soul, 2026-12-31 16:17 JST).
-        if safe_get(target, "bIsInteracted") == true
-            and safe_class_short(target):find("Reward", 1, true) then
-            write_ack(cmd_id, false, "illegal_action", "spot already consumed for point_id=" .. tostring(pid))
-            return
+        -- Consumed = lose search, no assigned soul, not the door.
+        if is_lose_search and safe_class_short(target):find("Reward", 1, true) then
+            local soul_sub = find_subsystem("BCS_SoulSubsystem")
+            local at_val, ok_at = safe_call(target, "GetInteractActionText")
+            local lbl = ok_at and safe_text(at_val) or ""
+            if lbl ~= "返回吧台" and is_valid(soul_sub) then
+                local sr, ok_sr = safe_call(soul_sub, "GetAssignedSoul", pid)
+                if ok_sr and safe_text(sr) == "" then
+                    write_ack(cmd_id, false, "illegal_action", "spot already consumed for point_id=" .. tostring(pid))
+                    return
+                end
+            end
         end
         local can_input, ok_input = safe_call(target, "CanAcceptInteractInput")
         local can_i, ok_ci = safe_call(target, "CanInteract")
