@@ -387,7 +387,19 @@ local function collect_nav_buttons_from_widget(w, kind)
     elseif kind == "choice_list" then
         foreach_tarray(safe_get(w, "ChoiceButtons"), function(i, b)
             push_btn(b, "选项_" .. tostring(i), "OnButtonClicked", { use_uinav_select = true, choice_index = i - 1 })
+            for _, fn in ipairs({"HelpButton", "HelpNav", "QuestionButton", "InfoButton", "HelpIcon"}) do
+                local hb = safe_get(b, fn)
+                if is_valid(hb) then
+                    push_btn(hb, "帮助(?)", "OnButtonClicked", { force_label = "帮助(?)" })
+                end
+            end
         end)
+        for _, fn in ipairs({"HelpButton", "HelpNav", "QuestionButton", "InfoButton"}) do
+            local hb = safe_get(w, fn)
+            if is_valid(hb) then
+                push_btn(hb, "帮助(?)", "OnButtonClicked", { force_label = "帮助(?)" })
+            end
+        end
     elseif kind == "coin_flip" then
         push_btn(safe_get(w, "Button_24"), "停止硬币", "coin_flip_press")
     elseif kind == "tips_list" then
@@ -930,7 +942,8 @@ local function build_snapshot()
         local top_w_m, top_kind_m, nav_btns_m = detect_top_ui()
         local ui_m = json.null
         local mode_m = "dialogue"
-        if (top_kind_m == "hand_choice" or top_kind_m == "choice_list") and is_valid(top_w_m) then
+        if (top_kind_m == "hand_choice" or top_kind_m == "choice_list"
+            or top_kind_m == "tutorial_dialog" or top_kind_m == "help_dialog") and is_valid(top_w_m) then
             bridge.active_ui_widget = top_w_m
             bridge.active_ui_kind = top_kind_m
             bridge.active_nav_buttons = nav_btns_m
