@@ -2501,49 +2501,61 @@ local function execute_command(cmd)
             end
 
             if not ok and is_valid(dlg_sub) then
-                -- ChoiceDialogue prompt lines advance through the dialogue
-                -- subsystem, not FinishExecute (that crashes the game).
-                local req, ok_req = safe_call(dlg_sub, "GetDialogueRequestId")
-                local rid = (ok_req and type(req) == "number") and math.floor(req) or nil
-                for _, method in ipairs({
-                    "BroadcastFinishDialogueTextAnimationForRequest",
-                    "BroadcastFinishDialogueTextAnimation",
-                    "NotifyDialogueTextRevealed",
-                    "RequestCompleteDialogueTextReveal",
-                }) do
-                    local _, ok_m = safe_call(dlg_sub, method, rid)
-                    if ok_m then
-                        ok = true
-                        log("dialogue_next via dlg_sub." .. method)
-                        break
+                -- ChoiceDialogue / AcceptDialogue / ▼ prompt lines listen for
+                -- BCS_ChobiSettings.NextInputAction (IA_Common_Next) via Enhanced Input,
+                -- not FinishExecute (which crashes ChoiceDialogue) and not APlayerController::InputKey
+                -- (which is not a UFunction).
+                local injected = false
+                local ia_next = StaticFindObject("/Game/Bacchus/Gameplay/Input/IA_Common_Next.IA_Common_Next")
+                if not is_valid(ia_next) then
+                    local ok_ia, ia_list = pcall(FindAllOf, "InputAction")
+                    if ok_ia and type(ia_list) == "table" then
+                        for _, ia in ipairs(ia_list) do
+                            if is_valid(ia) and safe_full_name(ia):find("IA_Common_Next", 1, true) then
+                                ia_next = ia
+                                break
+                            end
+                        end
                     end
                 end
-                if ok then
-                    -- Finish-animation alone does not advance a ChoiceDialogue
-                    -- prompt; it waits for the confirm input. Inject Enter.
+                if is_valid(ia_next) then
+                    local ei_sub = find_subsystem("EnhancedInputLocalPlayerSubsystem")
+                    if is_valid(ei_sub) then
+                        local _, ok_inj = safe_call(ei_sub, "InjectInputVectorForAction", ia_next, { X = 1.0, Y = 0.0, Z = 0.0 }, {}, {})
+                        log("dialogue_next InjectInputVectorForAction(IA_Common_Next) ok=" .. tostring(ok_inj))
+                        if ok_inj then
+                            injected = true
+                            ok = true
+                        end
+                    else
+                        log("dialogue_next EnhancedInputLocalPlayerSubsystem not found")
+                    end
+                else
+                    log("dialogue_next IA_Common_Next not found")
+                end
+                if not injected then
+                    local req, ok_req = safe_call(dlg_sub, "GetDialogueRequestId")
+                    local rid = (ok_req and type(req) == "number") and math.floor(req) or nil
+                    for _, method in ipairs({
+                        "BroadcastFinishDialogueTextAnimationForRequest",
+                        "BroadcastFinishDialogueTextAnimation",
+                        "NotifyDialogueTextRevealed",
+                        "RequestCompleteDialogueTextReveal",
+                    }) do
+                        local _, ok_m = safe_call(dlg_sub, method, rid)
+                        if ok_m then
+                            ok = true
+                            log("dialogue_next fallback via dlg_sub." .. method)
+                            break
+                        end
+                    end
                     local ok_pc, pcs = pcall(FindAllOf, "PlayerController")
                     if ok_pc and type(pcs) == "table" then
                         for _, pc in ipairs(pcs) do
                             if is_valid(pc) and not safe_full_name(pc):find("Default__", 1, true) then
-                                local variants = {
-                                    function()
-                                        local f = pc.InputKey
-                                        log("InputKey type=" .. type(f) .. " val=" .. tostring(f))
-                                        return f(pc, { KeyName = FName("Enter") }, 0, 1.0, false)
-                                    end,
-                                    function() return pc:SendKeyEvent({ KeyName = FName("Enter") }, 0, 1.0, false) end,
-                                    function()
-                                        local cls = pc:GetClass()
-                                        local fn = cls:GetFunction("InputKey")
-                                        log("InputKey fn=" .. tostring(fn))
-                                        return fn(pc, { KeyName = FName("Enter") }, 0, 1.0, false)
-                                    end,
-                                }
-                                for vi, variant in ipairs(variants) do
-                                    local ok_v, err_v = pcall(variant)
-                                    log("dialogue_next InputKey variant " .. vi .. " ok=" .. tostring(ok_v) .. " err=" .. tostring(err_v))
-                                    if ok_v then break end
-                                end
+                                local _, ok_on = safe_call(pc, "OnNext")
+                                log("dialogue_next fallback pc.OnNext ok=" .. tostring(ok_on))
+                                if ok_on then ok = true end
                                 break
                             end
                         end
