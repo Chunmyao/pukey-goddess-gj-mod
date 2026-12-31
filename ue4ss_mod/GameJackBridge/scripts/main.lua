@@ -1922,6 +1922,33 @@ local function execute_command(cmd)
                 end
             end
         end
+        if not call_ok and bridge.active_ui_kind == "settings_menu" and is_valid(entry.widget) then
+            for _, dn in ipairs({"OnClicked", "OnPressed", "OnButtonClicked", "OnSelect", "OnSelected"}) do
+                local d = safe_get(entry.widget, dn)
+                if d ~= nil then
+                    local _, ok_b = safe_call(d, "Broadcast")
+                    log("settings click delegate " .. dn .. " ok=" .. tostring(ok_b))
+                    if ok_b then call_ok = true; break end
+                end
+            end
+            if not call_ok and is_valid(bridge.active_ui_widget) then
+                local tab_index = { TabBasic = 0, TabSound = 1, TabLanguage = 2 }
+                local tname = ""
+                local ok_fn, fnv = pcall(function() return entry.widget:GetFName():ToString() end)
+                if ok_fn then tname = fnv end
+                if tab_index[tname] ~= nil then
+                    local _, ok_h = safe_call(bridge.active_ui_widget, "HandleTabClicked", entry.widget)
+                    log("settings tab index " .. tname .. "=" .. tostring(tab_index[tname]) .. " ok=" .. tostring(ok_h))
+                    if ok_h then call_ok = true end
+                end
+                for _, hn in ipairs({"OnTabClicked", "OnTabSelected", "SelectTab", "ChangeTab", "OnClickedTab", "HandleTabClicked"}) do
+                    if call_ok then break end
+                    local _, ok_h = safe_call(bridge.active_ui_widget, hn, entry.widget)
+                    log("settings click parent " .. hn .. " ok=" .. tostring(ok_h))
+                    if ok_h then call_ok = true; break end
+                end
+            end
+        end
         if not call_ok and entry.choice_index ~= nil and is_valid(bridge.active_ui_widget) then
             -- Last-resort fallback for choice_list if UINavPC is unavailable.
             local ok_wc, wc_list = pcall(FindAllOf, "BCS_ChobiCommand_WaitChoice")
