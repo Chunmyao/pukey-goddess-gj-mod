@@ -453,6 +453,7 @@ UI_MODES = {
     "game_menu",
     "title_menu",
     "comic_event",
+    "ending",
     "hand_choice",
     "menu",
 }
@@ -535,7 +536,7 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
     if mode in UI_MODES:
         if mode == "comic_event":
             dlg = raw.get("dialogue") if isinstance(raw.get("dialogue"), dict) else {}
-            if dlg.get("visible") and dlg.get("waiting_for_next") and str(dlg.get("text") or "").strip():
+            if dlg.get("visible") and str(dlg.get("text") or "").strip():
                 actions.append(
                     {
                         "name": "dialogue_next",

@@ -795,6 +795,7 @@ local function extract_widget_text(w)
         "HeadingTextBlock", "PageText",
         "Text_AlcoholMax", "Text_LP", "Text_InitialHandCount", "Text_HandLimit",
         "CoinText", "PlayerLevelText", "PlayerLevelMaxText", "XPText",
+        "NameText", "FullVoiceText",
         "GameLevelRoundText", "TurnText",
         "AlcoholMaxValueText", "AlcoholMaxBonusText",
         "LPValueText", "LPBonusText",
@@ -979,6 +980,7 @@ local function detect_top_ui()
         { "BCS_GameMenuWidget",            "game_menu" },
         { "WB_Title_C",                    "title_menu" },
         { "BCS_HandChoiceWidget",          "hand_choice" },
+        { "BCS_EndingWidget",              "ending" },
         { "BCS_ComicEventWidget",          "comic_event" },
     }
     for _, entry in ipairs(priority) do
@@ -1135,7 +1137,8 @@ local function build_snapshot()
         if (top_kind_m == "hand_choice" or top_kind_m == "choice_list"
             or top_kind_m == "tutorial_dialog" or top_kind_m == "help_dialog"
             or top_kind_m == "game_menu" or top_kind_m == "status_check"
-            or top_kind_m == "settings_menu" or top_kind_m == "trick_list") and is_valid(top_w_m) then
+            or top_kind_m == "settings_menu" or top_kind_m == "trick_list"
+            or top_kind_m == "comic_event" or top_kind_m == "ending") and is_valid(top_w_m) then
             bridge.active_ui_widget = top_w_m
             bridge.active_ui_kind = top_kind_m
             bridge.active_nav_buttons = nav_btns_m
