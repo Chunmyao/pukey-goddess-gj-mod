@@ -1967,19 +1967,33 @@ local function execute_command(cmd)
                 if tab_index[tname] ~= nil then
                     local pages = { TabBasic = "PageBasic", TabSound = "PageSound", TabLanguage = "PageLanguage" }
                     local parent_path = safe_full_name(bridge.active_ui_widget):match("%s(.+)$") or ""
-                    local ok_u, ulist = pcall(FindAllOf, "Widget")
-                    if ok_u and type(ulist) == "table" then
+                    local ulist = {}
+                    for _, cls in ipairs({ "HorizontalBox", "Overlay", "VerticalBox", "WB_Setting_TabButton_C", "WB_Setting_OptionRow_C", "WB_Setting_VolumeRow_C", "WB_Setting_ChoiceButtonLang_C", "UniformGridPanel" }) do
+                        local ok_u, part = pcall(FindAllOf, cls)
+                        if ok_u and type(part) == "table" then
+                            for _, w in ipairs(part) do ulist[#ulist + 1] = w end
+                        end
+                    end
+                    do
                         for _, child in ipairs(ulist) do
                             if is_valid(child) then
                                 local fn = safe_full_name(child)
                                 local cname = fn:match("%.([%w_]+)$") or ""
                                 if parent_path ~= "" and fn:find(parent_path .. ".", 1, true) then
-                                    for tn, pn in pairs(pages) do
-                                        if cname == pn then
-                                            local vis = (tn == tname) and 0 or 2
-                                            local _, ok_vis = safe_call(child, "SetVisibility", vis)
-                                            log("settings page " .. pn .. " vis=" .. tostring(vis) .. " ok=" .. tostring(ok_vis))
-                                        end
+                                    local groups = { PageBasic = "TabBasic", ColBasicLeft = "TabBasic", ColBasicRight = "TabBasic", PageSound = "TabSound", ColSoundLeft = "TabSound", ColSoundRight = "TabSound", PageLanguage = "TabLanguage", LanguageButtonPanel = "TabLanguage" }
+                                    if groups[cname] then
+                                        local vis = (groups[cname] == tname) and 0 or 1
+                                        local _, ok_vis = safe_call(child, "SetVisibility", vis)
+                                        log("settings page " .. cname .. " vis=" .. tostring(vis) .. " ok=" .. tostring(ok_vis))
+                                    end
+                                    local item_v2 = safe_get(child, "Item")
+                                    if type(item_v2) == "number" then
+                                        local item_tab = { [0]="TabBasic",[1]="TabBasic",[2]="TabBasic",[3]="TabBasic",[4]="TabBasic",[5]="TabSound",[6]="TabSound",[7]="TabSound",[8]="TabSound",[9]="TabLanguage",[10]="TabBasic",[11]="TabBasic",[12]="TabBasic",[13]="TabBasic",[14]="TabBasic",[15]="TabBasic" }
+                                        local vis = (item_tab[item_v2] == tname) and 0 or 1
+                                        safe_call(child, "SetVisibility", vis)
+                                    end
+                                    if cname:match("^ChoiceButton") or fn:find("ChoiceButtonLang", 1, true) then
+                                        safe_call(child, "SetVisibility", (tname == "TabLanguage") and 0 or 1)
                                     end
                                     if cname == "TabBasic" or cname == "TabSound" or cname == "TabLanguage" then
                                         safe_call(child, "SetTabSelected", cname == tname)
@@ -1990,11 +2004,7 @@ local function execute_command(cmd)
                     end
                     local _, ok_sel = safe_call(entry.widget, "SetTabSelected", true)
                     log("settings SetTabSelected " .. tname .. " ok=" .. tostring(ok_sel))
-                    local _, ok_hc = safe_call(bridge.active_ui_widget, "HandleTabClicked")
-                    log("settings HandleTabClicked() ok=" .. tostring(ok_hc))
-                    if ok_sel and ok_hc then call_ok = true end
-                    local _, ok_h = safe_call(bridge.active_ui_widget, "HandleTabClicked", entry.widget)
-                    log("settings tab index " .. tname .. "=" .. tostring(tab_index[tname]) .. " ok=" .. tostring(ok_h))
+                    if ok_sel then call_ok = true end
                     if ok_h then call_ok = true end
                 end
                 for _, hn in ipairs({"OnTabClicked", "OnTabSelected", "SelectTab", "ChangeTab", "OnClickedTab", "HandleTabClicked"}) do
