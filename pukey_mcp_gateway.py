@@ -453,6 +453,9 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                                         content[0]["text"] = json.dumps(body, ensure_ascii=False)
                                 except Exception:
                                     pass
+                            elif ack.get("ok") is False and "Timed out waiting for" in str(ack.get("message") or ack.get("detail") or ""):
+                                body["timeout"] = True
+                                content[0]["text"] = json.dumps(body, ensure_ascii=False)
                             elif ack.get("ok") is True and _is_transition_frame(body.get("frame")) and settle_wait > 0:
                                 deadline = time.monotonic() + settle_wait
                                 cur_frame = body.get("frame")

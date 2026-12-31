@@ -602,11 +602,19 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
                     },
                 }
             )
+        blocked_cards = [
+            f"{c.get('index')}={c.get('name', '?')}({c.get('deny_reason') or '不可用'})"
+            for c in hand
+            if isinstance(c, dict) and c not in usable_cards
+        ]
+        skip_desc = "不使用酒诡卡（或结束出卡阶段），进入选杯阶段"
+        if blocked_cards:
+            skip_desc += f"（当前不可用手牌：{', '.join(blocked_cards)}）"
         actions.append(
             {
                 "name": "skip_trick",
                 "label": "跳过出卡进入选杯",
-                "description": "不使用酒诡卡（或结束出卡阶段），进入选杯阶段",
+                "description": skip_desc,
                 "params": {},
             }
         )

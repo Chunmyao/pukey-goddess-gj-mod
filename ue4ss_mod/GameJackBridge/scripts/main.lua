@@ -601,25 +601,37 @@ local function extract_widget_text(w)
         end
     end
     if #parts == 0 then
+        local text_props = { "PreviewTitle", "PreviewBody", "FamTrickSubTitle", "Message", "Title", "Text" }
+        for _, prop in ipairs(text_props) do
+            local v = safe_get(w, prop)
+            if v ~= nil and not is_valid(v) then
+                local s = safe_text(v)
+                if s ~= "" then parts[#parts + 1] = s end
+            end
+        end
+    end
+    if #parts == 0 then
         local parent_path = safe_full_name(w):match("%s(.+)$") or ""
         if parent_path ~= "" then
-            local ok_tb, tblist = pcall(FindAllOf, "TextBlock")
-            if ok_tb and type(tblist) == "table" then
-                local seen_txt = {}
-                for _, child in ipairs(tblist) do
-                    if #parts >= 5 then break end
-                    if is_valid(child) then
-                        local fn = safe_full_name(child)
-                        if not fn:find("Default__", 1, true)
-                            and fn:find(parent_path .. ".", 1, true)
-                            and not fn:find("WB_Choise_C", 1, true)
-                            and widget_is_visible(child)
-                        then
-                            local tv, ok_t = safe_call(child, "GetText")
-                            local s = ok_t and safe_text(tv) or safe_text(safe_get(child, "Text"))
-                            if s ~= "" and #s >= 4 and not seen_txt[s] then
-                                seen_txt[s] = true
-                                parts[#parts + 1] = s
+            local seen_txt = {}
+            for _, tb_cls in ipairs({ "TextBlock", "RichTextBlock" }) do
+                local ok_tb, tblist = pcall(FindAllOf, tb_cls)
+                if ok_tb and type(tblist) == "table" then
+                    for _, child in ipairs(tblist) do
+                        if #parts >= 5 then break end
+                        if is_valid(child) then
+                            local fn = safe_full_name(child)
+                            if not fn:find("Default__", 1, true)
+                                and fn:find(parent_path .. ".", 1, true)
+                                and not fn:find("WB_Choise_C", 1, true)
+                                and widget_is_visible(child)
+                            then
+                                local tv, ok_t = safe_call(child, "GetText")
+                                local s = ok_t and safe_text(tv) or safe_text(safe_get(child, "Text"))
+                                if s ~= "" and #s >= 4 and not seen_txt[s] then
+                                    seen_txt[s] = true
+                                    parts[#parts + 1] = s
+                                end
                             end
                         end
                     end
@@ -1357,10 +1369,13 @@ local function build_snapshot()
                     has_wait_select_glass = true
                 elseif ccls == "BCS_ChobiCommand_WaitChoice" then
                     has_wait_choice = true
-                elseif ccls == "BCS_ChobiCommand_WaitNext"
-                    or (ccls:find("Dialogue", 1, true)
-                        and not ccls:find("Choice", 1, true)
-                        and not ccls:find("Accept", 1, true))
+                elseif ccls == "BCS_ChobiCommand_WaitNext" then
+                    has_active_dialogue_cmd = true
+                elseif ccls:find("Dialogue", 1, true)
+                    and ccls ~= "BCS_ChobiCommand_VoiceSyncDialogue"
+                    and not ccls:find("Choice", 1, true)
+                    and not ccls:find("Accept", 1, true)
+                    and safe_get(cur_cmd, "Auto") ~= true
                 then
                     has_active_dialogue_cmd = true
                 end
@@ -1487,6 +1502,11 @@ local function build_snapshot()
         mode = "dialogue"
     else
         mode = "idle"
+    end
+
+    if mode == "board_reroll" and bridge.is_shuffled then
+        bridge.is_shuffled = false
+        bridge.opened_after_shuffle = {}
     end
 
     -- Lightweight IPC-only diagnostics (never forwarded in GameJack semantic_frame).
@@ -2289,8 +2309,10 @@ local function execute_command(cmd)
                     seen_cmds[#seen_cmds + 1] = ccls
                     if ccls == "BCS_ChobiCommand_WaitNext"
                         or (ccls:find("Dialogue", 1, true)
+                            and ccls ~= "BCS_ChobiCommand_VoiceSyncDialogue"
                             and not ccls:find("Choice", 1, true)
-                            and not ccls:find("Accept", 1, true))
+                            and not ccls:find("Accept", 1, true)
+                            and safe_get(cur_cmd, "Auto") ~= true)
                     then
                         local vc = safe_get(cur_cmd, "VoiceComponent")
                         if is_valid(vc) then
