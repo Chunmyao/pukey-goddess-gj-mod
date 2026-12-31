@@ -2325,13 +2325,21 @@ local function execute_command(cmd)
                             and not ccls:find("Accept", 1, true)
                             and safe_get(cur_cmd, "Auto") ~= true)
                     then
+                        -- A plain Dialogue command can also carry voice.
+                        -- Never cut it: report busy so the caller waits,
+                        -- exactly like the VoiceSyncDialogue guard above.
                         local vc = safe_get(cur_cmd, "VoiceComponent")
+                        local playing, ok_p = false, false
                         if is_valid(vc) then
-                            safe_call(vc, "Stop")
+                            playing, ok_p = safe_call(vc, "IsPlaying")
                         end
-                        local _, ok_fin = safe_call(cur_cmd, "FinishExecute")
-                        if ok_fin then
-                            ok = true
+                        if ok_p and playing == true then
+                            err_msg = "voice still playing; wait before dialogue_next"
+                        else
+                            local _, ok_fin = safe_call(cur_cmd, "FinishExecute")
+                            if ok_fin then
+                                ok = true
+                            end
                         end
                     end
                 else
@@ -2595,7 +2603,21 @@ local function poll_tick()
     -- Claim a command before reading it. A timeout and subsequent send from
     -- Python must never make us remove a different command at CMD_PATH.
     local raw_cmd
-    if os.rename(CMD_PATH, CLAIMED_PATH) then
+    local claimed, claim_err = os.rename(CMD_PATH, CLAIMED_PATH)
+    if not claimed and file_exists(CMD_PATH) then
+        -- A stale claimed file (failed remove, crash) would block every
+        -- future command forever. Clear it and retry once; log loudly.
+        os.remove(CLAIMED_PATH)
+        claimed, claim_err = os.rename(CMD_PATH, CLAIMED_PATH)
+        if not claimed then
+            if not bridge.claim_fail_logged then
+                bridge.claim_fail_logged = true
+                log("Failed claiming cmd.json: " .. tostring(claim_err))
+            end
+        end
+    end
+    if claimed then
+        bridge.claim_fail_logged = false
         raw_cmd = read_file_all(CLAIMED_PATH)
         os.remove(CLAIMED_PATH)
     end

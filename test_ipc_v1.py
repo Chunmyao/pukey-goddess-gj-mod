@@ -362,6 +362,16 @@ class IPCRegressionTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(self.ipc.read_state()["state_seq"], 120)
 
+    def test_03_read_state_never_goes_backwards_to_previous(self):
+        self.publish(self.ipc.state_path, dict(self.before, state_seq=30))
+        self.assertEqual(self.ipc.read_state()["state_seq"], 30)
+        # Primary vanishes mid-swap; only the older .previous remains.
+        self.ipc.state_path.rename(self.ipc.ipc_dir / "state.json.gone")
+        self.publish(self.ipc.ipc_dir / "state.json.previous", dict(self.before, state_seq=29))
+        self.assertIsNone(self.ipc.read_state())
+        self.publish(self.ipc.state_path, dict(self.before, state_seq=31))
+        self.assertEqual(self.ipc.read_state()["state_seq"], 31)
+
 
 class LuaContractTests(unittest.TestCase):
     @classmethod

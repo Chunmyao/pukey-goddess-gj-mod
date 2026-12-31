@@ -90,11 +90,19 @@ class FileIPCBackend:
         self.cmd_path = self.ipc_dir / "cmd.json"
         self.ack_path = self.ipc_dir / "ack.json"
         self.settled_state: State | None = None
+        self._seen_seq = 0
 
     def read_state(self) -> State | None:
         state = _record(self.state_path, max_age=_MAX_STATE_AGE)
         if state is None or type(state.get("state_seq")) is not int or state["state_seq"] < 1:
             return None
+        # The .previous fallback can resurrect an older snapshot while the
+        # primary is mid-swap; never let the frame sequence go backwards.
+        # The bridge seeds state_seq from the previous file on restart, so
+        # monotonicity holds across game restarts too.
+        if state["state_seq"] < self._seen_seq:
+            return None
+        self._seen_seq = state["state_seq"]
         return state
 
     def send_command(
@@ -137,7 +145,17 @@ class FileIPCBackend:
         tmp = self.ipc_dir / f"cmd-{cmd_id}.tmp"
         try:
             tmp.write_text(json.dumps(payload, ensure_ascii=False, allow_nan=False), encoding="utf-8")
-            os.replace(tmp, self.cmd_path)
+            # Lua may briefly hold cmd.json open while claiming it; a
+            # sharing violation here is transient, not an illegal action.
+            replace_deadline = time.monotonic() + 1.0
+            while True:
+                try:
+                    os.replace(tmp, self.cmd_path)
+                    break
+                except PermissionError:
+                    if time.monotonic() >= replace_deadline:
+                        raise
+                    time.sleep(_POLL_SECONDS)
             return self._wait_for_state(cmd_id, action, before, deadline)
         except OSError as exc:
             return False, "illegal_action", f"IPC write failed: {exc}"
