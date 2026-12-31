@@ -2366,8 +2366,10 @@ local function execute_command(cmd)
                 local req, ok_req = safe_call(dlg_sub, "GetDialogueRequestId")
                 local rid = (ok_req and type(req) == "number") and math.floor(req) or nil
                 for _, method in ipairs({
-                    "RequestNextDialogue", "NextDialogue", "AdvanceDialogue",
-                    "RequestAdvanceDialogue", "OnDialogueNext", "HandleNextDialogue",
+                    "BroadcastFinishDialogueTextAnimationForRequest",
+                    "BroadcastFinishDialogueTextAnimation",
+                    "NotifyDialogueTextRevealed",
+                    "RequestCompleteDialogueTextReveal",
                 }) do
                     local _, ok_m = safe_call(dlg_sub, method, rid)
                     if ok_m then
