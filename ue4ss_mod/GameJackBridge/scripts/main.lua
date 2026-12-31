@@ -1815,7 +1815,7 @@ local function build_snapshot()
         mode = "dialogue"
     elseif has_wait_select_glass and main_active then
         mode = "select_glass"
-    elseif dialogue_visible and dialogue_text ~= "" and not main_active then
+    elseif dialogue_visible and dialogue_text ~= "" and not main_active and (dialogue_waiting or not (search_active and not search_in_event)) then
         mode = "dialogue"
     elseif search_active and (not search_in_event or not input_locked) and not main_active then
         mode = "search_mode"
