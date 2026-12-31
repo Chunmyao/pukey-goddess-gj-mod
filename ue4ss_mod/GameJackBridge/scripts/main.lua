@@ -1128,7 +1128,7 @@ local function build_snapshot()
     -- Story dialogue in search mode: publish a minimal snapshot and skip
     -- every heavy scan (top UI, widgets, spots, hand, chobi instances).
     -- Full scans during ChoiceDialogue confirm crash the game.
-    if dialogue_visible and dialogue_text ~= "" and not main_active then
+    if dialogue_visible and dialogue_text ~= "" and not main_active and not (search_active and not search_in_event) then
         -- Still surface hand_choice (不喝/喝下) so agents can pick; other
         -- top-UI kinds stay hidden in minimal mode.
         local top_w_m, top_kind_m, nav_btns_m = detect_top_ui()
