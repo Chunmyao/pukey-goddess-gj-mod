@@ -1965,6 +1965,29 @@ local function execute_command(cmd)
                 local ok_fn, fnv = pcall(function() return entry.widget:GetFName():ToString() end)
                 if ok_fn then tname = fnv end
                 if tab_index[tname] ~= nil then
+                    local pages = { TabBasic = "PageBasic", TabSound = "PageSound", TabLanguage = "PageLanguage" }
+                    local parent_path = safe_full_name(bridge.active_ui_widget):match("%s(.+)$") or ""
+                    local ok_u, ulist = pcall(FindAllOf, "Widget")
+                    if ok_u and type(ulist) == "table" then
+                        for _, child in ipairs(ulist) do
+                            if is_valid(child) then
+                                local fn = safe_full_name(child)
+                                local cname = fn:match("%.([%w_]+)$") or ""
+                                if parent_path ~= "" and fn:find(parent_path .. ".", 1, true) then
+                                    for tn, pn in pairs(pages) do
+                                        if cname == pn then
+                                            local vis = (tn == tname) and 0 or 2
+                                            local _, ok_vis = safe_call(child, "SetVisibility", vis)
+                                            log("settings page " .. pn .. " vis=" .. tostring(vis) .. " ok=" .. tostring(ok_vis))
+                                        end
+                                    end
+                                    if cname == "TabBasic" or cname == "TabSound" or cname == "TabLanguage" then
+                                        safe_call(child, "SetTabSelected", cname == tname)
+                                    end
+                                end
+                            end
+                        end
+                    end
                     local _, ok_sel = safe_call(entry.widget, "SetTabSelected", true)
                     log("settings SetTabSelected " .. tname .. " ok=" .. tostring(ok_sel))
                     local _, ok_hc = safe_call(bridge.active_ui_widget, "HandleTabClicked")
