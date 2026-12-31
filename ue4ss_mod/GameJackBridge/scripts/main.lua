@@ -372,6 +372,35 @@ local function collect_nav_buttons_from_widget(w, kind)
     elseif kind == "credits_dialog" then
         push_btn(safe_get(w, "BackButton"), "返回", "HandleBackClicked")
     elseif kind == "settings_menu" then
+        do
+            local parent_path = safe_full_name(w):match("%s(.+)$") or ""
+            local ok_u, ulist = pcall(FindAllOf, "UserWidget")
+            if ok_u and type(ulist) == "table" then
+                for _, child in ipairs(ulist) do
+                    if is_valid(child) then
+                        local fn = safe_full_name(child)
+                        local cls = safe_class_short(child)
+                        if parent_path ~= "" and fn:find(parent_path .. ".", 1, true)
+                            and widget_is_visible(child)
+                            and (cls == "WB_Setting_TabButton_C" or cls == "WB_Setting_OptionRow_C"
+                                or cls == "WB_Setting_VolumeRow_C" or cls == "WB_Setting_ChoiceButtonLang_C")
+                        then
+                            local lbl = read_nav_label(child)
+                            local row_name = fn:match("%.([%w_]+)$") or ""
+                            local tab_labels = { TabBasic = "常规设置", TabSound = "声音设置", TabLanguage = "语言设置" }
+                            if tab_labels[row_name] then
+                                lbl = tab_labels[row_name]
+                            elseif cls == "WB_Setting_VolumeRow_C" then
+                                lbl = row_name .. "=" .. lbl
+                            elseif lbl == "" then
+                                lbl = row_name ~= "" and row_name or cls
+                            end
+                            push_btn(child, lbl, "OnButtonClicked", { force_label = lbl, allow_fading = true })
+                        end
+                    end
+                end
+            end
+        end
         push_btn(safe_get(w, "DecideButton"), "保存/确定", "settings_decide")
         push_btn(safe_get(w, "BackButton"), "返回", "settings_close")
         push_btn(safe_get(w, "DefaultButton"), "恢复默认", "settings_default")
