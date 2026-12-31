@@ -2334,9 +2334,14 @@ local function execute_command(cmd)
                     if ccls == "BCS_ChobiCommand_WaitNext"
                         or (ccls:find("Dialogue", 1, true)
                             and ccls ~= "BCS_ChobiCommand_VoiceSyncDialogue"
-                            and not ccls:find("Choice", 1, true)
                             and not ccls:find("Accept", 1, true)
-                            and safe_get(cur_cmd, "Auto") ~= true)
+                            and safe_get(cur_cmd, "Auto") ~= true
+                            -- ChoiceDialogue first shows its prompt line with a
+                            -- next indicator; choices appear after advancing.
+                            -- Only finish it while no choice widget is up, so
+                            -- a real choice is never skipped by dialogue_next.
+                            and not (ccls:find("Choice", 1, true)
+                                and bridge.active_ui_kind == "hand_choice"))
                     then
                         -- A plain Dialogue command can also carry voice.
                         -- Never cut it: report busy so the caller waits,
