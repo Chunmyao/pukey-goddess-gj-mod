@@ -1407,12 +1407,6 @@ local function build_snapshot()
                 add_cmd(inst)
             end)
         end
-        local ok_all, all_inst = pcall(FindAllOf, "CBS_ScriptInstance")
-        if ok_all and type(all_inst) == "table" then
-            for _, inst in ipairs(all_inst) do
-                add_cmd(inst)
-            end
-        end
     end)
 
     local input_lock_sub = find_subsystem("BCS_InputLockSubsystem")
@@ -1522,76 +1516,11 @@ local function build_snapshot()
         bridge.opened_after_shuffle = {}
     end
 
-    -- Lightweight IPC-only diagnostics (never forwarded in GameJack semantic_frame).
+    -- IPC-only diagnostics removed: per-snapshot FindAllOf scans crashed
+    -- story dialogue confirm. Keep empty arrays for state.json compat.
     local debug_widgets = json.array()
-    pcall(function()
-        local wlist = FindAllOf("UserWidget")
-        if type(wlist) == "table" then
-            for i = #wlist, 1, -1 do
-                if #debug_widgets >= 20 then break end
-                local w = wlist[i]
-                if is_top_viewport_widget_visible(w) then
-                    local btn_cnt = 0
-                    local tree = safe_get(w, "WidgetTree")
-                    if is_valid(tree) then
-                        foreach_tarray(safe_get(tree, "AllWidgets"), function(_, ch)
-                            if not is_valid(ch) then return end
-                            if safe_get(ch, "OnButtonClicked") ~= nil or safe_get(ch, "HandleButtonClicked") ~= nil then
-                                btn_cnt = btn_cnt + 1
-                            end
-                        end)
-                    end
-                    debug_widgets[#debug_widgets + 1] = json.object({
-                        class_name = safe_class_short(w),
-                        full_name = safe_full_name(w),
-                        button_count = btn_cnt,
-                    })
-                end
-            end
-        end
-    end)
-
     local debug_actors = json.array()
-    pcall(function()
-        if is_valid(sel_sub) then
-            local reg = safe_get(sel_sub, "RegisteredActors")
-            if reg ~= nil and reg.ForEach ~= nil then
-                reg:ForEach(function(k, _)
-                    if #debug_actors >= 20 then return end
-                    local actor = k
-                    pcall(function() actor = k:get() end)
-                    if is_valid(actor) then
-                        debug_actors[#debug_actors + 1] = json.object({
-                            class_name = safe_class_short(actor),
-                            name = safe_full_name(actor),
-                        })
-                    end
-                end)
-            end
-        end
-    end)
-
     local debug_input_guide = json.array()
-    pcall(function()
-        local glist = FindAllOf("WB_InteractInputButton_C")
-        if type(glist) == "table" then
-            for _, gw in ipairs(glist) do
-                if is_valid(gw) and not safe_full_name(gw):find("Default__", 1, true) then
-                    local vis_prop = safe_get(gw, "Visible") == true
-                    local tb = safe_get(gw, "TextBlock_55")
-                    local txt = ""
-                    if is_valid(tb) then
-                        local tv, ok_t = safe_call(tb, "GetText")
-                        txt = ok_t and safe_text(tv) or safe_text(safe_get(tb, "Text"))
-                    end
-                    debug_input_guide[#debug_input_guide + 1] = json.object({
-                        visible = vis_prop,
-                        text = txt,
-                    })
-                end
-            end
-        end
-    end)
 
     local coins = 0
     local coins_getcoin, coins_current = -1, -1
