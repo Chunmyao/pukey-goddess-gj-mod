@@ -1783,10 +1783,26 @@ local function build_snapshot()
         comic_event = true,
         menu = true,
     }
+    local gauge = is_valid(main_sub) and math.floor(safe_get(main_sub, "FamRuleGauge") or 0) or 0
+    local gauge_max = 3
+    if is_valid(main_sub) then
+        local gm, ok_gm = safe_call(main_sub, "GetFamRuleGaugeMax")
+        if ok_gm and type(gm) == "number" and gm >= 1 then gauge_max = math.floor(gm) end
+    end
+    local fam_rule_gauge_full = false
+    if is_valid(main_sub) then
+        local gf, ok_gf = safe_call(main_sub, "IsFamRuleGaugeFull")
+        if ok_gf and type(gf) == "boolean" then
+            fam_rule_gauge_full = gf
+        else
+            fam_rule_gauge_full = (gauge_max > 0 and gauge >= gauge_max)
+        end
+    end
+
     if top_kind and ui_modes[top_kind] then
         mode = top_kind
     elseif top_kind == "hand_choice" then
-        if main_active and not in_event and not has_wait_choice then
+        if main_active and not in_event and not has_wait_choice and not fam_rule_gauge_full then
             mode = "board_reroll"
         else
             mode = "hand_choice"
@@ -1803,7 +1819,7 @@ local function build_snapshot()
         if discard_mode then
             mode = "discard"
         elseif top_kind == "hand_choice" then
-            mode = "board_reroll"
+            mode = fam_rule_gauge_full and "hand_choice" or "board_reroll"
         elseif trick_cancel_visible and (selection_enabled or has_selectable_glass) then
             mode = "trick_target"
         elseif available_phase == 1 then
@@ -1819,6 +1835,34 @@ local function build_snapshot()
         mode = "dialogue"
     else
         mode = "idle"
+    end
+
+    -- Enrich FamRule suggestion hand_choice with the suggested FamRule name & effect.
+    if mode == "hand_choice" and main_active and fam_rule_gauge_full and type(ui_info) == "table" and is_valid(main_sub) then
+        local sug_parts = {}
+        for _, field_name in ipairs({ "LastSuggestedFamSkill", "LastSuggestedFamSkillPartner" }) do
+            local fa = safe_get(main_sub, field_name)
+            if is_valid(fa) then
+                local fname = safe_text(safe_get(fa, "ItemName"))
+                local fdesc = extract_skill_desc(fa)
+                if fname ~= "" then
+                    if fdesc ~= "" then
+                        sug_parts[#sug_parts + 1] = fname .. "：" .. fdesc
+                    else
+                        sug_parts[#sug_parts + 1] = fname
+                    end
+                end
+            end
+        end
+        if #sug_parts > 0 then
+            local sug_text = "建议梵诡: " .. table.concat(sug_parts, " + ")
+            local cur_t = type(ui_info.text) == "string" and ui_info.text or ""
+            if cur_t == "" then
+                ui_info.text = sug_text
+            elseif not cur_t:find(sug_parts[1], 1, true) then
+                ui_info.text = sug_text .. " | " .. cur_t
+            end
+        end
     end
 
     if mode == "board_reroll" and bridge.is_shuffled then
@@ -1848,12 +1892,6 @@ local function build_snapshot()
     local wins = is_valid(prog_sub) and math.floor(safe_get(prog_sub, "CurrentLevelWinCount") or 0) or 0
     local in_challenge, ok_ch = safe_call(prog_sub, "IsInChallengeMode")
     local turn = is_valid(main_sub) and math.floor(safe_get(main_sub, "CurrentTurn") or 0) + 1 or 0
-    local gauge = is_valid(main_sub) and math.floor(safe_get(main_sub, "FamRuleGauge") or 0) or 0
-    local gauge_max = 3
-    if is_valid(main_sub) then
-        local gm, ok_gm = safe_call(main_sub, "GetFamRuleGaugeMax")
-        if ok_gm and type(gm) == "number" and gm >= 1 then gauge_max = math.floor(gm) end
-    end
 
     local help_topics, help_targets = collect_help_topics(top_w, top_kind, false)
     bridge.active_help_targets = help_targets

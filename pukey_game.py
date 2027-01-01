@@ -967,6 +967,18 @@ def project(raw: dict[str, Any], seat_id: str | None) -> tuple[dict, dict, dict]
                 f"{base_duel_summary} | 弃牌: 已选 {d_info.get('selected_count', 0)}/{d_info.get('required_count', 0)}"
                 + (" (可确认)" if d_info.get("can_confirm") else " (请先勾选手牌)")
             )
+        elif mode == "hand_choice":
+            ui_info = raw.get("ui") if isinstance(raw.get("ui"), dict) else {}
+            ui_txt = str(ui_info.get("text") or "").strip()
+            if ui_txt:
+                summary = f"{base_duel_summary} | {ui_txt[:90]}"
+            else:
+                btn_labels = " / ".join(
+                    str(b.get("label") or "")
+                    for b in (ui_info.get("buttons") or [])
+                    if isinstance(b, dict)
+                )
+                summary = f"{base_duel_summary} | 选择: {btn_labels}"
         elif mode == "duel_waiting":
             summary = f"{base_duel_summary} | 杯: 过渡中"
         else:

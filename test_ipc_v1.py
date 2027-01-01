@@ -451,6 +451,15 @@ class LuaContractTests(unittest.TestCase):
         self.assertIn('if mode == "board_reroll" and bridge.is_shuffled then', source)
         self.assertIn("RichTextBlock", source)
 
+    def test_fam_rule_full_hand_choice_not_misclassified_as_board_reroll(self):
+        source = self.source
+        self.assertIn('safe_call(main_sub, "IsFamRuleGaugeFull")', source)
+        self.assertIn(
+            "if main_active and not in_event and not has_wait_choice and not fam_rule_gauge_full then",
+            source,
+        )
+        self.assertIn('"LastSuggestedFamSkill"', source)
+
 
 if __name__ == "__main__":
     unittest.main()
