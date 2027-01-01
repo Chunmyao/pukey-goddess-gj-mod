@@ -460,6 +460,16 @@ class LuaContractTests(unittest.TestCase):
         )
         self.assertIn('"LastSuggestedFamSkill"', source)
 
+    def test_interacted_reward_spots_filtered_except_door_to_bar(self):
+        source = self.source
+        snap = source[source.index("-- 3D Exploration (SearchMode)"):source.index("-- Scan active ChobiScript")]
+        self.assertIn('pid ~= 15 and label ~= "返回吧台"', snap)
+        self.assertRegex(snap, re.compile(r"if interacted then\s+can_interact = false"))
+        si = source[source.index('elseif action == "search_interact" then'):source.index('elseif action == "start_new_game" then')]
+        self.assertIn('pid ~= 15 and lbl ~= "返回吧台"', si)
+        self.assertIn('if safe_get(target, "bIsInteracted") == true then', si)
+        self.assertIn('"spot already interacted for point_id="', si)
+
 
 if __name__ == "__main__":
     unittest.main()

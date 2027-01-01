@@ -1612,17 +1612,21 @@ local function build_snapshot()
             -- Note: unique lose-search souls (e.g. SOULS_UNIQUE_ICE02 on ToiletMirror)
             -- and non-soul spots (ToiletPainting) live in InteractPointData rather than
             -- BCS_SoulSubsystem.SearchAssignments, so trust HasAnyWardData() when available.
-            if can_interact and label ~= "返回吧台"
+            if can_interact and pid ~= 15 and label ~= "返回吧台"
                 and safe_class_short(obj):find("Reward", 1, true) then
-                local hw_res, ok_hw = safe_call(obj, "HasAnyWardData")
-                if ok_hw then
-                    if hw_res == false then
-                        can_interact = false
-                    end
-                elseif search_is_lose and is_valid(soul_sub) then
-                    local sr, ok_sr = safe_call(soul_sub, "GetAssignedSoul", pid)
-                    if ok_sr and safe_text(sr) == "" then
-                        can_interact = false
+                if interacted then
+                    can_interact = false
+                else
+                    local hw_res, ok_hw = safe_call(obj, "HasAnyWardData")
+                    if ok_hw then
+                        if hw_res == false then
+                            can_interact = false
+                        end
+                    elseif search_is_lose and is_valid(soul_sub) then
+                        local sr, ok_sr = safe_call(soul_sub, "GetAssignedSoul", pid)
+                        if ok_sr and safe_text(sr) == "" then
+                            can_interact = false
+                        end
                     end
                 end
             end
@@ -2900,7 +2904,11 @@ local function execute_command(cmd)
         -- (e.g. ToiletMirror after taking soul, FamWallet in win search).
         if safe_class_short(target):find("Reward", 1, true) then
             local lbl = safe_text(safe_get(target, "InteractActionText"))
-            if lbl ~= "返回吧台" then
+            if pid ~= 15 and lbl ~= "返回吧台" then
+                if safe_get(target, "bIsInteracted") == true then
+                    write_ack(cmd_id, false, "illegal_action", "spot already interacted for point_id=" .. tostring(pid))
+                    return
+                end
                 local hw_res, ok_hw = safe_call(target, "HasAnyWardData")
                 if ok_hw then
                     if hw_res == false then
