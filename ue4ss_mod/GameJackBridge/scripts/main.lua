@@ -390,6 +390,29 @@ local function collect_nav_buttons_from_widget(w, kind)
     elseif kind == "credits_dialog" then
         push_btn(safe_get(w, "BackButton"), "返回", "HandleBackClicked")
     elseif kind == "settings_menu" then
+        local vm = safe_get(w, "ViewModel")
+        local cur_tab, ok_ct = safe_call(w, "GetCurrentTab")
+        local cur_tab_idx = (ok_ct and type(cur_tab) == "number") and math.floor(cur_tab) or nil
+        local tab_labels = { TabBasic = "常规设置", TabSound = "声音设置", TabLanguage = "语言设置" }
+        local tab_indices = { TabBasic = 0, TabSound = 1, TabLanguage = 2 }
+        local item_labels = {
+            [0] = "画质",
+            [1] = "窗口模式",
+            [2] = "分辨率",
+            [3] = "帧率",
+            [4] = "文字速度",
+            [5] = "主音量",
+            [6] = "背景音乐音量",
+            [7] = "音效音量",
+            [8] = "语音音量",
+            [9] = "语言",
+            [10] = "视角灵敏度",
+            [11] = "视角反转",
+            [12] = "键盘布局",
+            [13] = "特殊屏幕效果",
+            [14] = "探索视野",
+            [15] = "探索移动速度",
+        }
         do
             local parent_path = safe_full_name(w):match("%s(.+)$") or ""
             local ok_u, ulist = pcall(FindAllOf, "UserWidget")
@@ -399,21 +422,46 @@ local function collect_nav_buttons_from_widget(w, kind)
                         local fn = safe_full_name(child)
                         local cls = safe_class_short(child)
                         if parent_path ~= "" and fn:find(parent_path .. ".", 1, true)
-                            and widget_is_visible(child)
+                            and widget_chain_visible(child)
                             and (cls == "WB_Setting_TabButton_C" or cls == "WB_Setting_OptionRow_C"
                                 or cls == "WB_Setting_VolumeRow_C" or cls == "WB_Setting_ChoiceButtonLang_C")
                         then
-                            local lbl = read_nav_label(child)
+                            local raw_lbl = read_nav_label(child)
                             local row_name = fn:match("%.([%w_]+)$") or ""
-                            local tab_labels = { TabBasic = "常规设置", TabSound = "声音设置", TabLanguage = "语言设置" }
+                            local lbl = raw_lbl
+                            local extra = { allow_fading = true, use_uinav_select = false }
                             if tab_labels[row_name] then
                                 lbl = tab_labels[row_name]
-                            elseif cls == "WB_Setting_VolumeRow_C" then
-                                lbl = row_name .. "=" .. lbl
+                                if cur_tab_idx ~= nil and tab_indices[row_name] == cur_tab_idx then
+                                    extra.selected = true
+                                end
+                            elseif cls == "WB_Setting_OptionRow_C" or cls == "WB_Setting_VolumeRow_C" then
+                                local item_v = safe_get(child, "Item")
+                                local item_idx = (type(item_v) == "number") and math.floor(item_v) or nil
+                                local friendly = (item_idx ~= nil and item_labels[item_idx]) or ""
+                                local val_txt = ""
+                                if item_idx ~= nil and is_valid(vm) then
+                                    local vt, ok_vt = safe_call(vm, "GetValueText", item_idx)
+                                    if ok_vt then val_txt = safe_text(vt) end
+                                    local ie, ok_ie = safe_call(vm, "IsItemEnabled", item_idx)
+                                    if ok_ie and ie == false then
+                                        extra.enabled = false
+                                        extra.lock_reason = "当前不可调整"
+                                    end
+                                end
+                                if val_txt == "" then val_txt = raw_lbl end
+                                if friendly ~= "" then
+                                    lbl = (val_txt ~= "") and (friendly .. "=" .. val_txt) or friendly
+                                elseif val_txt ~= "" then
+                                    lbl = val_txt
+                                else
+                                    lbl = "设置项"
+                                end
                             elseif lbl == "" then
-                                lbl = row_name ~= "" and row_name or cls
+                                lbl = "语言选项"
                             end
-                            push_btn(child, lbl, "OnButtonClicked", { force_label = lbl, allow_fading = true, use_uinav_select = false })
+                            extra.force_label = lbl
+                            push_btn(child, lbl, "OnButtonClicked", extra)
                         end
                     end
                 end
@@ -421,8 +469,8 @@ local function collect_nav_buttons_from_widget(w, kind)
         end
         push_btn(safe_get(w, "DecideButton"), "保存/确定", "settings_decide")
         push_btn(safe_get(w, "BackButton"), "返回", "settings_close")
-        push_btn(safe_get(w, "DefaultButton"), "恢复默认", "settings_default")
-        push_btn(safe_get(w, "ControllerConfigButton"), "手柄设置", "OnButtonClicked")
+        push_btn(safe_get(w, "DefaultButton"), "恢复默认", "settings_default", { destructive = true })
+        push_btn(safe_get(w, "ControllerConfigButton"), "手柄设置", "OnButtonClicked", { external_link = true })
     elseif kind == "confirm_dialog" then
         push_btn(safe_get(w, "YesButton"), "确认", "OnButtonClicked", { submit_answer = true })
         push_btn(safe_get(w, "NoButton"), "取消", "OnButtonClicked", { submit_answer = false })
@@ -832,6 +880,19 @@ local function extract_widget_text(w, kind, nav_btns)
         if is_valid(ver_obj) and widget_chain_visible(ver_obj) then
             push_unique_txt(safe_text(safe_get(ver_obj, "Text")))
         end
+    elseif kind == "settings_menu" then
+        local tab_names = { [0] = "常规设置", [1] = "声音设置", [2] = "语言设置" }
+        local cur_tab, ok_ct = safe_call(w, "GetCurrentTab")
+        if ok_ct and type(cur_tab) == "number" and tab_names[math.floor(cur_tab)] then
+            push_unique_txt("当前页签: " .. tab_names[math.floor(cur_tab)])
+        end
+        local vm = safe_get(w, "ViewModel")
+        if is_valid(vm) then
+            local pending, ok_pd = safe_call(vm, "HasPendingChanges")
+            if ok_pd and type(pending) == "boolean" then
+                push_unique_txt(pending and "有未保存修改" or "无未保存修改")
+            end
+        end
     end
     local soul_popup = safe_get(w, "SoulPopup")
     local soul_popup_visible = (soul_popup ~= nil) and widget_is_visible(soul_popup)
@@ -908,6 +969,7 @@ local function serialize_ui_buttons(nav_btns)
         }
         if b.enabled == false then btn_obj.enabled = false end
         if b.lock_reason and b.lock_reason ~= "" then btn_obj.lock_reason = b.lock_reason end
+        if b.selected == true then btn_obj.selected = true end
         if b.destructive == true then btn_obj.destructive = true end
         if b.external_link == true then btn_obj.external_link = true end
         out[i] = json.object(btn_obj)
@@ -934,6 +996,61 @@ local function read_interacting_point_data(search_sub)
     local cur = find_interacting_object(search_sub)
     if not is_valid(cur) then return nil end
     return safe_get(cur, "InteractPointData")
+end
+
+local function is_one_time_reward_spot(obj)
+    local pdata = safe_get(obj, "InteractPointData")
+    local spends_cost = nil
+    local soul_id_txt = ""
+    if pdata ~= nil then
+        local sc = safe_get(pdata, "bIsSpendSearchCost")
+        if type(sc) == "boolean" then spends_cost = sc end
+        soul_id_txt = safe_text(safe_get(pdata, "SoulID"))
+    end
+    -- Explicit soul assignment in InteractPointData (e.g. ToiletMirror) is one-time.
+    if soul_id_txt ~= "" then return true end
+    -- Explicit non-cost reward spots (e.g. ToiletPainting / lore spots) are repeatable.
+    if spends_cost == false then return false end
+    -- Otherwise conservatively treat interacted reward spots as one-time.
+    return true
+end
+
+local function read_fallback_dialogue_text(dlg_sub, include_widgets)
+    if is_valid(dlg_sub) then
+        local req = safe_get(dlg_sub, "CurrentDialogueRequest")
+        if req ~= nil then
+            local rt = safe_text(safe_get(req, "Text"))
+            if rt ~= "" then return rt end
+        end
+    end
+    if not include_widgets then return "" end
+    local parts = {}
+    local seen = {}
+    local widget_specs = {
+        { "BCS_DialogueTextWidget", { "TextBlock_1Line", "TextBlock_2Line_0", "TextBlock_2Line_1" } },
+        { "WB_CommonDialogue_ForSearch_C", { "Text_Heading", "Text_Sub" } },
+    }
+    for _, spec in ipairs(widget_specs) do
+        local ok_w, wlist = pcall(FindAllOf, spec[1])
+        if ok_w and type(wlist) == "table" then
+            for i = #wlist, 1, -1 do
+                local dw = wlist[i]
+                if is_valid(dw) and not safe_full_name(dw):find("Default__", 1, true) and widget_chain_visible(dw) then
+                    for _, f in ipairs(spec[2]) do
+                        local tb = safe_get(dw, f)
+                        if is_valid(tb) and widget_chain_visible(tb) then
+                            local s = safe_text(safe_get(tb, "Text")):gsub("^%s+", ""):gsub("%s+$", "")
+                            if s ~= "" and not seen[s] then
+                                seen[s] = true
+                                parts[#parts + 1] = s
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return table.concat(parts, " | ")
 end
 
 local function extract_hand_choice_prompt(dlg_sub, search_sub, dialogue_text, dialogue_visible)
@@ -1178,6 +1295,9 @@ local function build_snapshot()
     local dialogue_visible = ok_dv and dlg_vis == true
     local dialogue_waiting = ok_dw and dlg_wait == true
     local dialogue_text = is_valid(dlg_sub) and safe_text(safe_get(dlg_sub, "CurrentDialogueText")) or ""
+    if dialogue_visible and dialogue_text == "" then
+        dialogue_text = read_fallback_dialogue_text(dlg_sub, not main_active and (search_active or search_in_event))
+    end
 
     local input_lock_sub_m = find_subsystem("BCS_InputLockSubsystem")
     local input_locked_m = is_valid(input_lock_sub_m) and (select(1, safe_call(input_lock_sub_m, "IsInputLocked")) == true) or false
@@ -1662,21 +1782,18 @@ local function build_snapshot()
             -- Note: unique lose-search souls (e.g. SOULS_UNIQUE_ICE02 on ToiletMirror)
             -- and non-soul spots (ToiletPainting) live in InteractPointData rather than
             -- BCS_SoulSubsystem.SearchAssignments, so trust HasAnyWardData() when available.
+            -- Non-cost lore/painting spots (bIsSpendSearchCost == false, no SoulID) stay repeatable.
             if can_interact and pid ~= 15 and label ~= "返回吧台"
                 and safe_class_short(obj):find("Reward", 1, true) then
-                if interacted then
+                local hw_res, ok_hw = safe_call(obj, "HasAnyWardData")
+                if ok_hw and hw_res == false then
                     can_interact = false
-                else
-                    local hw_res, ok_hw = safe_call(obj, "HasAnyWardData")
-                    if ok_hw then
-                        if hw_res == false then
-                            can_interact = false
-                        end
-                    elseif search_is_lose and is_valid(soul_sub) then
-                        local sr, ok_sr = safe_call(soul_sub, "GetAssignedSoul", pid)
-                        if ok_sr and safe_text(sr) == "" then
-                            can_interact = false
-                        end
+                elseif interacted and is_one_time_reward_spot(obj) then
+                    can_interact = false
+                elseif not ok_hw and search_is_lose and is_valid(soul_sub) then
+                    local sr, ok_sr = safe_call(soul_sub, "GetAssignedSoul", pid)
+                    if ok_sr and safe_text(sr) == "" then
+                        can_interact = false
                     end
                 end
             end
@@ -1724,6 +1841,7 @@ local function build_snapshot()
     local debug_chobi_cmds = json.array()
     local has_active_dialogue_cmd = false
     local has_any_dialogue_cmd = false
+    local active_dialogue_cmd_text = ""
     local has_wait_select_glass = false
     local has_wait_choice = false
     pcall(function()
@@ -1750,6 +1868,10 @@ local function build_snapshot()
                     has_any_dialogue_cmd = true
                 elseif ccls:find("Dialogue", 1, true) then
                     has_any_dialogue_cmd = true
+                    if active_dialogue_cmd_text == "" then
+                        local ct = safe_text(safe_get(cur_cmd, "Text"))
+                        if ct ~= "" then active_dialogue_cmd_text = ct end
+                    end
                     if ccls ~= "BCS_ChobiCommand_VoiceSyncDialogue"
                         and not ccls:find("Choice", 1, true)
                         and not ccls:find("Accept", 1, true)
@@ -1956,6 +2078,10 @@ local function build_snapshot()
     local help_topics_out = json.array()
     for i, t in ipairs(help_topics) do help_topics_out[i] = t end
 
+    if dialogue_text == "" and active_dialogue_cmd_text ~= "" then
+        dialogue_text = active_dialogue_cmd_text
+    end
+
     return json.object({
         state_seq = bridge.state_seq + 1,
         mode = mode,
@@ -1997,8 +2123,8 @@ local function build_snapshot()
         }),
         dialogue = json.object({
             visible = dialogue_visible,
-            waiting_for_next = dialogue_visible and (has_active_dialogue_cmd or dialogue_waiting),
-            text = dialogue_visible and dialogue_text or "",
+            waiting_for_next = (dialogue_visible or mode == "dialogue") and (has_active_dialogue_cmd or dialogue_waiting),
+            text = (dialogue_visible or mode == "dialogue") and dialogue_text or "",
         }),
         ui = ui_info,
         help_topics = help_topics_out,
@@ -2956,20 +3082,20 @@ local function execute_command(cmd)
         end
         -- Re-interacting a consumed/inactive reward object crashes the game
         -- (e.g. ToiletMirror after taking soul, FamWallet in win search).
+        -- Non-cost lore/painting spots (bIsSpendSearchCost == false, no SoulID) stay repeatable.
         if safe_class_short(target):find("Reward", 1, true) then
             local lbl = safe_text(safe_get(target, "InteractActionText"))
             if pid ~= 15 and lbl ~= "返回吧台" then
-                if safe_get(target, "bIsInteracted") == true then
+                local hw_res, ok_hw = safe_call(target, "HasAnyWardData")
+                if ok_hw and hw_res == false then
+                    write_ack(cmd_id, false, "illegal_action", "spot already consumed (no reward data) for point_id=" .. tostring(pid))
+                    return
+                end
+                if safe_get(target, "bIsInteracted") == true and is_one_time_reward_spot(target) then
                     write_ack(cmd_id, false, "illegal_action", "spot already interacted for point_id=" .. tostring(pid))
                     return
                 end
-                local hw_res, ok_hw = safe_call(target, "HasAnyWardData")
-                if ok_hw then
-                    if hw_res == false then
-                        write_ack(cmd_id, false, "illegal_action", "spot already consumed (no reward data) for point_id=" .. tostring(pid))
-                        return
-                    end
-                elseif is_lose_search then
+                if not ok_hw and is_lose_search then
                     local soul_sub = find_subsystem("BCS_SoulSubsystem")
                     if is_valid(soul_sub) then
                         local sr, ok_sr = safe_call(soul_sub, "GetAssignedSoul", pid)
@@ -2985,10 +3111,12 @@ local function execute_command(cmd)
             local pd = safe_get(target, "InteractPointData")
             local fields = {}
             if pd ~= nil then
-                for _, fn in ipairs({"ChoiceRejectText","ChoiceAcceptText","bIsOneTime","IsOneTime","InteractCount","MaxInteractCount","bConsumed","SoulId","AssignedSoul","RewardId","ItemId","KeyItemId"}) do
+                for _, fn in ipairs({"bIsSpendSearchCost","bIsSkipRewardChoiceUI","ChoiceRejectText","ChoiceAcceptText"}) do
                     local v = safe_get(pd, fn)
                     if v ~= nil then fields[#fields + 1] = fn .. "=" .. tostring(v) end
                 end
+                local sid_txt = safe_text(safe_get(pd, "SoulID"))
+                if sid_txt ~= "" then fields[#fields + 1] = "has_soul_id=true" end
             end
             log("search_interact guard pid=" .. pid .. " interacted=" .. tostring(safe_get(target, "bIsInteracted"))
                 .. " pdata=" .. table.concat(fields, ","))

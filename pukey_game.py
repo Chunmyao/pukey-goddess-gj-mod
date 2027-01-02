@@ -241,6 +241,7 @@ _DESTRUCTIVE_LABELS = {
     "退出游戏",
     "删除存档",
     "返回标题",
+    "恢复默认",
     "quit",
     "quit game",
     "exit",
@@ -250,6 +251,7 @@ _DESTRUCTIVE_LABELS = {
     "return to title",
     "back to title",
     "title screen",
+    "reset to defaults",
 }
 _EXTERNAL_LINK_LABELS = {
     "直播相关规范",
@@ -257,10 +259,12 @@ _EXTERNAL_LINK_LABELS = {
     "x (twitter)",
     "twitter",
     "问题反馈",
+    "手柄设置",
     "stream guide",
     "streaming guidelines",
     "bug report",
     "feedback",
+    "controller config",
 }
 
 

@@ -438,15 +438,41 @@ class LuaContractTests(unittest.TestCase):
 
     def test_interacted_reward_spots_filtered_except_door_to_bar(self):
         source = self.source
+        helper = source[
+            source.index("local function is_one_time_reward_spot"):source.index("local function read_fallback_dialogue_text")
+        ]
+        self.assertIn('"bIsSpendSearchCost"', helper)
+        self.assertIn('"SoulID"', helper)
+        self.assertIn("if spends_cost == false then return false end", helper)
         snap = source[source.index("-- 3D Exploration (SearchMode)"):source.index("-- Scan active ChobiScript")]
         self.assertIn('pid ~= 15 and label ~= "返回吧台"', snap)
-        self.assertRegex(snap, re.compile(r"if interacted then\s+can_interact = false"))
+        self.assertIn("elseif interacted and is_one_time_reward_spot(obj) then", snap)
         si = source[
             source.index('elseif action == "search_interact" then'):source.index('elseif action == "start_new_game" then')
         ]
         self.assertIn('pid ~= 15 and lbl ~= "返回吧台"', si)
-        self.assertIn('if safe_get(target, "bIsInteracted") == true then', si)
+        self.assertIn('if safe_get(target, "bIsInteracted") == true and is_one_time_reward_spot(target) then', si)
         self.assertIn('"spot already interacted for point_id="', si)
+
+    def test_search_dialogue_fallback_and_settings_ax_guards(self):
+        source = self.source
+        fb = source[
+            source.index("local function read_fallback_dialogue_text"):source.index("local function extract_hand_choice_prompt")
+        ]
+        self.assertIn("CurrentDialogueRequest", fb)
+        self.assertIn("BCS_DialogueTextWidget", fb)
+        self.assertIn("WB_CommonDialogue_ForSearch_C", fb)
+        self.assertIn("widget_chain_visible", fb)
+        settings = source[
+            source.index('elseif kind == "settings_menu" then'):source.index('elseif kind == "confirm_dialog" then')
+        ]
+        self.assertIn("widget_chain_visible(child)", settings)
+        self.assertIn("IsItemEnabled", settings)
+        self.assertIn("GetCurrentTab", settings)
+        self.assertIn("extra.selected = true", settings)
+        self.assertIn('{ destructive = true }', settings)
+        self.assertIn('{ external_link = true }', settings)
+        self.assertNotIn("lbl = row_name", settings)
 
 
 if __name__ == "__main__":

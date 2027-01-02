@@ -76,7 +76,7 @@ def check_widgets() -> dict:
         ("growth_screen", ["继续"], False),
         ("soul_result", ["确定"], False),
         ("credits_dialog", ["返回"], True),
-        ("settings_menu", ["保存/确定", "返回", "恢复默认"], True),
+        ("settings_menu", ["保存/确定", "返回", "恢复默认", "手柄设置"], True),
         ("coin_flip", ["停止硬币"], False),
         ("tips_list", ["上一页", "下一页", "返回"], True),
         ("trick_list", ["返回"], True),
@@ -204,8 +204,40 @@ def check_widgets() -> dict:
         "external_link",
         "IA_Interact",
         "has_any_dialogue_cmd",
+        "is_one_time_reward_spot",
+        "read_fallback_dialogue_text",
+        "bIsSpendSearchCost",
+        "HasPendingChanges",
+        "IsItemEnabled",
+        "b.selected == true",
     ):
         assert token in lua_src, f"missing {token!r} in main.lua"
+
+    # Settings menu AX guards: DefaultButton is destructive, ControllerConfigButton is external_link.
+    settings_raw = {
+        "mode": "settings_menu",
+        "active_seat": SEAT_PLAYER,
+        "ui": {
+            "kind": "settings_menu",
+            "text": "当前页签: 常规设置 | 无未保存修改",
+            "buttons": [
+                {"index": 0, "label": "常规设置", "selected": True},
+                {"index": 1, "label": "声音设置"},
+                {"index": 2, "label": "保存/确定"},
+                {"index": 3, "label": "返回"},
+                {"index": 4, "label": "恢复默认"},
+                {"index": 5, "label": "手柄设置"},
+                {"index": 6, "label": "分辨率=1920x1080", "enabled": False, "lock_reason": "当前不可调整"},
+            ],
+        },
+    }
+    s_state, _ = _make_state(settings_raw)
+    assert s_state["action_options"]["click_nav"]["button_index"] == [0, 1, 2, 3]
+    s_btns = {b["index"]: b for b in s_state["ui"]["buttons"]}
+    assert s_btns[0].get("selected") is True
+    assert s_btns[4].get("destructive") is True
+    assert s_btns[5].get("external_link") is True
+    assert s_btns[6].get("enabled") is False
     return locked_raw
 
 
