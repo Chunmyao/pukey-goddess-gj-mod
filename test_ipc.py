@@ -538,6 +538,14 @@ class LuaContractTests(unittest.TestCase):
         self.assertIn("IsRankDialogOpen", tl_btn)
         self.assertIn("if not (ok_ro and rank_open == true) then", tl_btn)
 
+    def test_minimal_dialogue_surfaces_confirm_dialog(self):
+        source = self.source
+        minimal = source[
+            source.index("local top_w_m, top_kind_m, nav_btns_m = detect_top_ui()"):source.index("local settings_m =")
+        ]
+        for kind in ("confirm_dialog", "item_get", "soul_result", "soul_trick_result", "reward_accept", "coin_flip", "tips_list", "growth_screen"):
+            self.assertIn(f'top_kind_m == "{kind}"', minimal)
+
 
 if __name__ == "__main__":
     unittest.main()

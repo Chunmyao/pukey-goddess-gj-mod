@@ -1504,7 +1504,11 @@ local function build_snapshot()
         local ui_m = json.null
         local mode_m = "dialogue"
         if (top_kind_m == "hand_choice" or top_kind_m == "choice_list"
-            or top_kind_m == "tutorial_dialog" or top_kind_m == "help_dialog"
+            or top_kind_m == "confirm_dialog" or top_kind_m == "tutorial_dialog"
+            or top_kind_m == "help_dialog" or top_kind_m == "item_get"
+            or top_kind_m == "soul_result" or top_kind_m == "soul_trick_result"
+            or top_kind_m == "reward_accept" or top_kind_m == "coin_flip"
+            or top_kind_m == "tips_list" or top_kind_m == "growth_screen"
             or top_kind_m == "game_menu" or top_kind_m == "status_check"
             or top_kind_m == "settings_menu" or top_kind_m == "trick_list"
             or top_kind_m == "comic_event" or top_kind_m == "ending") and is_valid(top_w_m) then
