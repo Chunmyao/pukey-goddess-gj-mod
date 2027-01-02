@@ -512,6 +512,16 @@ class LuaContractTests(unittest.TestCase):
         ]
         self.assertIn("ResetTabToDefaults", exec_reset)
 
+    def test_dialogue_next_prefers_native_input_over_finish_execute(self):
+        source = self.source
+        dn = source[
+            source.index('elseif action == "dialogue_next" then'):source.index('elseif action == "wait" then')
+        ]
+        self.assertIn("inject_action_tap(ia_next)", dn)
+        self.assertIn("FinishExecute(WaitNext)", dn)
+        self.assertNotIn('safe_call(cur_cmd, "FinishExecute")', dn)
+        self.assertLess(dn.index("inject_action_tap(ia_next)"), dn.index("FinishExecute"))
+
 
 if __name__ == "__main__":
     unittest.main()

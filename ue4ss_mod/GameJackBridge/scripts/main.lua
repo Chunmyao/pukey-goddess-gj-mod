@@ -1945,8 +1945,10 @@ local function build_snapshot()
             -- Non-cost lore/painting spots (bIsSpendSearchCost == false, no SoulID) stay repeatable.
             local is_reward = safe_class_short(obj):find("Reward", 1, true) ~= nil
             local repeatable_reward = (pid ~= 15 and label ~= "返回吧台" and is_reward and not is_one_time_reward_spot(obj))
+            local hw_res_log = nil
             if can_interact and pid ~= 15 and label ~= "返回吧台" and is_reward then
                 local hw_res, ok_hw = safe_call(obj, "HasAnyWardData")
+                hw_res_log = tostring(hw_res) .. "/" .. tostring(ok_hw)
                 if ok_hw and hw_res == false then
                     can_interact = false
                 elseif interacted and not repeatable_reward then
@@ -1976,6 +1978,15 @@ local function build_snapshot()
                         can_interact = false
                     end
                 end
+            end
+            if pid == 19 and interacted and not can_interact and not bridge.logged_pid19_state then
+                bridge.logged_pid19_state = true
+                log("pid=19 hidden after interact: can_input=" .. tostring(can_res) .. "/" .. tostring(ok_can)
+                    .. " hw=" .. tostring(hw_res_log)
+                    .. " lose_ok=" .. tostring(safe_get(obj, "bCanInteractWhenLose"))
+                    .. " repeatable=" .. tostring(repeatable_reward))
+            elseif pid == 19 and can_interact then
+                bridge.logged_pid19_state = false
             end
             local inside_fam_room = safe_get(obj, "bInsideFamRoom") == true
             local focused = safe_get(obj, "bIsFocused") == true
@@ -3141,8 +3152,9 @@ local function execute_command(cmd)
             end
 
             local seen_cmds = {}
+            local voice_busy = false
+            local wait_next_cmd = nil
             for _, inst in ipairs(candidates) do
-                if ok then break end
                 local cur_cmd, ok_c = safe_call(inst, "GetCurrentCommand")
                 if not ok_c or not is_valid(cur_cmd) then
                     cur_cmd = safe_get(inst, "CurrentCommand")
@@ -3150,29 +3162,24 @@ local function execute_command(cmd)
                 if is_valid(cur_cmd) then
                     local ccls = safe_class_short(cur_cmd)
                     seen_cmds[#seen_cmds + 1] = ccls
-                    if ccls == "BCS_ChobiCommand_WaitNext"
-                        or (ccls:find("Dialogue", 1, true)
-                            and ccls ~= "BCS_ChobiCommand_VoiceSyncDialogue"
-                            and not ccls:find("Choice", 1, true)
-                            and not ccls:find("Accept", 1, true)
-                            and safe_get(cur_cmd, "Auto") ~= true)
+                    if ccls == "BCS_ChobiCommand_WaitNext" then
+                        wait_next_cmd = cur_cmd
+                    end
+                    if ccls:find("Dialogue", 1, true)
+                        and ccls ~= "BCS_ChobiCommand_VoiceSyncDialogue"
+                        and not ccls:find("Choice", 1, true)
+                        and not ccls:find("Accept", 1, true)
+                        and safe_get(cur_cmd, "Auto") ~= true
                     then
-                        -- A plain Dialogue command can also carry voice.
-                        -- Never cut it: report busy so the caller waits,
-                        -- exactly like the VoiceSyncDialogue guard above.
+                        -- Never cut active voice: report busy so the caller waits.
                         local vc = safe_get(cur_cmd, "VoiceComponent")
                         local playing, ok_p = false, false
                         if is_valid(vc) then
                             playing, ok_p = safe_call(vc, "IsPlaying")
                         end
                         if ok_p and playing == true then
+                            voice_busy = true
                             err_msg = "voice still playing; wait before dialogue_next"
-                        else
-                            local _, ok_fin = safe_call(cur_cmd, "FinishExecute")
-                            if ok_fin then
-                                ok = true
-                                log("dialogue_next FinishExecute cls=" .. ccls .. " seen=" .. table.concat(seen_cmds, ","))
-                            end
                         end
                     end
                 else
@@ -3180,11 +3187,11 @@ local function execute_command(cmd)
                 end
             end
 
-            if not ok and is_valid(dlg_sub) then
-                -- ChoiceDialogue / AcceptDialogue / ▼ prompt lines listen for
-                -- BCS_ChobiSettings.NextInputAction (IA_Common_Next) via Enhanced Input,
-                -- not FinishExecute (which crashes ChoiceDialogue) and not APlayerController::InputKey
-                -- (which is not a UFunction).
+            if not voice_busy then
+                -- Primary path: ALWAYS inject native IA_Common_Next tap (matching Space/Enter/Click).
+                -- Calling FinishExecute() directly on BCS_ChobiCommand_DialogueNoVoice/Dialogue
+                -- bypasses the native handler, skips multi-line scripts (e.g. ToiletPainting),
+                -- and corrupts script/reward completion state (causing a crash on re-interact).
                 local injected = false
                 local ia_next = StaticFindObject("/Game/Bacchus/Gameplay/Input/IA_Common_Next.IA_Common_Next")
                 if not is_valid(ia_next) then
@@ -3200,15 +3207,27 @@ local function execute_command(cmd)
                 end
                 if is_valid(ia_next) then
                     local ok_inj = inject_action_tap(ia_next)
-                    log("dialogue_next tap IA_Common_Next ok=" .. tostring(ok_inj) .. " seen=" .. table.concat(seen_cmds, ","))
+                    log("dialogue_next tap IA_Common_Next ok=" .. tostring(ok_inj)
+                        .. " waiting=" .. tostring(waiting)
+                        .. " seen=" .. table.concat(seen_cmds, ","))
                     if ok_inj then
                         injected = true
                         ok = true
                     end
                 else
-                    log("dialogue_next IA_Common_Next not found")
+                    log("dialogue_next IA_Common_Next not found; seen=" .. table.concat(seen_cmds, ","))
                 end
-                if not injected then
+
+                -- Fallback ONLY for plain WaitNext when IA_Common_Next injection is unavailable.
+                if not injected and is_valid(wait_next_cmd) then
+                    local _, ok_fin = safe_call(wait_next_cmd, "FinishExecute")
+                    if ok_fin then
+                        ok = true
+                        log("dialogue_next fallback FinishExecute(WaitNext) seen=" .. table.concat(seen_cmds, ","))
+                    end
+                end
+
+                if not ok and not injected and is_valid(dlg_sub) then
                     local req, ok_req = safe_call(dlg_sub, "GetDialogueRequestId")
                     local rid = (ok_req and type(req) == "number") and math.floor(req) or nil
                     for _, method in ipairs({
@@ -3238,7 +3257,7 @@ local function execute_command(cmd)
                 end
             end
 
-            if not ok then
+            if not ok and not voice_busy then
                 -- Race guard: if dialogue already advanced/closed on its own before command arrived, treat as idempotent success.
                 local still_wait, ok_sw = safe_call(dlg_sub, "IsWaitingForNext")
                 if not (ok_sw and still_wait == true) then
