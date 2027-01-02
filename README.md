@@ -2,7 +2,7 @@
 
 Steam 版《酒鬼女神的酒诡》（**PUKEY GODDESS SHOT TRICK**）的 **GameJack** 协议适配器。
 
-已完成轻量化迁移：本仓库只保留游戏侧桥接层（UE4SS Lua 注入、文件 IPC 与 `GameJackInHost` + `AgentBackend` 适配器）；可视化控制台、多模型 AI 驱动、MCP 服务、回放与分屏对比统一交给 **`gamejack-hub`** 托管。
+已完成轻量化迁移：本仓库只保留游戏侧桥接层（UE4SS Lua 注入、文件 IPC 与 `GameJackInHost` + `AgentBackend` 适配器）；可视化控制台、多模型 AI 驱动、MCP 服务、回放与分屏对比统一交给 **`gamejack-dock`** 托管。
 
 ## 组件结构
 
@@ -27,7 +27,7 @@ python -m pip install -r requirements.txt
 python pukey_gj_server.py --mock --port 8767
 ```
 
-启动后打开 **`gamejack-hub`**，在「运行中实例」即可自动发现 `pukey-goddess` 并一键接入 AI / MCP / 回放；也可在 `gamejack-hub/games.example.json` 中由 Hub 直接托管拉起。
+启动后打开 **`gamejack-dock`**，在「运行中实例」即可自动发现 `pukey-goddess` 并一键接入 AI / MCP / 回放；也可在 `gamejack-dock/games.example.json` 中由 Dock 直接托管拉起。
 
 ## 验收与测试
 
