@@ -1155,6 +1155,24 @@ local function is_one_time_reward_spot(obj)
     return true
 end
 
+local function inject_action_tap(ia_obj)
+    if not is_valid(ia_obj) then return false end
+    local ei_sub = find_subsystem("EnhancedInputLocalPlayerSubsystem")
+    if not is_valid(ei_sub) then return false end
+    local _, ok_press = safe_call(ei_sub, "InjectInputVectorForAction", ia_obj, { X = 1.0, Y = 0.0, Z = 0.0 }, {}, {})
+    if ok_press and ExecuteWithDelay ~= nil and ExecuteInGameThread ~= nil then
+        ExecuteWithDelay(50, function()
+            ExecuteInGameThread(function()
+                local ei_rel = find_subsystem("EnhancedInputLocalPlayerSubsystem")
+                if is_valid(ei_rel) and is_valid(ia_obj) then
+                    safe_call(ei_rel, "InjectInputVectorForAction", ia_obj, { X = 0.0, Y = 0.0, Z = 0.0 }, {}, {})
+                end
+            end)
+        end)
+    end
+    return ok_press
+end
+
 local function read_fallback_dialogue_text(dlg_sub, include_widgets)
     if is_valid(dlg_sub) then
         local req = safe_get(dlg_sub, "CurrentDialogueRequest")
@@ -1925,12 +1943,13 @@ local function build_snapshot()
             -- and non-soul spots (ToiletPainting) live in InteractPointData rather than
             -- BCS_SoulSubsystem.SearchAssignments, so trust HasAnyWardData() when available.
             -- Non-cost lore/painting spots (bIsSpendSearchCost == false, no SoulID) stay repeatable.
-            if can_interact and pid ~= 15 and label ~= "返回吧台"
-                and safe_class_short(obj):find("Reward", 1, true) then
+            local is_reward = safe_class_short(obj):find("Reward", 1, true) ~= nil
+            local repeatable_reward = (pid ~= 15 and label ~= "返回吧台" and is_reward and not is_one_time_reward_spot(obj))
+            if can_interact and pid ~= 15 and label ~= "返回吧台" and is_reward then
                 local hw_res, ok_hw = safe_call(obj, "HasAnyWardData")
                 if ok_hw and hw_res == false then
                     can_interact = false
-                elseif interacted and is_one_time_reward_spot(obj) then
+                elseif interacted and not repeatable_reward then
                     can_interact = false
                 elseif not ok_hw and search_is_lose and is_valid(soul_sub) then
                     local sr, ok_sr = safe_call(soul_sub, "GetAssignedSoul", pid)
@@ -1945,13 +1964,17 @@ local function build_snapshot()
                 can_interact = false
             end
             if can_interact then
-                local out_ci = {}
-                local ci_res, ok_ci = safe_call(obj, "CanInteract", out_ci)
-                local ci_val = (type(out_ci.Result) == "boolean") and out_ci.Result or ci_res
-                if ok_ci and ci_val == false then
+                if search_is_lose and safe_get(obj, "bCanInteractWhenLose") == false then
                     can_interact = false
-                elseif search_is_lose and safe_get(obj, "bCanInteractWhenLose") == false then
-                    can_interact = false
+                elseif not (interacted and repeatable_reward) then
+                    -- BP_InteractObjectReward_C:CanInteract checks IsCanSearch() && !bIsInteracted,
+                    -- so skip it for repeatable non-cost lore/painting spots after first view.
+                    local out_ci = {}
+                    local ci_res, ok_ci = safe_call(obj, "CanInteract", out_ci)
+                    local ci_val = (type(out_ci.Result) == "boolean") and out_ci.Result or ci_res
+                    if ok_ci and ci_val == false then
+                        can_interact = false
+                    end
                 end
             end
             local inside_fam_room = safe_get(obj, "bInsideFamRoom") == true
@@ -3088,12 +3111,9 @@ local function execute_command(cmd)
             -- "呃……！！"); also inject IA_Common_Next like the waiting branch.
             local ia_next = StaticFindObject("/Game/Bacchus/Gameplay/Input/IA_Common_Next.IA_Common_Next")
             if is_valid(ia_next) then
-                local ei_sub = find_subsystem("EnhancedInputLocalPlayerSubsystem")
-                if is_valid(ei_sub) then
-                    local _, ok_inj = safe_call(ei_sub, "InjectInputVectorForAction", ia_next, { X = 1.0, Y = 0.0, Z = 0.0 }, {}, {})
-                    log("dialogue_next reveal+inject IA_Common_Next ok=" .. tostring(ok_inj))
-                    if ok_inj then ok = true end
-                end
+                local ok_inj = inject_action_tap(ia_next)
+                log("dialogue_next reveal+tap IA_Common_Next ok=" .. tostring(ok_inj))
+                if ok_inj then ok = true end
             end
         else
             local candidates = {}
@@ -3151,6 +3171,7 @@ local function execute_command(cmd)
                             local _, ok_fin = safe_call(cur_cmd, "FinishExecute")
                             if ok_fin then
                                 ok = true
+                                log("dialogue_next FinishExecute cls=" .. ccls .. " seen=" .. table.concat(seen_cmds, ","))
                             end
                         end
                     end
@@ -3178,16 +3199,11 @@ local function execute_command(cmd)
                     end
                 end
                 if is_valid(ia_next) then
-                    local ei_sub = find_subsystem("EnhancedInputLocalPlayerSubsystem")
-                    if is_valid(ei_sub) then
-                        local _, ok_inj = safe_call(ei_sub, "InjectInputVectorForAction", ia_next, { X = 1.0, Y = 0.0, Z = 0.0 }, {}, {})
-                        log("dialogue_next InjectInputVectorForAction(IA_Common_Next) ok=" .. tostring(ok_inj))
-                        if ok_inj then
-                            injected = true
-                            ok = true
-                        end
-                    else
-                        log("dialogue_next EnhancedInputLocalPlayerSubsystem not found")
+                    local ok_inj = inject_action_tap(ia_next)
+                    log("dialogue_next tap IA_Common_Next ok=" .. tostring(ok_inj) .. " seen=" .. table.concat(seen_cmds, ","))
+                    if ok_inj then
+                        injected = true
+                        ok = true
                     end
                 else
                     log("dialogue_next IA_Common_Next not found")
@@ -3308,30 +3324,35 @@ local function execute_command(cmd)
         -- Re-interacting a consumed/inactive reward object crashes the game
         -- (e.g. ToiletMirror after taking soul, FamWallet in win search).
         -- Non-cost lore/painting spots (bIsSpendSearchCost == false, no SoulID) stay repeatable.
-        if safe_class_short(target):find("Reward", 1, true) then
-            local lbl = safe_text(safe_get(target, "InteractActionText"))
-            if pid ~= 15 and lbl ~= "返回吧台" then
-                local hw_res, ok_hw = safe_call(target, "HasAnyWardData")
-                if ok_hw and hw_res == false then
-                    write_ack(cmd_id, false, "illegal_action", "spot already consumed (no reward data) for point_id=" .. tostring(pid))
-                    return
-                end
-                if safe_get(target, "bIsInteracted") == true and is_one_time_reward_spot(target) then
-                    write_ack(cmd_id, false, "illegal_action", "spot already interacted for point_id=" .. tostring(pid))
-                    return
-                end
-                if not ok_hw and is_lose_search then
-                    local soul_sub = find_subsystem("BCS_SoulSubsystem")
-                    if is_valid(soul_sub) then
-                        local sr, ok_sr = safe_call(soul_sub, "GetAssignedSoul", pid)
-                        if ok_sr and safe_text(sr) == "" then
-                            write_ack(cmd_id, false, "illegal_action", "spot already consumed for point_id=" .. tostring(pid))
-                            return
-                        end
+        local is_reward = safe_class_short(target):find("Reward", 1, true) ~= nil
+        local lbl = safe_text(safe_get(target, "InteractActionText"))
+        local interacted = safe_get(target, "bIsInteracted") == true
+        local repeatable_reward = (pid ~= 15 and lbl ~= "返回吧台" and is_reward and not is_one_time_reward_spot(target))
+        if is_reward and pid ~= 15 and lbl ~= "返回吧台" then
+            local hw_res, ok_hw = safe_call(target, "HasAnyWardData")
+            if ok_hw and hw_res == false then
+                write_ack(cmd_id, false, "illegal_action", "spot already consumed (no reward data) for point_id=" .. tostring(pid))
+                return
+            end
+            if interacted and not repeatable_reward then
+                write_ack(cmd_id, false, "illegal_action", "spot already interacted for point_id=" .. tostring(pid))
+                return
+            end
+            if not ok_hw and is_lose_search then
+                local soul_sub = find_subsystem("BCS_SoulSubsystem")
+                if is_valid(soul_sub) then
+                    local sr, ok_sr = safe_call(soul_sub, "GetAssignedSoul", pid)
+                    if ok_sr and safe_text(sr) == "" then
+                        write_ack(cmd_id, false, "illegal_action", "spot already consumed for point_id=" .. tostring(pid))
+                        return
                     end
                 end
             end
         end
+        local can_input, ok_input = safe_call(target, "CanAcceptInteractInput")
+        local out_ci = {}
+        local can_i, ok_ci = safe_call(target, "CanInteract", out_ci)
+        local ci_val = (type(out_ci.Result) == "boolean") and out_ci.Result or can_i
         do
             local pd = safe_get(target, "InteractPointData")
             local fields = {}
@@ -3343,14 +3364,14 @@ local function execute_command(cmd)
                 local sid_txt = safe_text(safe_get(pd, "SoulID"))
                 if sid_txt ~= "" then fields[#fields + 1] = "has_soul_id=true" end
             end
-            log("search_interact guard pid=" .. pid .. " interacted=" .. tostring(safe_get(target, "bIsInteracted"))
+            log("search_interact guard pid=" .. pid
+                .. " interacted=" .. tostring(interacted)
+                .. " repeatable=" .. tostring(repeatable_reward)
+                .. " can_input=" .. tostring(can_input) .. "/" .. tostring(ok_input)
+                .. " can_i=" .. tostring(ci_val) .. "/" .. tostring(ok_ci)
                 .. " pdata=" .. table.concat(fields, ","))
         end
-        local can_input, ok_input = safe_call(target, "CanAcceptInteractInput")
-        local out_ci = {}
-        local can_i, ok_ci = safe_call(target, "CanInteract", out_ci)
-        local ci_val = (type(out_ci.Result) == "boolean") and out_ci.Result or can_i
-        if (ok_input and can_input == false) or (ok_ci and ci_val == false) then
+        if (ok_input and can_input == false) or (not (interacted and repeatable_reward) and ok_ci and ci_val == false) then
             write_ack(cmd_id, false, "illegal_action", "spot not currently interactable for point_id=" .. tostring(pid))
             return
         end
@@ -3445,12 +3466,9 @@ local function execute_command(cmd)
             end
         end
         if is_valid(ia_interact) then
-            local ei_sub = find_subsystem("EnhancedInputLocalPlayerSubsystem")
-            if is_valid(ei_sub) then
-                local _, ok_inj = safe_call(ei_sub, "InjectInputVectorForAction", ia_interact, { X = 1.0, Y = 0.0, Z = 0.0 }, {}, {})
-                log("search_interact inject IA_Interact pid=" .. tostring(pid) .. " ga_found=" .. tostring(ga_found) .. " ok=" .. tostring(ok_inj))
-                if ok_inj then ok = true end
-            end
+            local ok_inj = inject_action_tap(ia_interact)
+            log("search_interact tap IA_Interact pid=" .. tostring(pid) .. " ga_found=" .. tostring(ga_found) .. " ok=" .. tostring(ok_inj))
+            if ok_inj then ok = true end
         end
         if not ok then
             -- Fallback only if IA_Interact input injection is unavailable.

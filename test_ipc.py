@@ -439,19 +439,26 @@ class LuaContractTests(unittest.TestCase):
     def test_interacted_reward_spots_filtered_except_door_to_bar(self):
         source = self.source
         helper = source[
-            source.index("local function is_one_time_reward_spot"):source.index("local function read_fallback_dialogue_text")
+            source.index("local function is_one_time_reward_spot"):source.index("local function inject_action_tap")
         ]
         self.assertIn('"bIsSpendSearchCost"', helper)
         self.assertIn('"SoulID"', helper)
         self.assertIn("if spends_cost == false then return false end", helper)
+        tap = source[
+            source.index("local function inject_action_tap"):source.index("local function read_fallback_dialogue_text")
+        ]
+        self.assertIn("{ X = 1.0, Y = 0.0, Z = 0.0 }", tap)
+        self.assertIn("{ X = 0.0, Y = 0.0, Z = 0.0 }", tap)
         snap = source[source.index("-- 3D Exploration (SearchMode)"):source.index("-- Scan active ChobiScript")]
         self.assertIn('pid ~= 15 and label ~= "返回吧台"', snap)
-        self.assertIn("elseif interacted and is_one_time_reward_spot(obj) then", snap)
+        self.assertIn("elseif interacted and not repeatable_reward then", snap)
+        self.assertIn("elseif not (interacted and repeatable_reward) then", snap)
         si = source[
             source.index('elseif action == "search_interact" then'):source.index('elseif action == "start_new_game" then')
         ]
         self.assertIn('pid ~= 15 and lbl ~= "返回吧台"', si)
-        self.assertIn('if safe_get(target, "bIsInteracted") == true and is_one_time_reward_spot(target) then', si)
+        self.assertIn("if interacted and not repeatable_reward then", si)
+        self.assertIn("not (interacted and repeatable_reward) and ok_ci and ci_val == false", si)
         self.assertIn('"spot already interacted for point_id="', si)
 
     def test_search_dialogue_fallback_and_settings_ax_guards(self):
