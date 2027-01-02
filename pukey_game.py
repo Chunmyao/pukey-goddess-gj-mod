@@ -844,7 +844,7 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
                 }
             )
             return _with_help(actions)
-        if mode == "comic_event":
+        if mode in ("comic_event", "ending"):
             dlg = raw.get("dialogue") if isinstance(raw.get("dialogue"), dict) else {}
             if dlg.get("visible") and str(dlg.get("text") or "").strip():
                 actions.append(
@@ -860,7 +860,7 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
                     {
                         "name": "wait",
                         "label": "等待演出",
-                        "description": "等待当前漫画/过场演出自动推进（不想跳过时使用）",
+                        "description": "等待当前漫画/结局演出自动推进（不想跳过时使用）",
                         "params": {},
                     }
                 )
@@ -893,12 +893,30 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
                         },
                     }
                 )
+        if mode == "reward_accept" and not buttons and all(a["name"] != "dialogue_next" for a in actions):
+            actions.append(
+                {
+                    "name": "dialogue_next",
+                    "label": "继续",
+                    "description": "关闭当前奖励提示并继续",
+                    "params": {},
+                }
+            )
         if mode in BACKABLE_UI_MODES:
             actions.append(
                 {
                     "name": "ui_back",
                     "label": "返回/取消",
                     "description": "关闭或返回当前弹窗/子菜单",
+                    "params": {},
+                }
+            )
+        if not actions:
+            actions.append(
+                {
+                    "name": "wait",
+                    "label": "等待界面就绪",
+                    "description": "当前界面正在过渡动画中，稍后刷新重试",
                     "params": {},
                 }
             )
@@ -1124,7 +1142,7 @@ def project(raw: dict[str, Any], seat_id: str | None) -> tuple[dict, dict, dict]
     active_dialogue = (
         dlg_raw
         if (
-            mode in ("dialogue", "comic_event")
+            mode in ("dialogue", "comic_event", "ending")
             and dlg_raw is not None
             and (bool(dlg_raw.get("visible")) or bool(str(dlg_raw.get("text") or "").strip()))
         )

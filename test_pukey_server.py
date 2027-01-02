@@ -133,6 +133,29 @@ def check_widgets() -> dict:
     comic_acts = [a["name"] for a in _build_available_actions(comic_raw, SEAT_PLAYER)]
     assert "dialogue_next" in comic_acts and "click_nav" in comic_acts
 
+    # Ending mode mirrors comic_event: dialogue_next with text, wait without text.
+    ending_dlg = _build_available_actions(
+        {"mode": "ending", "active_seat": SEAT_PLAYER, "dialogue": {"visible": True, "text": "结局台词"}},
+        SEAT_PLAYER,
+    )
+    assert [a["name"] for a in ending_dlg] == ["dialogue_next"]
+    ending_wait = _build_available_actions({"mode": "ending", "active_seat": SEAT_PLAYER}, SEAT_PLAYER)
+    assert [a["name"] for a in ending_wait] == ["wait"]
+
+    # Reward accept banner with no buttons exposes dialogue_next instead of softlocking.
+    ra_acts = _build_available_actions(
+        {"mode": "reward_accept", "active_seat": SEAT_PLAYER, "ui": {"kind": "reward_accept", "text": "获得奖励", "buttons": []}},
+        SEAT_PLAYER,
+    )
+    assert [a["name"] for a in ra_acts] == ["dialogue_next"]
+
+    # Any UI mode whose buttons are temporarily fading/empty falls back to wait (never dead-end []).
+    fading_acts = _build_available_actions(
+        {"mode": "tutorial_dialog", "active_seat": SEAT_PLAYER, "ui": {"kind": "tutorial_dialog", "text": "提示", "buttons": []}},
+        SEAT_PLAYER,
+    )
+    assert [a["name"] for a in fading_acts] == ["wait"]
+
     s_no_menu = _build_available_actions(
         {"mode": "search_mode", "active_seat": SEAT_PLAYER, "search": {"spots": [{"point_id": 15, "can_interact": True}]}},
         SEAT_PLAYER,

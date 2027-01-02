@@ -282,6 +282,10 @@ local function is_top_viewport_widget_visible(w)
     if ok_vp and in_vp ~= true then return false end
     local vis, ok_v = safe_call(w, "IsVisible")
     if ok_v and vis ~= true then return false end
+    local vis_enum, ok_ve = safe_call(w, "GetVisibility")
+    if ok_ve and type(vis_enum) == "number" and (vis_enum == 1 or vis_enum == 2) then
+        return false
+    end
     return true
 end
 
@@ -637,7 +641,7 @@ local function collect_nav_buttons_from_widget(w, kind)
                         local fn = safe_full_name(child)
                         if not fn:find("Default__", 1, true)
                             and (parent_path == "" or fn:find(parent_path .. ".", 1, true))
-                            and widget_is_visible(child)
+                            and widget_chain_visible(child)
                         then
                             collect_choise_buttons(child, true)
                         end
@@ -782,7 +786,7 @@ local function collect_help_topics(top_w, top_kind, minimal_only)
     -- 1. ChoiceList HelpButtons (safe even during minimal dialogue snapshot).
     if top_kind == "choice_list" and is_valid(top_w) then
         foreach_tarray(safe_get(top_w, "HelpButtons"), function(_, hb)
-            if is_valid(hb) and widget_is_visible(hb) then
+            if is_valid(hb) and widget_chain_visible(hb) then
                 local hk = safe_get(hb, "HelpKind")
                 local kind_int = (type(hk) == "number") and math.floor(hk) or nil
                 local topic = (kind_int ~= nil) and HELP_KIND_TO_TOPIC[kind_int] or "bar_drink"
@@ -861,7 +865,7 @@ local function find_open_game_menu_button()
     for _, b in ipairs(btns) do
         if is_valid(b) then
             local nm = safe_full_name(b)
-            if not nm:find("Default__", 1, true) and widget_is_visible(b) then
+            if not nm:find("Default__", 1, true) and widget_chain_visible(b) then
                 return b
             end
         end
@@ -939,7 +943,7 @@ local function extract_widget_text(w, kind, nav_btns)
         end
     end
     local soul_popup = safe_get(w, "SoulPopup")
-    local soul_popup_visible = (soul_popup ~= nil) and widget_is_visible(soul_popup)
+    local soul_popup_visible = (soul_popup ~= nil) and widget_chain_visible(soul_popup)
     local fields = {
         "Text_Title", "Text_SubTitle", "Text_Body",
         "MessageText", "TitleText", "NoticeText",
@@ -989,9 +993,12 @@ local function extract_widget_text(w, kind, nav_btns)
                                 and not fn:find("WB_Choise_C", 1, true)
                                 and widget_chain_visible(child)
                             then
-                                local s = safe_text(safe_get(child, "Text"))
-                                if #s >= 4 then
-                                    push_unique_txt(s)
+                                local op, ok_op = safe_call(child, "GetRenderOpacity")
+                                if not (ok_op and type(op) == "number" and op < 0.05) then
+                                    local s = safe_text(safe_get(child, "Text"))
+                                    if #s >= 4 then
+                                        push_unique_txt(s)
+                                    end
                                 end
                             end
                         end
@@ -1274,10 +1281,10 @@ local function extract_hand_choice_prompt(dlg_sub, search_sub, dialogue_text, di
             if ok_w and type(wlist) == "table" then
                 for i = #wlist, 1, -1 do
                     local dw = wlist[i]
-                    if is_valid(dw) and not safe_full_name(dw):find("Default__", 1, true) and widget_is_visible(dw) then
+                    if is_valid(dw) and not safe_full_name(dw):find("Default__", 1, true) and widget_chain_visible(dw) then
                         for _, f in ipairs(spec[2]) do
                             local tb = safe_get(dw, f)
-                            if is_valid(tb) and widget_is_visible(tb) then
+                            if is_valid(tb) and widget_chain_visible(tb) then
                                 push_txt(safe_text(safe_get(tb, "Text")))
                             end
                         end
@@ -1317,6 +1324,32 @@ local function extract_hand_choice_prompt(dlg_sub, search_sub, dialogue_text, di
 
     return table.concat(parts, " | ")
 end
+
+local UI_MODES_SET = {
+    boot_notice = true,
+    language_select = true,
+    difficulty_select = true,
+    credits_dialog = true,
+    settings_menu = true,
+    confirm_dialog = true,
+    tutorial_dialog = true,
+    item_get = true,
+    growth_screen = true,
+    soul_result = true,
+    soul_trick_result = true,
+    help_dialog = true,
+    choice_list = true,
+    coin_flip = true,
+    reward_accept = true,
+    tips_list = true,
+    trick_list = true,
+    status_check = true,
+    game_menu = true,
+    title_menu = true,
+    comic_event = true,
+    ending = true,
+    menu = true,
+}
 
 local function detect_top_ui()
     -- Ordered top-most modals/overlays first; avoid subclass collisions via class-name guards.
@@ -1503,15 +1536,7 @@ local function build_snapshot()
         local top_w_m, top_kind_m, nav_btns_m = detect_top_ui()
         local ui_m = json.null
         local mode_m = "dialogue"
-        if (top_kind_m == "hand_choice" or top_kind_m == "choice_list"
-            or top_kind_m == "confirm_dialog" or top_kind_m == "tutorial_dialog"
-            or top_kind_m == "help_dialog" or top_kind_m == "item_get"
-            or top_kind_m == "soul_result" or top_kind_m == "soul_trick_result"
-            or top_kind_m == "reward_accept" or top_kind_m == "coin_flip"
-            or top_kind_m == "tips_list" or top_kind_m == "growth_screen"
-            or top_kind_m == "game_menu" or top_kind_m == "status_check"
-            or top_kind_m == "settings_menu" or top_kind_m == "trick_list"
-            or top_kind_m == "comic_event" or top_kind_m == "ending") and is_valid(top_w_m) then
+        if (UI_MODES_SET[top_kind_m] or top_kind_m == "hand_choice") and is_valid(top_w_m) then
             bridge.active_ui_widget = top_w_m
             bridge.active_ui_kind = top_kind_m
             bridge.active_nav_buttons = nav_btns_m
@@ -2152,31 +2177,7 @@ local function build_snapshot()
         end
     end)
 
-    -- Determine high-level semantic mode.
-    local ui_modes = {
-        boot_notice = true,
-        language_select = true,
-        difficulty_select = true,
-        credits_dialog = true,
-        settings_menu = true,
-        confirm_dialog = true,
-        tutorial_dialog = true,
-        item_get = true,
-        growth_screen = true,
-        soul_result = true,
-        soul_trick_result = true,
-        help_dialog = true,
-        choice_list = true,
-        coin_flip = true,
-        reward_accept = true,
-        tips_list = true,
-        trick_list = true,
-        status_check = true,
-        game_menu = true,
-        title_menu = true,
-        comic_event = true,
-        menu = true,
-    }
+    -- Determine high-level semantic mode using unified UI_MODES_SET.
     local gauge = is_valid(main_sub) and math.floor(safe_get(main_sub, "FamRuleGauge") or 0) or 0
     local gauge_max = 3
     if is_valid(main_sub) then
@@ -2193,7 +2194,7 @@ local function build_snapshot()
         end
     end
 
-    if top_kind and ui_modes[top_kind] then
+    if top_kind and UI_MODES_SET[top_kind] then
         mode = top_kind
     elseif top_kind == "hand_choice" then
         if main_active and not in_event and not has_wait_choice and not fam_rule_gauge_full then
@@ -2346,7 +2347,7 @@ local function build_snapshot()
         settings = settings_info,
         help_topics = help_topics_out,
         can_open_game_menu = (function()
-            if top_kind and ui_modes[top_kind] then return false end
+            if top_kind and UI_MODES_SET[top_kind] then return false end
             if is_valid(find_open_game_menu_button()) then return true end
             local ui_sub = find_subsystem("BCS_UISubsystem")
             local pc = find_player_controller()
@@ -3265,6 +3266,17 @@ local function execute_command(cmd)
                     end
                 end
 
+                -- Fallback for reward_accept banner when IA_Common_Next is unavailable.
+                if not ok and not injected and bridge.active_ui_kind == "reward_accept" and is_valid(bridge.active_ui_widget) then
+                    local on_bp = safe_get(bridge.active_ui_widget, "OnButtonPressed")
+                    if on_bp ~= nil then
+                        local _, ok_bp = safe_call(on_bp, "Broadcast")
+                        if ok_bp then
+                            ok = true
+                            log("dialogue_next fallback reward_accept.OnButtonPressed Broadcast")
+                        end
+                    end
+                end
                 if not ok and not injected and is_valid(dlg_sub) then
                     local req, ok_req = safe_call(dlg_sub, "GetDialogueRequestId")
                     local rid = (ok_req and type(req) == "number") and math.floor(req) or nil

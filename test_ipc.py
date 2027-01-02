@@ -543,8 +543,32 @@ class LuaContractTests(unittest.TestCase):
         minimal = source[
             source.index("local top_w_m, top_kind_m, nav_btns_m = detect_top_ui()"):source.index("local settings_m =")
         ]
-        for kind in ("confirm_dialog", "item_get", "soul_result", "soul_trick_result", "reward_accept", "coin_flip", "tips_list", "growth_screen"):
-            self.assertIn(f'top_kind_m == "{kind}"', minimal)
+        self.assertIn('UI_MODES_SET[top_kind_m]', minimal)
+        self.assertIn('top_kind_m == "hand_choice"', minimal)
+
+    def test_ui_mode_tables_parity_and_visibility_chain(self):
+        source = self.source
+        pri_block = re.search(r"local priority = \{(.*?)\n    \}", source, re.S)
+        self.assertIsNotNone(pri_block)
+        pri_kinds = set(re.findall(r'^\s*\{\s*"[^"]+"\s*,\s*"([^"]+)"', pri_block.group(1), re.M))
+        ui_block = re.search(r"local UI_MODES_SET = \{(.*?)\n\}", source, re.S)
+        self.assertIsNotNone(ui_block)
+        ui_set = set(re.findall(r"(\w+)\s*=\s*true", ui_block.group(1)))
+        self.assertEqual(pri_kinds - ui_set - {"hand_choice"}, set())
+        self.assertEqual(source.count("UI_MODES_SET["), 3)
+        raw_vis_calls = [
+            line.strip()
+            for line in source.splitlines()
+            if "widget_is_visible(" in line
+            and "local function widget_is_visible" not in line
+            and "if not widget_is_visible(w) then return false end" not in line
+        ]
+        self.assertEqual(raw_vis_calls, [])
+        top_vis = source[
+            source.index("local function is_top_viewport_widget_visible"):source.index("local function read_nav_label")
+        ]
+        self.assertIn("GetVisibility", top_vis)
+        self.assertIn("GetRenderOpacity", source[source.index("local function extract_widget_text"):source.index("local function serialize_ui_buttons")])
 
 
 if __name__ == "__main__":
