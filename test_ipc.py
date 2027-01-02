@@ -531,6 +531,12 @@ class LuaContractTests(unittest.TestCase):
         for tok in ("IsRankDialogOpen", "RankPopupOnRight", "RightRankPanels", "RankPopupOnLeft", "LeftRankPanels", "widget_chain_visible"):
             self.assertIn(tok, tl)
         self.assertIn('return "酒诡图鉴（选择已解锁酒诡查看各等级详情）"', tl)
+        collect_fn = source[
+            source.index("local function collect_nav_buttons_from_widget"):source.index("local function find_open_game_menu_button")
+        ]
+        tl_btn = collect_fn[collect_fn.index('elseif kind == "trick_list" then'):collect_fn.index('elseif kind == "status_check" then')]
+        self.assertIn("IsRankDialogOpen", tl_btn)
+        self.assertIn("if not (ok_ro and rank_open == true) then", tl_btn)
 
 
 if __name__ == "__main__":

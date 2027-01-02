@@ -503,38 +503,41 @@ local function collect_nav_buttons_from_widget(w, kind)
         end)
         push_btn(safe_get(w, "BackButton"), "返回")
     elseif kind == "trick_list" then
-        push_btn(safe_get(w, "BackButton"), "返回", "OnButtonClicked", { use_uinav_select = true })
-        local prog_sub = find_subsystem("BCS_PlayerProgressSubsystem")
-        local unlocked_ids = {}
-        local have_unlock_set = false
-        if is_valid(prog_sub) then
-            foreach_tarray(safe_get(prog_sub, "UnlockedSkillItems"), function(_, uitem)
-                local uid = is_valid(uitem) and safe_get(uitem, "SkillItemID") or nil
-                if type(uid) == "number" and uid > 0 then
-                    unlocked_ids[math.floor(uid)] = true
-                    have_unlock_set = true
+        local rank_open, ok_ro = safe_call(w, "IsRankDialogOpen")
+        if not (ok_ro and rank_open == true) then
+            push_btn(safe_get(w, "BackButton"), "返回", "OnButtonClicked", { use_uinav_select = true })
+            local prog_sub = find_subsystem("BCS_PlayerProgressSubsystem")
+            local unlocked_ids = {}
+            local have_unlock_set = false
+            if is_valid(prog_sub) then
+                foreach_tarray(safe_get(prog_sub, "UnlockedSkillItems"), function(_, uitem)
+                    local uid = is_valid(uitem) and safe_get(uitem, "SkillItemID") or nil
+                    if type(uid) == "number" and uid > 0 then
+                        unlocked_ids[math.floor(uid)] = true
+                        have_unlock_set = true
+                    end
+                end)
+            end
+            foreach_tarray(safe_get(w, "Cards"), function(i, b)
+                local item = safe_get(b, "SkillItem")
+                if not is_valid(item) then return end
+                local is_unlocked = false
+                if is_valid(prog_sub) then
+                    local res, ok_u = safe_call(prog_sub, "IsSkillItemUnlocked", item)
+                    if ok_u then
+                        is_unlocked = (res == true)
+                    elseif have_unlock_set then
+                        local sid = safe_get(item, "SkillItemID")
+                        is_unlocked = (type(sid) == "number") and (unlocked_ids[math.floor(sid)] == true) or false
+                    end
+                end
+                if is_unlocked then
+                    local label = safe_text(safe_get(item, "ItemName"))
+                    if label == "" then label = "酒诡卡_" .. tostring(i) end
+                    push_btn(b, label, "OnButtonClicked", { use_uinav_select = true })
                 end
             end)
         end
-        foreach_tarray(safe_get(w, "Cards"), function(i, b)
-            local item = safe_get(b, "SkillItem")
-            if not is_valid(item) then return end
-            local is_unlocked = false
-            if is_valid(prog_sub) then
-                local res, ok_u = safe_call(prog_sub, "IsSkillItemUnlocked", item)
-                if ok_u then
-                    is_unlocked = (res == true)
-                elseif have_unlock_set then
-                    local sid = safe_get(item, "SkillItemID")
-                    is_unlocked = (type(sid) == "number") and (unlocked_ids[math.floor(sid)] == true) or false
-                end
-            end
-            if is_unlocked then
-                local label = safe_text(safe_get(item, "ItemName"))
-                if label == "" then label = "酒诡卡_" .. tostring(i) end
-                push_btn(b, label, "OnButtonClicked", { use_uinav_select = true })
-            end
-        end)
     elseif kind == "status_check" then
         push_btn(safe_get(w, "BackButton"), "返回")
     elseif kind == "game_menu" then
