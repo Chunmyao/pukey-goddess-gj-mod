@@ -97,12 +97,22 @@ end
 local function safe_text(val)
     if val == nil then return "" end
     local ok, s = pcall(function()
-        if type(val) == "string" then return val end
-        if val.ToString ~= nil then return val:ToString() end
-        return tostring(val)
+        local v = val
+        if type(v) ~= "string" and type(v) ~= "number" and type(v) ~= "boolean" and v.get ~= nil then
+            local ok_u, inner = pcall(function() return v:get() end)
+            if ok_u and inner ~= nil then v = inner end
+        end
+        if type(v) == "string" then return v end
+        if v.ToString ~= nil then return v:ToString() end
+        return tostring(v)
     end)
     if not ok or type(s) ~= "string" then return "" end
     if s == "None" then return "" end
+    if s:find("^RemoteUnrealParam:") or s:find("^FText:") or s:find("^FNameUserdata:")
+        or s:find("^userdata:") or s:find("^sol%.")
+    then
+        return ""
+    end
     return s
 end
 
@@ -1065,16 +1075,7 @@ local function build_settings_snapshot(w)
         if ok_vt then val_txt = safe_text(vt) end
 
         local opts_arr = json.array()
-        local opt_res, ok_opts = safe_call(vm, "GetOptionTexts", item_id)
-        if ok_opts and opt_res ~= nil then
-            pcall(function()
-                foreach_tarray(opt_res, function(_, elem)
-                    local s = safe_text(elem)
-                    if s ~= "" then opts_arr[#opts_arr + 1] = s end
-                end)
-            end)
-        end
-        if #opts_arr == 0 and SETTING_STRING_OPTION_GETTERS[item_id] then
+        if SETTING_STRING_OPTION_GETTERS[item_id] then
             local s_res, ok_s = safe_call(vm, SETTING_STRING_OPTION_GETTERS[item_id])
             if ok_s and s_res ~= nil then
                 pcall(function()
@@ -1084,9 +1085,27 @@ local function build_settings_snapshot(w)
                     end)
                 end)
             end
-        elseif #opts_arr == 0 and item_id == 9 then
+        elseif item_id == 9 then
             for i, lang in ipairs(SETTING_LANGUAGE_OPTIONS) do
                 opts_arr[i] = lang
+            end
+        end
+        if #opts_arr == 0 then
+            local raw_count = 0
+            local opt_res, ok_opts = safe_call(vm, "GetOptionTexts", item_id)
+            if ok_opts and opt_res ~= nil then
+                pcall(function()
+                    foreach_tarray(opt_res, function(_, elem)
+                        raw_count = raw_count + 1
+                        local s = safe_text(elem)
+                        if s ~= "" then opts_arr[#opts_arr + 1] = s end
+                    end)
+                end)
+            end
+            if #opts_arr == 0 and raw_count > 0 then
+                for i = 0, raw_count - 1 do
+                    opts_arr[#opts_arr + 1] = tostring(i)
+                end
             end
         end
 

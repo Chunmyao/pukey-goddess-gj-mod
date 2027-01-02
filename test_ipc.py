@@ -476,11 +476,18 @@ class LuaContractTests(unittest.TestCase):
 
     def test_semantic_settings_lua_contract(self):
         source = self.source
+        safe_txt = source[
+            source.index("local function safe_text"):source.index("local function safe_class_short")
+        ]
+        self.assertIn("^RemoteUnrealParam:", safe_txt)
+        self.assertIn("^FText:", safe_txt)
         snap_fn = source[
             source.index("local function build_settings_snapshot"):source.index("local function is_one_time_reward_spot")
         ]
         for tok in ("GetOptionTexts", "GetSelectedIndex", "GetValueText", "IsItemEnabled", "HasPendingChanges", "GetCurrentTab"):
             self.assertIn(tok, snap_fn)
+        self.assertLess(snap_fn.index("SETTING_STRING_OPTION_GETTERS"), snap_fn.index("GetOptionTexts"))
+        self.assertIn("raw_count", snap_fn)
         exec_set = source[
             source.index('elseif action == "set_setting" then'):source.index('elseif action == "settings_save" then')
         ]
