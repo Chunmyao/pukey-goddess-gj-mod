@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build/publish (e.g. v0.1.0)"
+        description: "Release tag to build/publish (e.g. v0.2.0)"
         required: false
         type: string
 
@@ -30,65 +30,44 @@ jobs:
         with:
           repository: Chunmyao/gamejack-protocol
           path: gamejack-protocol
-          ref: 03e612f00a6cafa3dca11b505ac4c33f6d848fd5
+          ref: main
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Install build dependencies
-        run: python -m pip install --upgrade pip ../gamejack-protocol/sdk/python pyinstaller
+        run: python -m pip install --upgrade pip "../gamejack-protocol/sdk/python[dev]" pyinstaller
       - name: Run offline unit & protocol tests
-        run: python test_pukey_server.py
-      - name: Run gj check against single and dual seat mocks
+        run: |
+          python test_pukey_server.py
+          python test_ipc.py
+      - name: Run gj check against single and dual actor mocks
         run: python check_mock.py
-      - name: Build PukeyGoddess-AI-Windows.exe
+      - name: Build PukeyGoddess-GameJack-Windows.exe
         run: ./tools/build_exe.ps1
       - name: Smoke test Windows executable
         shell: python
         run: |
-          import http.client, json, re, subprocess, time
-          token = ""
+          import subprocess, sys, time
           proc = subprocess.Popen(
               [
-                  "dist/PukeyGoddess-AI-Windows.exe",
-                  "--no-browser",
-                  "--no-auto-install",
+                  "dist/PukeyGoddess-GameJack-Windows.exe",
                   "--mock",
-                  "--port", "8789",
-                  "--ws-port", "8779",
+                  "--port", "8779",
+                  "--no-register",
               ]
           )
-          def fetch(path):
-              conn = http.client.HTTPConnection("127.0.0.1", 8789, timeout=3)
-              try:
-                  conn.request("GET", path, headers={"Authorization": f"Bearer {token}"} if token else {})
-                  resp = conn.getresponse()
-                  return resp.status, resp.read().decode("utf-8", errors="ignore")
-              finally:
-                  conn.close()
           try:
-              for _ in range(40):
-                  try:
-                      status, html = fetch("/")
-                      assert status == 200
-                      token = re.search(r'<meta name="gj-web-token" content="([^"]+)"', html)[1]
-                      status, body = fetch("/ai/status")
-                      assert status == 200
-                      data = json.loads(body)
-                      assert "deepseek" in data.get("presets", {})
-                      assert "cautious" in data.get("personas", {})
-                      break
-                  except Exception:
-                      time.sleep(0.5)
-              else:
-                  raise RuntimeError("Windows executable did not respond in time")
-              status, html = fetch("/")
-              assert status == 200 and "aiAdvDetails" in html
-              status, body = fetch("/server/options")
-              assert status == 200
-              opts = json.loads(body)
-              assert opts.get("ok") is True
-              assert opts.get("error_recovery") == "legal_list"
-              assert opts.get("destructive_guard") is True
+              time.sleep(2.0)
+              res = subprocess.run(
+                  [sys.executable, "-m", "gamejack.cli", "check", "ws://127.0.0.1:8779", "--check-leave"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              print(res.stdout)
+              if res.returncode != 0:
+                  print(res.stderr, file=sys.stderr)
+                  raise RuntimeError(f"Smoke test gj check failed with code {res.returncode}")
               print("Windows smoke test PASSED")
           finally:
               proc.terminate()
@@ -99,7 +78,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: windows-exe
-          path: pukey-goddess-gj-mod/dist/PukeyGoddess-AI-Windows.exe
+          path: pukey-goddess-gj-mod/dist/PukeyGoddess-GameJack-Windows.exe
 
   build-scripts:
     runs-on: ubuntu-latest
@@ -118,35 +97,27 @@ jobs:
               "ue4ss_mod/GameJackBridge/scripts/main.lua",
               "ue4ss_mod/GameJackBridge/scripts/json.lua",
               "pukey_gj_server.py",
-              "pukey_spectator_web.py",
-              "builtin_ai_driver.py",
-              "mod_manager.py",
               "pukey_game.py",
               "pukey_ipc.py",
-              "schema_checks.py",
+              "mod_manager.py",
               "check_mock.py",
               "test_pukey_server.py",
-              "test_driver_v1.py",
-              "test_ipc_v1.py",
-              "test_web_v1.py",
+              "test_ipc.py",
               "LICENSE",
               "requirements.txt",
               "start.bat",
-              "start_suite.bat",
-              "start_suite.ps1",
               "install_mod.bat",
               "uninstall_mod.bat",
               "deploy.ps1",
               "README.md",
           ]
           note = (
-              f"酒鬼女神的酒诡 (PUKEY GODDESS SHOT TRICK) — GameJack v1.0 AI 桥接工具 ({tag})\n\n"
+              f"酒鬼女神的酒诡 (PUKEY GODDESS SHOT TRICK) — GameJack 适配器 ({tag})\n\n"
               "前置要求：游戏目录 PUKEY_GODDESS_SHOT_TRICK\\Binaries\\Win64\\ 下需已安装 RE-UE4SS。\n\n"
               "使用方式（Windows）：\n"
-              "1. 双击 start.bat（首次运行会自动创建本地 .venv 并安装依赖）。\n"
-              "2. 网页打开后点右上角「接入 AI」→「启动游戏」→ 填入 API Key 启动内置 AI，或切换标签页复制 MCP 配置。\n"
-              "3. 可展开「高级设置」调整错误恢复模式、高危菜单保护、AI 性格预设、出招节奏与记忆轮数。\n"
-              "4. 恢复原版：点网页「卸载 Mod」或双击 uninstall_mod.bat。\n"
+              "1. 双击 start.bat 启动适配器（默认自动安装/更新 Mod 并注册本机发现文件）。\n"
+              "2. 在 gamejack-hub 中直接查看运行中实例，或一键接入 AI / MCP / 回放与观战。\n"
+              "3. 恢复原版：双击 uninstall_mod.bat。\n"
           )
           with zipfile.ZipFile(out_name, "w", zipfile.ZIP_DEFLATED) as zf:
               for rel in files:
@@ -183,18 +154,11 @@ jobs:
 
           > **前置要求**：游戏目录 `PUKEY_GODDESS_SHOT_TRICK\Binaries\Win64\` 下需已安装 RE-UE4SS。
 
-          1. **下载运行**
-             - **Windows 单文件版（免 Python）**：直接双击 **`PukeyGoddess-AI-Windows.exe`**（自动更新 Mod、启动内嵌 GameJack v1.0 服务端并打开观战控制台）。
-             - **源码/脚本版**：解压 `*-scripts.zip`，双击 `start.bat`（或用 `start_suite.ps1 -Mock` 仅运行演示）。
-          2. **启动并接入**：网页打开后点右上角 **`接入 AI`** → **`启动游戏`** → 选模型服务商（DeepSeek / OpenAI / Gemini / Claude / OpenRouter / 自定义 OpenAI 兼容端点）填 API Key 点 **`启动内置 AI`**（或切换标签页复制 MCP 配置）。
-          3. **高级设置**：在弹窗内可展开 **「高级设置」** 调节错误恢复模式（`legal_list` / `stop` / `silent`）、高危菜单保护（默认拦截「删除存档」等操作）、4 套 AI 性格预设、出招节奏与上下文记忆轮数。
-          4. **恢复原版**：在 **`接入 AI`** 弹窗点 **`卸载 Mod`**（或运行 `uninstall_mod.bat`）。
-
-          ## 本版本范围
-
-          - GameJack 1.0，Python SDK、UE4SS 文件桥和网页需一起升级。外部 MCP 改用 SDK 的 `gj mcp` 标准输入输出模式。
-          - 单、双席位均有模拟验收。模拟酒桌仅用于接入与流程演示，不代表实机完整胜负结算。实机酒保位仍为预留功能。
-          - 默认仅开放本机普通观战。导出的回放可能包含受限视角数据，请谨慎分享。
+          1. **启动适配器**：
+             - **Windows 单文件版（免 Python）**：直接双击 **`PukeyGoddess-GameJack-Windows.exe`**。
+             - **源码版**：安装 `requirements.txt` 后运行 `start.bat`（支持 `--mock` 离线演示与 `--scenario search`）。
+          2. **接入 AI 与观战**：打开 **`gamejack-hub`**，在「运行中实例」即可自动发现并连接，统一使用 AI 驱动、MCP、回放与分屏对比。
+          3. **恢复原版**：运行 `uninstall_mod.bat`。
           EOF
           if gh release view "$TAG_NAME" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" release-assets/* --repo "${{ github.repository }}" --clobber
@@ -202,6 +166,6 @@ jobs:
           else
             gh release create "$TAG_NAME" release-assets/* \
               --repo "${{ github.repository }}" \
-              --title "PUKEY GODDESS SHOT TRICK — GameJack v1.0 Bridge $TAG_NAME" \
+              --title "PUKEY GODDESS SHOT TRICK — GameJack Adapter $TAG_NAME" \
               --notes-file release_notes.md
           fi

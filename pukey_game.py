@@ -1,15 +1,156 @@
-"""Game rules, visibility projections and a deterministic offline table for GameJack 1.0."""
+"""Game rules, visibility projections and a deterministic offline table for GameJack."""
 
 from __future__ import annotations
 
-from typing import Any
+import re
+from typing import Any, Literal
 
-from gamejack import GameAdapter
+from gamejack import ActorSpec, GJHostProtocol
 
 from pukey_ipc import FileIPCBackend, decision_state
 
 SEAT_PLAYER = "player_1"
 SEAT_BARTENDER = "player_2"
+
+_SNAKE_CASE_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+_HELP_TOPICS: list[str] = [
+    "drink_deck",
+    "fam_trick",
+    "round",
+    "coin",
+    "drunk_trick",
+    "active_fam_trick",
+    "bar_drink",
+    "level",
+    "soul_trick",
+]
+
+ACTION_DEFS_PUKEY: dict[str, dict[str, Any]] = {
+    "pick_cup": {
+        "kind": "act",
+        "description": "从桌面上尚未被选中的杯子中选择一杯（mid 对应 state.glasses 中的 slot='center'）。",
+        "params": {
+            "type": "object",
+            "properties": {"cup": {"type": "string", "enum": ["left", "mid", "right"]}},
+            "required": ["cup"],
+        },
+        "strict_seq": True,
+    },
+    "bartender_pick_cup": {
+        "kind": "act",
+        "description": "以恶魔酒保身份从剩余未选杯子中选择一杯。",
+        "params": {
+            "type": "object",
+            "properties": {"cup": {"type": "string", "enum": ["left", "mid", "right"]}},
+            "required": ["cup"],
+        },
+        "strict_seq": True,
+    },
+    "board_accept": {
+        "kind": "act",
+        "description": "接受当前发出的 3 杯酒并进入洗牌。",
+        "params": {"type": "object", "properties": {}},
+        "strict_seq": True,
+    },
+    "board_reroll": {
+        "kind": "act",
+        "description": "放弃当前 3 杯酒并花金币重新发 3 杯（每次重随费用递增）。",
+        "params": {"type": "object", "properties": {}},
+        "strict_seq": True,
+    },
+    "use_trick": {
+        "kind": "act",
+        "description": "打出手中指定下标的可用酒诡卡（合法下标见 state.action_options.use_trick.index）。",
+        "params": {
+            "type": "object",
+            "properties": {"index": {"type": "integer", "minimum": 0}},
+            "required": ["index"],
+        },
+        "strict_seq": True,
+    },
+    "skip_trick": {
+        "kind": "act",
+        "description": "不使用酒诡卡（或结束出卡阶段），进入选杯阶段。",
+        "params": {"type": "object", "properties": {}},
+        "strict_seq": True,
+    },
+    "cancel_trick": {
+        "kind": "act",
+        "description": "取消当前正在选目标的酒诡卡，返回出卡阶段。",
+        "params": {"type": "object", "properties": {}},
+        "strict_seq": True,
+    },
+    "toggle_discard": {
+        "kind": "act",
+        "description": "切换指定手牌的弃牌勾选状态（合法下标见 state.action_options.toggle_discard.index）。",
+        "params": {
+            "type": "object",
+            "properties": {"index": {"type": "integer", "minimum": 0}},
+            "required": ["index"],
+        },
+        "strict_seq": True,
+    },
+    "confirm_discard": {
+        "kind": "act",
+        "description": "确认当前选中的溢出弃牌。",
+        "params": {"type": "object", "properties": {}},
+        "strict_seq": True,
+    },
+    "search_interact": {
+        "kind": "act",
+        "description": "直接前往并调查目标地点（合法地点见 state.action_options.search_interact.spot）。",
+        "params": {
+            "type": "object",
+            "properties": {"spot": {"type": "string"}},
+            "required": ["spot"],
+        },
+        "strict_seq": True,
+    },
+    "click_nav": {
+        "kind": "act",
+        "description": "点击当前界面的可用按钮（合法下标见 state.action_options.click_nav.button_index）。",
+        "params": {
+            "type": "object",
+            "properties": {"button_index": {"type": "integer", "minimum": 0}},
+            "required": ["button_index"],
+        },
+        "strict_seq": True,
+    },
+    "ui_back": {
+        "kind": "act",
+        "description": "关闭或返回当前弹窗/子菜单。",
+        "params": {"type": "object", "properties": {}},
+        "strict_seq": True,
+    },
+    "open_game_menu": {
+        "kind": "act",
+        "description": "打开 ESC 暂停菜单（查看状态、酒诡图鉴、设置、返回标题或退出游戏）。",
+        "params": {"type": "object", "properties": {}},
+        "strict_seq": True,
+    },
+    "open_help": {
+        "kind": "act",
+        "description": "打开当前界面可用的规则帮助弹窗（合法主题见 state.action_options.open_help.topic）。",
+        "params": {
+            "type": "object",
+            "properties": {"topic": {"type": "string", "enum": _HELP_TOPICS}},
+            "required": ["topic"],
+        },
+        "strict_seq": True,
+    },
+    "dialogue_next": {
+        "kind": "act",
+        "description": "快进或继续当前剧情对话。",
+        "params": {"type": "object", "properties": {}},
+        "strict_seq": True,
+    },
+    "wait": {
+        "kind": "act",
+        "description": "等待当前动画、演出或对手行动推进。",
+        "params": {"type": "object", "properties": {}},
+        "strict_seq": False,
+    },
+}
 
 # Exact mapping from EBCS_SearchModeInteractPointID (dump/Bacchus_enums.hpp).
 SEARCH_POINT_NAMES: dict[int, str] = {
@@ -1093,180 +1234,369 @@ def _diff_state_events(
     return out
 
 
-class Rejected(Exception):
-    def __init__(self, code: str, message: str):
-        super().__init__(message)
-        self.code = code
+def _normalize_exposed_name(name: str) -> str:
+    s = re.sub(r"[^a-z0-9_]+", "_", str(name or "").strip().lower()).strip("_")
+    if not s or not s[0].isalpha():
+        return "idle"
+    return s if _SNAKE_CASE_RE.match(s) else "idle"
 
 
-class PukeyGame(GameAdapter):
-    """A single immutable IPC snapshot backs every projection of a given seq."""
+def project_actor_state(
+    raw: dict[str, Any],
+    actor: str,
+    *,
+    available_actions: list[dict[str, Any]] | None = None,
+    events: list[dict[str, Any]] | None = None,
+    finished: bool = False,
+    winner: str | None = None,
+) -> dict[str, Any]:
+    """Build a strictly isolated actor `frame.state` object for GameJack."""
+    self_private, _self_public, world = project(raw, actor)
+    state = dict(world)
+
+    if actor == SEAT_PLAYER and "hand" in self_private:
+        state["hand"] = self_private["hand"]
+    elif actor == SEAT_BARTENDER:
+        state.pop("hand", None)
+        state.pop("ui", None)
+        state.pop("discard", None)
+
+    if available_actions:
+        options: dict[str, dict[str, list[Any]]] = {}
+        for spec in available_actions:
+            aname = spec.get("name")
+            params = spec.get("params") or {}
+            if not isinstance(aname, str) or not isinstance(params, dict):
+                continue
+            per_param: dict[str, list[Any]] = {}
+            for pkey, pspec in params.items():
+                if isinstance(pspec, dict) and pspec.get("type") == "enum":
+                    vals = list(dict.fromkeys(pspec.get("values") or []))
+                    if vals:
+                        per_param[pkey] = vals
+            if per_param:
+                options[aname] = per_param
+        if options:
+            state["action_options"] = options
+
+    if events:
+        state["events"] = list(events)
+
+    if finished:
+        state["status"] = "finished"
+        state["active_seat"] = None
+        state["winner"] = winner
+        state["summary"] = "模拟演示已结束，请重置或重新开局。"
+
+    return _strip_forbidden_keys(state)
+
+
+class PukeyGame:
+    """GameJack In/Out adapter wrapping either FileIPCBackend or MockStateBackend."""
 
     game_name = "pukey-goddess-shot-trick"
-    http_data = True
-    rules = RULES_SUMMARY_PLAYER + "\n" + RULES_SUMMARY_BARTENDER
+    game_version = "0.2.0"
 
-    def __init__(self, backend: FileIPCBackend | MockStateBackend, players: int = 1,
-                 destructive_guard: bool = True):
-        super().__init__()
+    def __init__(
+        self,
+        backend: FileIPCBackend | MockStateBackend,
+        players: int = 1,
+        destructive_guard: bool = True,
+    ) -> None:
         self.backend = backend
-        self.max_players = players
-        self.destructive_guard = destructive_guard
+        self.max_players = max(1, min(2, players))
+        self.actors: list[str] = [SEAT_PLAYER] if self.max_players == 1 else [SEAT_PLAYER, SEAT_BARTENDER]
+        self.destructive_guard = bool(destructive_guard)
         self.mock = isinstance(backend, MockStateBackend)
-        self.raw: dict = {}
-        self._history: list[dict] = []
-        self._seed: int | str = 0
+        self.raw: dict[str, Any] = {}
+        self.active_seat: str = SEAT_PLAYER
+        self.finished: bool = False
+        self.winner: str | None = None
 
-    def on_start(self):
-        self._history.clear()
-        self._adopt(self.backend.read_state() or {})
-        # A single event string is broadcast to both seats by the SDK.
-        # Their summaries are private to the projected state of each seat.
-        return None
-
-    def on_reset(self, seed=None):
-        if not self.mock:
-            raise ValueError("Live games cannot be reset over the wire.")
+    def _adopt(self, raw: dict[str, Any]) -> None:
+        self.raw = raw if isinstance(raw, dict) else {}
+        self.active_seat = str(self.raw.get("active_seat") or SEAT_PLAYER)
+        self.finished = False
         self.winner = None
-        self._seed = 0 if seed is None else seed
-        self.backend = MockStateBackend(self.max_players, self.backend.scenario)
-        return self.on_start()
-
-    def _adopt(self, raw: dict):
-        self.raw = raw
-        self.active_seat = raw.get("active_seat") or SEAT_PLAYER
-        if self.mock and raw:
+        if self.mock and self.raw:
             for role, winner in (("player", SEAT_BARTENDER), ("bartender", SEAT_PLAYER)):
-                if raw[role]["busted"]:
-                    self.finish(winner)
+                if (self.raw.get(role) or {}).get("busted"):
+                    self.finished = True
+                    self.winner = winner
                     return
-            if not _build_available_actions(raw, self.active_seat):
-                self.finish()
+            if not _build_available_actions(self.raw, self.active_seat):
+                self.finished = True
 
-    def get_state(self, seat):
-        private, public, state = project(self.raw, seat)
-        if self.phase == "finished":
-            state.update(status="finished", active_seat=None, winner=self.winner,
-                         summary="模拟演示已结束，请重置或重新开局。")
-        return private, public, state
-
-    def get_public_state(self):
-        return self.get_state(None)[2]
-
-    def build_spectator_frame(self, view="public", target_seat=None):
-        if self.phase == "waiting":
-            return {"type": "frame", "seq": 0, "phase": "waiting", "role": "spectator",
-                    "view": view, "state": {}, "actions": []}
-        frame = super().build_spectator_frame(view, target_seat)
-        if view == "omniscient":
-            # The SDK owns state.players. Only this authenticated view gets the truth table.
-            frame["state"]["revealed"] = {
-                "glasses": [
-                    {"slot": g["slot"], "true_drink": _strip_forbidden_keys(g.get("omniscient_drink"))}
-                    for g in self.raw.get("glasses") or [] if isinstance(g, dict) and "slot" in g
-                ],
-                "search_spots": [
-                    {"point_id": s["point_id"], "spot": _spot_name(s["point_id"]),
-                     "true_soul_id": s.get("omniscient_soul_id")}
-                    for s in (self.raw.get("search") or {}).get("spots") or []
-                    if isinstance(s, dict) and isinstance(s.get("point_id"), int)
-                ],
-            }
-        return frame
-
-    def get_actions(self, seat):
-        if not self.raw:
+    def _get_guarded_actions(self, actor: str) -> list[dict[str, Any]]:
+        if self.finished:
             return []
+        if not self.raw:
+            return [{"name": "wait", "params": {}}] if actor == SEAT_PLAYER else []
         raw = self.raw
         if self.destructive_guard and isinstance(raw.get("ui"), dict):
             ui = raw["ui"]
             safe = [b for b in ui.get("buttons") or [] if isinstance(b, dict) and not b.get("destructive")]
             raw = {**raw, "ui": {**ui, "buttons": safe}}
-        actions = _build_available_actions(raw, seat)
+        actions = _build_available_actions(raw, actor)
         for spec in actions:
-            for param in spec.get("params", {}).values():
-                if param["type"] == "enum":
-                    param["values"] = list(dict.fromkeys(param["values"]))
+            for param in (spec.get("params") or {}).values():
+                if param.get("type") == "enum":
+                    param["values"] = list(dict.fromkeys(param.get("values") or []))
         return actions
 
-    def apply_action(self, seat, seq, name, params):
-        # Keep SDK validation, turn checks and sequence numbers. Only translate
-        # adapter failures to the five in-game codes (never fabricate a success).
-        try:
-            return super().apply_action(seat, seq, name, params)
-        except Rejected as exc:
-            return False, exc.code, str(exc), {}
+    def gj_exposed(self, actor: str = SEAT_PLAYER) -> tuple[str, list[str]]:
+        """Return `(exposed_name, legal_action_names)` for `actor`."""
+        if self.finished:
+            return "finished", []
+        if not self.raw:
+            return "disconnected", (["wait"] if actor == SEAT_PLAYER else [])
+        mode_name = _normalize_exposed_name(str(self.raw.get("mode") or "idle"))
+        actions = [
+            spec["name"]
+            for spec in self._get_guarded_actions(actor)
+            if spec.get("name") in ACTION_DEFS_PUKEY
+        ]
+        actions = list(dict.fromkeys(actions))
+        return mode_name, actions
 
-    def _events(self, previous: dict) -> dict:
-        return {s: _diff_state_events(previous, self.raw, s) for s in self.players}
+    def build_actor_state(
+        self,
+        actor: str,
+        *,
+        events: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Project the current snapshot into `actor`'s isolated `frame.state`."""
+        return project_actor_state(
+            self.raw,
+            actor,
+            available_actions=self._get_guarded_actions(actor),
+            events=events,
+            finished=self.finished,
+            winner=self.winner,
+        )
 
-    def on_action(self, seat, name, params):
-        previous = self.raw
-        current = self.backend.read_state() or {}
-        if name == "dialogue_next" and previous.get("mode") in ("dialogue", "comic_event") and (
-            current and current.get("mode") not in ("dialogue", "comic_event")
-        ):
-            self._adopt(current)
-            return "对话已自动推进"
-        if name != "wait" and decision_state(previous) != decision_state(current):
-            raise Rejected("stale_frame", "The game changed during this decision.")
-        ipc_params = params
-        if name == "search_interact":
-            point = next((s for s in current["search"]["spots"]
-                          if _spot_name(s["point_id"]) == params["spot"] and s.get("can_interact")), None)
-            if point is None:
-                raise Rejected("illegal_action", "Location is no longer available.")
-            ipc_params = {"point_id": point["point_id"]}
-        if name != "wait":
-            ok, code, detail = self.backend.send_command(name, ipc_params, expected_state=previous)
-            if not ok:
-                raise Rejected(code if code in {"invalid_params", "stale_frame"} else "illegal_action", detail)
-            current = self.backend.read_state() if self.mock else self.backend.settled_state
-            if not current:
-                raise Rejected("illegal_action", "No settled state received.")
-        self._adopt(current)
-        if self.mock:
-            self._history.append({"seat": seat, "name": name, "params": params,
-                                  "seq": self._seqs[seat] + 1, "state": self.get_public_state()})
-        return self._events(previous)
+    def attach_gj(
+        self,
+        host: GJHostProtocol,
+        allowed_backends: Literal["local", "agent", "any"] = "agent",
+    ) -> None:
+        """Declare actor slots, register actions, adopt initial state, and set exposed gates."""
+        host.declare_actors([ActorSpec(actor=a, allowed_backends=allowed_backends) for a in self.actors])
+        host.register_actions(ACTION_DEFS_PUKEY)
+        self._adopt(self.backend.read_state() or {})
+        for actor in self.actors:
+            name, actions = self.gj_exposed(actor)
+            host.set_exposed(actor, name, actions)
 
-    def refresh(self) -> dict:
-        """Publish unsolicited engine changes once, without treating ticks as actions."""
+    def _sync_exposed_all(
+        self,
+        host: GJHostProtocol,
+        *,
+        force_advance_seq: bool = False,
+    ) -> None:
+        get_seq = getattr(host, "get_current_seq", None)
+        for actor in self.actors:
+            prev_seq = get_seq(actor) if callable(get_seq) else -1
+            new_seq = host.set_exposed(actor, *self.gj_exposed(actor))
+            if force_advance_seq and new_seq == prev_seq:
+                host.advance_seq(actor)
+
+    def _emit_all_frames(
+        self,
+        host: GJHostProtocol,
+        previous_raw: dict[str, Any] | None = None,
+    ) -> None:
+        for actor in self.actors:
+            events = _diff_state_events(previous_raw, self.raw, actor) if previous_raw is not None else None
+            host.emit_frame(actor, self.build_actor_state(actor, events=events))
+
+    def _validate_dynamic_params(
+        self,
+        actor: str,
+        action_name: str,
+        params: dict[str, Any],
+    ) -> tuple[bool, str | None, str | None, str]:
+        """Validate action existence and dynamic enum values against current guarded state."""
+        guarded = self._get_guarded_actions(actor)
+        spec = next((a for a in guarded if a.get("name") == action_name), None)
+        if spec is None:
+            return False, "not_controllable", None, f"{action_name!r} is not currently available."
+        for pkey, pspec in (spec.get("params") or {}).items():
+            if not isinstance(pspec, dict) or pspec.get("type") != "enum":
+                continue
+            allowed = pspec.get("values") or []
+            if params.get(pkey) not in allowed:
+                return (
+                    False,
+                    "invalid_params",
+                    f"params.{pkey}",
+                    f"Value {params.get(pkey)!r} is not in current legal options {allowed}.",
+                )
+        return True, None, None, ""
+
+    def step_gj(self, host: GJHostProtocol, dt_ms: int = 20) -> bool:
+        """Process actor lifecycle events and queued `act` commands for one tick."""
+        host.tick(dt_ms)
+        actors_needing_frame: set[str] = set()
+        for ev in host.poll_actor_events():
+            if ev.actor in self.actors and ev.type in ("joined", "reconnected", "sync_requested"):
+                actors_needing_frame.add(ev.actor)
+
+        changed_all = False
+        previous_for_events: dict[str, Any] | None = None
+
+        for actor in self.actors:
+            for act in host.poll_acts(actor):
+                name = act.action
+                params = dict(act.params or {})
+                ok_dyn, err_code, param_path, err_msg = self._validate_dynamic_params(actor, name, params)
+                if not ok_dyn:
+                    payload: dict[str, Any] = {}
+                    if err_code == "not_controllable":
+                        exp_name, exp_actions = self.gj_exposed(actor)
+                        payload = {"exposed_name": exp_name, "actions": exp_actions}
+                    elif err_code == "invalid_params" and param_path:
+                        payload = {"param_path": param_path, "message": err_msg}
+                    host.emit_ack(actor, act.req_id, ok=False, code=err_code, payload=payload)
+                    continue
+
+                previous = self.raw
+                current = self.backend.read_state() or {}
+                if (
+                    name == "dialogue_next"
+                    and previous.get("mode") in ("dialogue", "comic_event")
+                    and current
+                    and current.get("mode") not in ("dialogue", "comic_event")
+                ):
+                    self._adopt(current)
+                    previous_for_events = previous
+                    host.emit_ack(actor, act.req_id, ok=True)
+                    self._sync_exposed_all(host, force_advance_seq=True)
+                    changed_all = True
+                    continue
+
+                if name != "wait" and decision_state(previous) != decision_state(current):
+                    self._adopt(current)
+                    self._sync_exposed_all(host, force_advance_seq=True)
+                    cur_seq = host.get_current_seq(actor)
+                    host.emit_ack(
+                        actor,
+                        act.req_id,
+                        ok=False,
+                        code="seq_stale",
+                        payload={"current_seq": cur_seq},
+                    )
+                    previous_for_events = previous
+                    changed_all = True
+                    continue
+
+                ipc_params = params
+                if name == "search_interact":
+                    spots = (current.get("search") or {}).get("spots") or []
+                    point = next(
+                        (
+                            s
+                            for s in spots
+                            if isinstance(s, dict)
+                            and isinstance(s.get("point_id"), int)
+                            and _spot_name(s["point_id"]) == params.get("spot")
+                            and s.get("can_interact")
+                        ),
+                        None,
+                    )
+                    if point is None:
+                        host.emit_ack(
+                            actor,
+                            act.req_id,
+                            ok=False,
+                            code="invalid_params",
+                            payload={
+                                "param_path": "params.spot",
+                                "message": "Location is no longer available.",
+                            },
+                        )
+                        continue
+                    ipc_params = {"point_id": point["point_id"]}
+
+                if name != "wait":
+                    ok, code, detail = self.backend.send_command(name, ipc_params, expected_state=previous)
+                    if not ok:
+                        if code == "stale_frame":
+                            latest = self.backend.read_state() or {}
+                            if latest and decision_state(latest) != decision_state(self.raw):
+                                previous_for_events = self.raw
+                                self._adopt(latest)
+                                self._sync_exposed_all(host, force_advance_seq=True)
+                                changed_all = True
+                            host.emit_ack(
+                                actor,
+                                act.req_id,
+                                ok=False,
+                                code="seq_stale",
+                                payload={"current_seq": host.get_current_seq(actor)},
+                            )
+                        elif code == "invalid_params":
+                            host.emit_ack(
+                                actor,
+                                act.req_id,
+                                ok=False,
+                                code="invalid_params",
+                                payload={"param_path": "params", "message": detail},
+                            )
+                        else:
+                            host.emit_ack(
+                                actor,
+                                act.req_id,
+                                ok=False,
+                                code="illegal_action",
+                                payload={"message": detail} if detail else None,
+                            )
+                        continue
+                    settled = self.backend.read_state() if self.mock else self.backend.settled_state
+                    if not settled:
+                        host.emit_ack(
+                            actor,
+                            act.req_id,
+                            ok=False,
+                            code="illegal_action",
+                            payload={"message": "No settled state received."},
+                        )
+                        continue
+                    current = settled
+
+                decision_changed = decision_state(previous) != decision_state(current)
+                self._adopt(current)
+                previous_for_events = previous
+                self._sync_exposed_all(host, force_advance_seq=decision_changed)
+                host.emit_ack(actor, act.req_id, ok=True)
+                changed_all = True
+
+        if changed_all:
+            self._emit_all_frames(host, previous_for_events)
+            return True
+        if actors_needing_frame:
+            for actor in actors_needing_frame:
+                host.emit_frame(actor, self.build_actor_state(actor))
+            return True
+        return False
+
+    def refresh_gj(self, host: GJHostProtocol) -> bool:
+        """Publish unsolicited engine state changes from the IPC bridge."""
         current = self.backend.read_state() or {}
         if decision_state(current) == decision_state(self.raw):
-            return {}
+            return False
         previous = self.raw
         self._adopt(current)
-        events = self._events(previous)
-        return {s: self.build_frame(s, events[s]) for s in self.players}
+        self._sync_exposed_all(host, force_advance_seq=True)
+        self._emit_all_frames(host, previous)
+        return True
 
-    def get_http_query(self, seat, view, topic):
-        if topic == "state":
-            if seat:
-                return self.build_snapshot_frame(seat)
-            return self.build_spectator_frame(view)
-        if topic == "hand":
-            if seat != SEAT_PLAYER:
-                raise PermissionError
-            return {"hand": self.get_state(seat)[0].get("hand", [])}
-        return None
-
-    def get_replay(self):
-        if self.mock and self.phase == "finished":
-            return {"type": "replay", "v": self.protocol_version, "game": self.game_name,
-                    "seed": self._seed, "winner": self.winner, "steps": len(self._history),
-                    "history": list(self._history)}
-
-    def on_debug_state(self, patch):
-        # Local test controls deliberately cannot set private data, seq or arbitrary attributes.
-        if not self.mock or self.phase != "playing":
-            raise ValueError("Start a mock game first.")
-        limits = {"coins": 999999, "player_alc": self.backend.player_max,
-                  "bartender_alc": self.backend.bartender_max}
-        if not patch or any(k not in limits or type(v) is not int or not 0 <= v <= limits[k]
-                            for k, v in patch.items()):
-            raise ValueError("Expected bounded integer coins, player_alc or bartender_alc.")
-        for k, v in patch.items():
-            setattr(self.backend, k, v)
-        self._adopt(self.backend.read_state())
-        return dict(patch)
+    def set_destructive_guard(self, host: GJHostProtocol, enabled: bool) -> bool:
+        """Toggle destructive UI button filtering and emit updated frames when changed."""
+        enabled = bool(enabled)
+        if self.destructive_guard == enabled:
+            return False
+        self.destructive_guard = enabled
+        self._sync_exposed_all(host, force_advance_seq=True)
+        self._emit_all_frames(host)
+        return True

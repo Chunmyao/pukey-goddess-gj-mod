@@ -1,1 +1,1 @@
-gamejack @ https://github.com/Chunmyao/gamejack-protocol/archive/03e612f00a6cafa3dca11b505ac4c33f6d848fd5.zip#subdirectory=sdk/python
+gamejack @ https://github.com/Chunmyao/gamejack-protocol/archive/main.zip#subdirectory=sdk/python
