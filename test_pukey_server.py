@@ -685,6 +685,47 @@ class PukeyServerTests(unittest.IsolatedAsyncioTestCase):
                     await srv.stop()
             self.assertEqual(list_live_instances(registry_dir=reg_dir), [])
 
+    async def test_09_protocol_spectator_isolation_and_read_only(self):
+        await self.room(players=1)
+        async with (
+            GameJackClient(self.uri) as p1,
+            GameJackClient(self.uri) as p2_extra,
+            GameJackClient(self.uri) as spec,
+        ):
+            j1 = await p1.connect()
+            self.assertEqual(j1["type"], "joined")
+            self.assertTrue(j1["capabilities"]["spectator"])
+            f1 = await _recv_until(p1, "frame", actor=SEAT_PLAYER)
+
+            j_full = await p2_extra.connect()
+            self.assertEqual(j_full["type"], "error")
+            self.assertEqual(j_full["code"], "room_full")
+
+            js = await spec.connect(role="spectator")
+            self.assertEqual(js["type"], "joined")
+            self.assertEqual(js["role"], "spectator")
+            self.assertEqual(js["actors"], [])
+            self.assertTrue(js["capabilities"]["spectator"])
+
+            sf1 = await _recv_until(spec, "frame", actor="spectator")
+            self.assertEqual(sf1["exposed"]["actions"], [])
+            self.assertNotIn("hand", sf1["state"])
+            self.assertNotIn("ui", sf1["state"])
+            self.assertEqual([g["known"] for g in sf1["state"]["glasses"]], [True, False, False])
+            self.assertIsNone(sf1["state"]["glasses"][1]["drink"])
+            self.assertIsNone(sf1["state"]["glasses"][2]["drink"])
+
+            await spec.act("pick_cup", {"cup": "left"})
+            err = await spec.recv()
+            self.assertEqual(err, {"type": "error", "code": "actor_unauthorized"})
+
+            await p1.act("pick_cup", {"cup": "mid"}, req_id="req_spec_p1", actor=SEAT_PLAYER, state_seq=f1["seq"])
+            self.assertTrue((await _recv_until(p1, "ack", req_id="req_spec_p1"))["ok"])
+            sf2 = await _recv_until(spec, "frame", actor="spectator")
+            self.assertGreater(sf2["seq"], sf1["seq"])
+            self.assertEqual(sf2["state"]["player"]["alcohol"], 9)
+            self.assertNotIn("hand", sf2["state"])
+
 
 if __name__ == "__main__":
     if not __debug__:

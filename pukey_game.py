@@ -1469,6 +1469,43 @@ class PukeyGame:
             winner=self.winner,
         )
 
+    def build_spectator_state(
+        self,
+        *,
+        events: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Build a public read-only spectator `frame.state` (no hands, no UI, no hidden drinks)."""
+        _priv, _pub, world = project(self.raw, None)
+        state = dict(world)
+        state.pop("hand", None)
+        state.pop("ui", None)
+        state.pop("discard", None)
+        if events:
+            state["events"] = list(events)
+        if self.finished:
+            state["status"] = "finished"
+            state["active_seat"] = None
+            state["winner"] = self.winner
+            state["summary"] = "模拟演示已结束，请重置或重新开局。"
+        return _strip_forbidden_keys(state)
+
+    def _emit_spectator(
+        self,
+        host: GJHostProtocol,
+        *,
+        events: list[dict[str, Any]] | None = None,
+    ) -> None:
+        emit_spec = getattr(host, "emit_spectator_frame", None)
+        if not callable(emit_spec):
+            return
+        if self.finished:
+            mode_name = "finished"
+        elif not self.raw:
+            mode_name = "disconnected"
+        else:
+            mode_name = _normalize_exposed_name(str(self.raw.get("mode") or "idle"))
+        emit_spec(self.build_spectator_state(events=events), exposed_name=mode_name)
+
     def attach_gj(
         self,
         host: GJHostProtocol,
@@ -1486,6 +1523,7 @@ class PukeyGame:
         for actor in self.actors:
             name, actions = self.gj_exposed(actor)
             host.set_exposed(actor, name, actions)
+        self._emit_spectator(host)
 
     def _sync_exposed_all(
         self,
@@ -1508,6 +1546,8 @@ class PukeyGame:
         for actor in self.actors:
             events = _diff_state_events(previous_raw, self.raw, actor) if previous_raw is not None else None
             host.emit_frame(actor, self.build_actor_state(actor, events=events))
+        spec_events = _diff_state_events(previous_raw, self.raw, SEAT_PLAYER) if previous_raw is not None else None
+        self._emit_spectator(host, events=spec_events)
 
     def _validate_dynamic_params(
         self,
