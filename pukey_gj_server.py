@@ -17,7 +17,7 @@ from typing import Any
 
 from gamejack import AgentBackend, GameJackInHost, ThreadedAgentBackend
 
-from mod_manager import find_ipc_dir, install_mod
+from mod_manager import find_ipc_dir, install_mod, launch_game
 from pukey_game import MockStateBackend, PukeyGame
 from pukey_ipc import FileIPCBackend
 
@@ -117,14 +117,29 @@ class PukeyGameJackServer:
             self._close_backend()
             self.bound_port = None
 
-    def configure(self, *, destructive_guard: bool) -> dict[str, Any]:
-        """Update destructive UI button protection safely and emit fresh frames."""
-        if not isinstance(destructive_guard, bool):
+    def configure(
+        self,
+        *,
+        destructive_guard: bool | None = None,
+        allow_external_links: bool | None = None,
+    ) -> dict[str, Any]:
+        """Update destructive / external-link UI button guards safely and emit fresh frames."""
+        if destructive_guard is not None and not isinstance(destructive_guard, bool):
             raise ValueError("destructive_guard must be a boolean")
+        if allow_external_links is not None and not isinstance(allow_external_links, bool):
+            raise ValueError("allow_external_links must be a boolean")
         with self._lock:
-            self.game.set_destructive_guard(self.gj_host, destructive_guard)
-            self.bridge.flush_outbound()
-        return {"destructive_guard": self.game.destructive_guard}
+            changed = False
+            if destructive_guard is not None:
+                changed = self.game.set_destructive_guard(self.gj_host, destructive_guard) or changed
+            if allow_external_links is not None:
+                changed = self.game.set_allow_external_links(self.gj_host, allow_external_links) or changed
+            if changed:
+                self.bridge.flush_outbound()
+        return {
+            "destructive_guard": self.game.destructive_guard,
+            "allow_external_links": self.game.allow_external_links,
+        }
 
 
 def make_server(
@@ -136,6 +151,7 @@ def make_server(
     port: int | None = None,
     ipc_dir: Path | str | None = None,
     destructive_guard: bool = True,
+    allow_external_links: bool = False,
     register_instance: bool = True,
     game_id: str | None = None,
     registry_dir: Path | str | None = None,
@@ -155,7 +171,12 @@ def make_server(
         resolved_ipc = Path(ipc_dir or os.getenv("GJ_IPC_DIR") or find_ipc_dir())
         backend = FileIPCBackend(resolved_ipc)
 
-    game = PukeyGame(backend, players=players, destructive_guard=destructive_guard)
+    game = PukeyGame(
+        backend,
+        players=players,
+        destructive_guard=destructive_guard,
+        allow_external_links=allow_external_links,
+    )
     return PukeyGameJackServer(
         game,
         host=host,
@@ -167,7 +188,13 @@ def make_server(
 
 
 async def _run(args: argparse.Namespace) -> None:
-    if args.auto_install and not args.mock:
+    if args.launch_game and not args.mock:
+        try:
+            res = launch_game(auto_install=True)
+            print(f"Game launch: {res}", flush=True)
+        except Exception as exc:
+            print(f"Game launch skipped: {exc}", flush=True)
+    elif args.auto_install and not args.mock:
         try:
             res = install_mod()
             print(f"Mod check: {res}", flush=True)
@@ -182,6 +209,7 @@ async def _run(args: argparse.Namespace) -> None:
         port=args.port,
         ipc_dir=args.ipc_dir,
         destructive_guard=not args.no_destructive_guard,
+        allow_external_links=args.allow_external_links,
         register_instance=not args.no_register,
     )
     bound = await srv.start()
@@ -202,6 +230,12 @@ def main() -> None:
     parser.add_argument("--scenario", choices=["duel", "search"], default=os.getenv("GJ_SCENARIO", "duel"))
     parser.add_argument("--players", type=int, choices=[1, 2], default=int(os.getenv("GJ_PLAYERS", "1")))
     parser.add_argument("--no-destructive-guard", action="store_true")
+    parser.add_argument("--allow-external-links", action="store_true")
+    parser.add_argument(
+        "--launch-game",
+        action="store_true",
+        help="Launch Steam game (and ensure mod installed) if not already running; ignored in --mock mode",
+    )
     parser.add_argument("--auto-install", action="store_true")
     parser.add_argument("--no-register", action="store_true")
     args = parser.parse_args()

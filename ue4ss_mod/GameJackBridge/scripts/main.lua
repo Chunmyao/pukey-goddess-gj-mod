@@ -245,6 +245,25 @@ local function widget_is_visible(w)
     return true
 end
 
+local function widget_chain_visible(w)
+    if not widget_is_visible(w) then return false end
+    local vis_enum, ok_ve = safe_call(w, "GetVisibility")
+    if ok_ve and type(vis_enum) == "number" and (vis_enum == 1 or vis_enum == 2) then
+        return false
+    end
+    local cur = w
+    for _ = 1, 16 do
+        local p, ok_p = safe_call(cur, "GetParent")
+        if not ok_p or not is_valid(p) then break end
+        local pvis, ok_pv = safe_call(p, "IsVisible")
+        if ok_pv and pvis == false then return false end
+        local pve, ok_pve = safe_call(p, "GetVisibility")
+        if ok_pve and type(pve) == "number" and (pve == 1 or pve == 2) then return false end
+        cur = p
+    end
+    return true
+end
+
 local function is_top_viewport_widget_visible(w)
     if not is_valid(w) then return false end
     local nm = safe_full_name(w)
@@ -464,27 +483,36 @@ local function collect_nav_buttons_from_widget(w, kind)
         push_btn(safe_get(w, "BackButton"), "返回", "OnButtonClicked", { use_uinav_select = true, allow_fading = true })
         push_btn(safe_get(w, "TrickListButton"), "酒诡列表", "OnButtonClicked", { use_uinav_select = true, allow_fading = true })
         push_btn(safe_get(w, "SettingButton"), "设置", "OnButtonClicked", { use_uinav_select = true, allow_fading = true })
-        push_btn(safe_get(w, "TitleButton"), "返回标题", "OnButtonClicked", { use_uinav_select = true, allow_fading = true })
-        push_btn(safe_get(w, "QuitButton"), "退出游戏", "OnButtonClicked", { use_uinav_select = true, allow_fading = true })
+        push_btn(safe_get(w, "TitleButton"), "返回标题", "OnButtonClicked", { use_uinav_select = true, allow_fading = true, destructive = true })
+        push_btn(safe_get(w, "QuitButton"), "退出游戏", "OnButtonClicked", { use_uinav_select = true, allow_fading = true, destructive = true })
     elseif kind == "title_menu" then
-        -- Only expose in-game actions; exclude external browser links (Discord/Twitter/Issue/StreamGuide).
+        -- Expose all visible title menu buttons; external links and destructive actions are tagged for Python/Hub guards.
         local has_save, ok_hs = safe_call(find_subsystem("BCS_PlayerProgressSubsystem"), "DoesSaveDataExist")
         local no_save = (ok_hs and has_save == false)
         local title_defs = {
-            { "Button_NewGame",        "新游戏",   "BndEvt__WB_Title_Button_NewGame_K2Node_ComponentBoundEvent_5_OnPressedEvent__DelegateSignature" },
-            { "Button_Continue",       "继续游戏", "BndEvt__WB_Title_Button_Continue_K2Node_ComponentBoundEvent_6_OnPressedEvent__DelegateSignature" },
-            { "Button_Challenge",      "挑战模式", "BndEvt__WB_Title_Button_Challenge_K2Node_ComponentBoundEvent_4_OnPressedEvent__DelegateSignature" },
-            { "Button_Setting",        "设置",     "BndEvt__WB_Title_Button_Setting_K2Node_ComponentBoundEvent_7_OnPressedEvent__DelegateSignature" },
-            { "Button_Credits",        "制作人员", "BndEvt__WB_Title_Button_Credits_K2Node_ComponentBoundEvent_9_OnPressedEvent__DelegateSignature" },
-            { "Button_DeleteSaveGame", "删除存档" },
-            { "Button_Exit",           "退出游戏", "BndEvt__WB_Title_Button_Exit_K2Node_ComponentBoundEvent_8_OnPressedEvent__DelegateSignature" },
+            { "Button_NewGame",        "新游戏",       "BndEvt__WB_Title_Button_NewGame_K2Node_ComponentBoundEvent_5_OnPressedEvent__DelegateSignature" },
+            { "Button_Continue",       "继续游戏",     "BndEvt__WB_Title_Button_Continue_K2Node_ComponentBoundEvent_6_OnPressedEvent__DelegateSignature" },
+            { "Button_Challenge",      "挑战模式",     "BndEvt__WB_Title_Button_Challenge_K2Node_ComponentBoundEvent_4_OnPressedEvent__DelegateSignature" },
+            { "Button_Setting",        "设置",         "BndEvt__WB_Title_Button_Setting_K2Node_ComponentBoundEvent_7_OnPressedEvent__DelegateSignature" },
+            { "Button_Credits",        "制作人员",     "BndEvt__WB_Title_Button_Credits_K2Node_ComponentBoundEvent_9_OnPressedEvent__DelegateSignature" },
+            { "Button_StreamGuide",    "直播相关规范", "BndEvt__WB_Title_Button_StreamGuide_K2Node_ComponentBoundEvent_10_OnPressedEvent__DelegateSignature", { external_link = true, use_uinav_select = true } },
+            { "Button_Discord",        "Discord",      "BndEvt__WB_Title_Button_Discord_K2Node_ComponentBoundEvent_0_OnPressedEvent__DelegateSignature",      { external_link = true, use_uinav_select = true } },
+            { "Button_Twitter",        "X (Twitter)",  "BndEvt__WB_Title_Button_X_K2Node_ComponentBoundEvent_2_OnPressedEvent__DelegateSignature",            { external_link = true, use_uinav_select = true } },
+            { "Button_Issue",          "问题反馈",     "BndEvt__WB_Title_Button_QQ_K2Node_ComponentBoundEvent_1_OnPressedEvent__DelegateSignature",           { external_link = true, use_uinav_select = true } },
+            { "Button_DeleteSaveGame", "删除存档",     "BndEvt__WB_Title_Button_NewGame_1_K2Node_ComponentBoundEvent_3_OnPressedEvent__DelegateSignature",    { destructive = true, use_uinav_select = true } },
+            { "Button_Exit",           "退出游戏",     "BndEvt__WB_Title_Button_Exit_K2Node_ComponentBoundEvent_8_OnPressedEvent__DelegateSignature",         { destructive = true, use_uinav_select = true } },
         }
         for _, td in ipairs(title_defs) do
             if not (no_save and (td[1] == "Button_Continue" or td[1] == "Button_DeleteSaveGame")) then
-                local extra = { allow_fading = true }
-                if td[3] then extra.parent_handler = td[3] end
-                if td[1] == "Button_DeleteSaveGame" then extra.destructive = true end
-                push_btn(safe_get(w, td[1]), td[2], "OnButtonClicked", extra)
+                local btn_obj = safe_get(w, td[1])
+                if widget_chain_visible(btn_obj) then
+                    local extra = { allow_fading = true }
+                    if td[3] then extra.parent_handler = td[3] end
+                    if type(td[4]) == "table" then
+                        for k, v in pairs(td[4]) do extra[k] = v end
+                    end
+                    push_btn(btn_obj, td[2], "OnButtonClicked", extra)
+                end
             end
         end
     elseif kind == "hand_choice" or kind == "growth_screen" then
@@ -780,8 +808,31 @@ local function find_open_game_menu_button()
     return nil
 end
 
-local function extract_widget_text(w)
+local function extract_widget_text(w, kind, nav_btns)
     local parts = {}
+    local seen_txt = {}
+    local btn_labels = {}
+    if type(nav_btns) == "table" then
+        for _, b in ipairs(nav_btns) do
+            if type(b) == "table" and type(b.label) == "string" then
+                local trimmed = b.label:gsub("^%s+", ""):gsub("%s+$", "")
+                if trimmed ~= "" then btn_labels[trimmed] = true end
+            end
+        end
+    end
+    local function push_unique_txt(s)
+        if type(s) ~= "string" then return end
+        local trimmed = s:gsub("^%s+", ""):gsub("%s+$", "")
+        if trimmed == "" or seen_txt[trimmed] or btn_labels[trimmed] then return end
+        seen_txt[trimmed] = true
+        parts[#parts + 1] = trimmed
+    end
+    if kind == "title_menu" then
+        local ver_obj = safe_get(w, "Version")
+        if is_valid(ver_obj) and widget_chain_visible(ver_obj) then
+            push_unique_txt(safe_text(safe_get(ver_obj, "Text")))
+        end
+    end
     local soul_popup = safe_get(w, "SoulPopup")
     local soul_popup_visible = (soul_popup ~= nil) and widget_is_visible(soul_popup)
     local fields = {
@@ -805,8 +856,7 @@ local function extract_widget_text(w)
         else
             local obj = safe_get(w, field)
             if is_valid(obj) then
-                local s = safe_text(safe_get(obj, "Text"))
-                if s ~= "" then parts[#parts + 1] = s end
+                push_unique_txt(safe_text(safe_get(obj, "Text")))
             end
         end
     end
@@ -815,31 +865,28 @@ local function extract_widget_text(w)
         for _, prop in ipairs(text_props) do
             local v = safe_get(w, prop)
             if v ~= nil and not is_valid(v) then
-                local s = safe_text(v)
-                if s ~= "" then parts[#parts + 1] = s end
+                push_unique_txt(safe_text(v))
             end
         end
     end
-    if #parts == 0 then
+    if #parts == 0 or kind == "title_menu" then
         local parent_path = safe_full_name(w):match("%s(.+)$") or ""
         if parent_path ~= "" then
-            local seen_txt = {}
             for _, tb_cls in ipairs({ "TextBlock", "RichTextBlock" }) do
                 local ok_tb, tblist = pcall(FindAllOf, tb_cls)
                 if ok_tb and type(tblist) == "table" then
                     for _, child in ipairs(tblist) do
-                        if #parts >= 5 then break end
+                        if #parts >= 12 then break end
                         if is_valid(child) then
                             local fn = safe_full_name(child)
                             if not fn:find("Default__", 1, true)
                                 and fn:find(parent_path .. ".", 1, true)
                                 and not fn:find("WB_Choise_C", 1, true)
-                                and widget_is_visible(child)
+                                and widget_chain_visible(child)
                             then
                                 local s = safe_text(safe_get(child, "Text"))
-                                if s ~= "" and #s >= 4 and not seen_txt[s] then
-                                    seen_txt[s] = true
-                                    parts[#parts + 1] = s
+                                if #s >= 4 then
+                                    push_unique_txt(s)
                                 end
                             end
                         end
@@ -849,6 +896,23 @@ local function extract_widget_text(w)
         end
     end
     return table.concat(parts, " | ")
+end
+
+local function serialize_ui_buttons(nav_btns)
+    local out = json.array()
+    for i, b in ipairs(nav_btns or {}) do
+        local btn_obj = {
+            index = i - 1,
+            label = b.label,
+            class_name = b.class_name,
+        }
+        if b.enabled == false then btn_obj.enabled = false end
+        if b.lock_reason and b.lock_reason ~= "" then btn_obj.lock_reason = b.lock_reason end
+        if b.destructive == true then btn_obj.destructive = true end
+        if b.external_link == true then btn_obj.external_link = true end
+        out[i] = json.object(btn_obj)
+    end
+    return out
 end
 
 local function find_interacting_object(search_sub)
@@ -1132,17 +1196,10 @@ local function build_snapshot()
             bridge.active_ui_kind = top_kind_m
             bridge.active_nav_buttons = nav_btns_m
             mode_m = top_kind_m
-            local btns_m = json.array()
-            for i, b in ipairs(nav_btns_m) do
-                btns_m[i] = json.object({
-                    index = i - 1,
-                    label = b.label,
-                    class_name = b.class_name,
-                })
-            end
+            local btns_m = serialize_ui_buttons(nav_btns_m)
             ui_m = json.object({
                 kind = top_kind_m,
-                text = extract_widget_text(top_w_m),
+                text = extract_widget_text(top_w_m, top_kind_m, nav_btns_m),
                 buttons = btns_m,
             })
         else
@@ -1227,22 +1284,11 @@ local function build_snapshot()
     bridge.active_ui_kind = top_kind
     bridge.active_nav_buttons = nav_btns
 
-    local ui_buttons_out = json.array()
-    for i, b in ipairs(nav_btns) do
-        local btn_obj = {
-            index = i - 1,
-            label = b.label,
-            class_name = b.class_name,
-        }
-        if b.enabled == false then btn_obj.enabled = false end
-        if b.lock_reason and b.lock_reason ~= "" then btn_obj.lock_reason = b.lock_reason end
-        if b.destructive == true then btn_obj.destructive = true end
-        ui_buttons_out[i] = json.object(btn_obj)
-    end
+    local ui_buttons_out = serialize_ui_buttons(nav_btns)
 
     local ui_info = json.null
     if is_valid(top_w) then
-        local ui_text = extract_widget_text(top_w)
+        local ui_text = extract_widget_text(top_w, top_kind, nav_btns)
         if ui_text == "" and top_kind == "hand_choice" then
             ui_text = extract_hand_choice_prompt(dlg_sub, search_sub, dialogue_text, dialogue_visible)
         end

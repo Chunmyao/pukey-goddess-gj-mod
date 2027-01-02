@@ -240,20 +240,42 @@ FORBIDDEN_KEY_PREFIXES = ("omniscient_", "debug_", "_internal_")
 _DESTRUCTIVE_LABELS = {
     "退出游戏",
     "删除存档",
+    "返回标题",
     "quit",
     "quit game",
     "exit",
     "exit game",
     "delete save",
     "delete data",
+    "return to title",
+    "back to title",
+    "title screen",
+}
+_EXTERNAL_LINK_LABELS = {
+    "直播相关规范",
+    "discord",
+    "x (twitter)",
+    "twitter",
+    "问题反馈",
+    "stream guide",
+    "streaming guidelines",
+    "bug report",
+    "feedback",
 }
 
 
 def _is_destructive_button(btn: dict[str, Any]) -> bool:
-    """Treat explicit destructive flag and quit/delete menu labels as destructive."""
+    """Treat explicit destructive flag and quit/delete/return-to-title labels as destructive."""
     if btn.get("destructive") is True:
         return True
     return str(btn.get("label") or "").strip().lower() in _DESTRUCTIVE_LABELS
+
+
+def _is_external_link_button(btn: dict[str, Any]) -> bool:
+    """Treat explicit external_link flag and known external-browser labels as external links."""
+    if btn.get("external_link") is True:
+        return True
+    return str(btn.get("label") or "").strip().lower() in _EXTERNAL_LINK_LABELS
 
 RULES_SUMMARY_PLAYER = (
     "《酒鬼女神的酒诡》(GameJack v1.0) 简明规则（人类玩家位）：\n"
@@ -322,6 +344,8 @@ def _sanitize_ui_for_view(
             item["checked"] = True
         if _is_destructive_button(b):
             item["destructive"] = True
+        if _is_external_link_button(b):
+            item["external_link"] = True
         if b.get("ready") is False:
             item["ready"] = False
         if b.get("cost") is not None and b.get("cost") != "":
@@ -720,7 +744,12 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
             indices = [int(b["index"]) for b in enabled_buttons]
             if indices:
                 labels = ", ".join(
-                    f"{b.get('index')}={b.get('label', '')}{' [危险]' if _is_destructive_button(b) else ''}"
+                    f"{b.get('index')}={b.get('label', '')}"
+                    + (
+                        " [危险]"
+                        if _is_destructive_button(b)
+                        else (" [外链]" if _is_external_link_button(b) else "")
+                    )
                     for b in enabled_buttons[:12]
                 )
                 actions.append(
@@ -1359,11 +1388,13 @@ class PukeyGame:
         backend: FileIPCBackend | MockStateBackend,
         players: int = 1,
         destructive_guard: bool = True,
+        allow_external_links: bool = False,
     ) -> None:
         self.backend = backend
         self.max_players = max(1, min(2, players))
         self.actors: list[str] = [SEAT_PLAYER] if self.max_players == 1 else [SEAT_PLAYER, SEAT_BARTENDER]
         self.destructive_guard = bool(destructive_guard)
+        self.allow_external_links = bool(allow_external_links)
         self.mock = isinstance(backend, MockStateBackend)
         self.raw: dict[str, Any] = {}
         self.active_seat: str = SEAT_PLAYER
@@ -1390,9 +1421,15 @@ class PukeyGame:
         if not self.raw:
             return [{"name": "wait", "params": {}}] if actor == SEAT_PLAYER else []
         raw = self.raw
-        if self.destructive_guard and isinstance(raw.get("ui"), dict):
+        if isinstance(raw.get("ui"), dict) and (self.destructive_guard or not self.allow_external_links):
             ui = raw["ui"]
-            safe = [b for b in ui.get("buttons") or [] if isinstance(b, dict) and not _is_destructive_button(b)]
+            safe = [
+                b
+                for b in ui.get("buttons") or []
+                if isinstance(b, dict)
+                and not (self.destructive_guard and _is_destructive_button(b))
+                and not (not self.allow_external_links and _is_external_link_button(b))
+            ]
             raw = {**raw, "ui": {**ui, "buttons": safe}}
         actions = _build_available_actions(raw, actor)
         for spec in actions:
@@ -1654,6 +1691,16 @@ class PukeyGame:
         if self.destructive_guard == enabled:
             return False
         self.destructive_guard = enabled
+        self._sync_exposed_all(host, force_advance_seq=True)
+        self._emit_all_frames(host)
+        return True
+
+    def set_allow_external_links(self, host: GJHostProtocol, allowed: bool) -> bool:
+        """Toggle external-link UI button filtering and emit updated frames when changed."""
+        allowed = bool(allowed)
+        if self.allow_external_links == allowed:
+            return False
+        self.allow_external_links = allowed
         self._sync_exposed_all(host, force_advance_seq=True)
         self._emit_all_frames(host)
         return True

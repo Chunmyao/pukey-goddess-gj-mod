@@ -195,6 +195,15 @@ def check_widgets() -> dict:
     assert m_block, "detect_top_ui priority table not found in main.lua"
     lua_kinds = set(re.findall(r'^\s*\{\s*"[^"]+"\s*,\s*"([^"]+)"', m_block.group(1), re.M))
     assert not (lua_kinds - UI_MODES)
+    for token in (
+        "Button_StreamGuide",
+        "Button_Discord",
+        "Button_Twitter",
+        "Button_Issue",
+        "widget_chain_visible",
+        "external_link",
+    ):
+        assert token in lua_src, f"missing {token!r} in main.lua"
     return locked_raw
 
 
@@ -410,6 +419,10 @@ class PukeyServerTests(unittest.IsolatedAsyncioTestCase):
                     {"index": 1, "label": "继续游戏"},
                     {"index": 4, "label": "删除存档", "destructive": True},
                     {"index": 5, "label": "退出游戏"},
+                    {"index": 6, "label": "直播相关规范", "external_link": True},
+                    {"index": 7, "label": "Discord"},
+                    {"index": 8, "label": "X (Twitter)"},
+                    {"index": 9, "label": "问题反馈"},
                 ],
             },
         }
@@ -419,6 +432,36 @@ class PukeyServerTests(unittest.IsolatedAsyncioTestCase):
         btn_by_idx = {b["index"]: b for b in title_state["ui"]["buttons"]}
         self.assertTrue(btn_by_idx[4].get("destructive"))
         self.assertTrue(btn_by_idx[5].get("destructive"))
+        for ext_idx in (6, 7, 8, 9):
+            self.assertTrue(btn_by_idx[ext_idx].get("external_link"))
+
+        # Allowing external links exposes 6..9 while keeping destructive 4..5 guarded.
+        ext_game = PukeyGame(MockStateBackend(), 1, destructive_guard=True, allow_external_links=True)
+        ext_game._adopt(title_raw)
+        ext_state = ext_game.build_actor_state(SEAT_PLAYER)
+        self.assertEqual(ext_state["action_options"]["click_nav"]["button_index"], [0, 1, 6, 7, 8, 9])
+
+        # Verify game_menu guards both 返回标题 and 退出游戏 under destructive_guard=True.
+        gmenu_raw = {
+            "mode": "game_menu",
+            "in_main_game": False,
+            "active_seat": SEAT_PLAYER,
+            "ui": {
+                "kind": "game_menu",
+                "text": "",
+                "buttons": [
+                    {"index": 0, "label": "返回"},
+                    {"index": 1, "label": "设置"},
+                    {"index": 2, "label": "返回标题"},
+                    {"index": 3, "label": "退出游戏"},
+                ],
+            },
+        }
+        gmenu_state, _ = _make_state(gmenu_raw)
+        self.assertEqual(gmenu_state["action_options"]["click_nav"]["button_index"], [0, 1])
+        gmenu_btns = {b["index"]: b for b in gmenu_state["ui"]["buttons"]}
+        self.assertTrue(gmenu_btns[2].get("destructive"))
+        self.assertTrue(gmenu_btns[3].get("destructive"))
 
         # Verify search_mode includes search/coins/player and omits duel-only fields.
         search_raw = MockStateBackend(players=1, scenario="search").read_state()
@@ -572,17 +615,19 @@ class PukeyServerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_07_dynamic_destructive_guard_toggle(self):
         srv = await self.room()
-        srv.game.raw.update(
-            mode="title_menu",
-            ui={"buttons": [{"index": 0, "label": "返回"}, {"index": 1, "label": "退出游戏", "destructive": True}]},
-        )
+        buttons = [
+            {"index": 0, "label": "返回"},
+            {"index": 1, "label": "退出游戏", "destructive": True},
+            {"index": 2, "label": "Discord", "external_link": True},
+        ]
+        srv.game.raw.update(mode="title_menu", ui={"buttons": buttons})
         srv.game.backend.mode = "title_menu"
         # Inject title_menu ui into mock read_state for dynamic validation
         orig_read = srv.game.backend.read_state
         srv.game.backend.read_state = lambda: {
             **orig_read(),
             "mode": "title_menu",
-            "ui": {"buttons": [{"index": 0, "label": "返回"}, {"index": 1, "label": "退出游戏", "destructive": True}]},
+            "ui": {"buttons": buttons},
         }
         async with GameJackClient(self.uri) as client:
             await client.connect()
@@ -591,9 +636,13 @@ class PukeyServerTests(unittest.IsolatedAsyncioTestCase):
             old = await _recv_until(client, "frame", actor=SEAT_PLAYER)
             self.assertEqual(old["state"]["action_options"]["click_nav"]["button_index"], [0, 1])
 
-            srv.configure(destructive_guard=True)
+            srv.configure(allow_external_links=True)
+            ext_on = await _recv_until(client, "frame", actor=SEAT_PLAYER)
+            self.assertEqual(ext_on["state"]["action_options"]["click_nav"]["button_index"], [0, 1, 2])
+
+            srv.configure(destructive_guard=True, allow_external_links=False)
             new = await _recv_until(client, "frame", actor=SEAT_PLAYER)
-            self.assertGreater(new["seq"], old["seq"])
+            self.assertGreater(new["seq"], ext_on["seq"])
             self.assertEqual(new["state"]["action_options"]["click_nav"]["button_index"], [0])
 
             await client.act("click_nav", {"button_index": 1}, req_id="req_stale_btn", actor=SEAT_PLAYER, state_seq=old["seq"])
@@ -604,6 +653,15 @@ class PukeyServerTests(unittest.IsolatedAsyncioTestCase):
             a2 = await _recv_until(client, "ack", req_id="req_bad_btn")
             self.assertEqual(a2["code"], "invalid_params")
             self.assertEqual(a2["param_path"], "params.button_index")
+
+            await client.act("click_nav", {"button_index": 2}, req_id="req_stale_ext", actor=SEAT_PLAYER, state_seq=ext_on["seq"])
+            a3 = await _recv_until(client, "ack", req_id="req_stale_ext")
+            self.assertEqual(a3["code"], "seq_stale")
+
+            await client.act("click_nav", {"button_index": 2}, req_id="req_bad_ext", actor=SEAT_PLAYER, state_seq=new["seq"])
+            a4 = await _recv_until(client, "ack", req_id="req_bad_ext")
+            self.assertEqual(a4["code"], "invalid_params")
+            self.assertEqual(a4["param_path"], "params.button_index")
 
     async def test_08_gj_port_env_and_auto_discovery(self):
         with tempfile.TemporaryDirectory() as tmp:
