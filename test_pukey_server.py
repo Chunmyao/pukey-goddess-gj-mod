@@ -210,10 +210,15 @@ def check_widgets() -> dict:
         "HasPendingChanges",
         "IsItemEnabled",
         "b.selected == true",
+        "build_settings_snapshot",
+        "SETTING_ITEM_DEFS",
+        'elseif action == "set_setting" then',
+        'elseif action == "settings_save" then',
+        'elseif action == "settings_reset" then',
     ):
         assert token in lua_src, f"missing {token!r} in main.lua"
 
-    # Settings menu AX guards: DefaultButton is destructive, ControllerConfigButton is external_link.
+    # Legacy settings_menu fallback (no structured state.settings): guards still apply.
     settings_raw = {
         "mode": "settings_menu",
         "active_seat": SEAT_PLAYER,
@@ -238,6 +243,45 @@ def check_widgets() -> dict:
     assert s_btns[4].get("destructive") is True
     assert s_btns[5].get("external_link") is True
     assert s_btns[6].get("enabled") is False
+
+    # Semantic settings_menu (Option B): no click_nav/ui redundancy, dynamic item/index bounds, pending save, destructive reset guard.
+    semantic_settings_raw = {
+        "mode": "settings_menu",
+        "active_seat": SEAT_PLAYER,
+        "ui": {"kind": "settings_menu", "text": "redundant", "buttons": [{"index": 0, "label": "返回"}]},
+        "settings": {
+            "active_tab": "basic",
+            "has_pending_changes": False,
+            "items": [
+                {"item": "quality", "tab": "basic", "label": "画质", "selected_index": 1, "value": "中", "options": ["低", "中", "高"]},
+                {"item": "resolution", "tab": "basic", "label": "分辨率", "selected_index": 0, "value": "1920x1080", "options": ["1920x1080"], "enabled": False},
+                {"item": "language", "tab": "language", "label": "语言", "selected_index": 2, "value": "简体中文", "options": ["English", "日本語", "简体中文"]},
+            ],
+        },
+    }
+    sem_game = PukeyGame(MockStateBackend(), 1, destructive_guard=True)
+    sem_game._adopt(semantic_settings_raw)
+    sem_acts = [a["name"] for a in sem_game._get_guarded_actions(SEAT_PLAYER)]
+    assert sem_acts == ["set_setting", "ui_back"], f"unexpected semantic actions: {sem_acts}"
+    sem_state = sem_game.build_actor_state(SEAT_PLAYER)
+    assert "settings" in sem_state and "ui" not in sem_state
+    assert sem_state["action_options"]["set_setting"]["item"] == ["quality", "language"]
+    assert "页签:basic" in sem_state["summary"] and "未保存:否" in sem_state["summary"]
+    assert sem_game._validate_dynamic_params(SEAT_PLAYER, "set_setting", {"item": "quality", "index": 2})[0] is True
+    assert sem_game._validate_dynamic_params(SEAT_PLAYER, "set_setting", {"item": "quality", "index": 3})[:2] == (False, "invalid_params")
+    assert sem_game._validate_dynamic_params(SEAT_PLAYER, "set_setting", {"item": "quality", "index": -1})[:2] == (False, "invalid_params")
+    assert sem_game._validate_dynamic_params(SEAT_PLAYER, "set_setting", {"item": "quality", "index": True})[:2] == (False, "invalid_params")
+    assert sem_game._validate_dynamic_params(SEAT_PLAYER, "set_setting", {"item": "resolution", "index": 0})[:2] == (False, "invalid_params")
+    assert sem_game._validate_dynamic_params(SEAT_PLAYER, "settings_reset", {"tab": "basic"})[:2] == (False, "not_controllable")
+
+    # With pending changes and destructive_guard=False, both settings_save and settings_reset appear.
+    semantic_pending = json.loads(json.dumps(semantic_settings_raw))
+    semantic_pending["settings"]["has_pending_changes"] = True
+    sem_game_open = PukeyGame(MockStateBackend(), 1, destructive_guard=False)
+    sem_game_open._adopt(semantic_pending)
+    open_acts = [a["name"] for a in sem_game_open._get_guarded_actions(SEAT_PLAYER)]
+    assert open_acts == ["set_setting", "settings_save", "settings_reset", "ui_back"], open_acts
+    assert sem_game_open._validate_dynamic_params(SEAT_PLAYER, "settings_reset", {"tab": "sound"})[0] is True
     return locked_raw
 
 

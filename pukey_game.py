@@ -24,6 +24,25 @@ _HELP_TOPICS: list[str] = [
     "level",
     "soul_trick",
 ]
+_SETTING_ITEMS: list[str] = [
+    "quality",
+    "window_mode",
+    "resolution",
+    "frame_rate",
+    "text_speed",
+    "volume_master",
+    "volume_bgm",
+    "volume_se",
+    "volume_voice",
+    "language",
+    "look_sensitivity",
+    "look_invert",
+    "keyboard_layout",
+    "special_screen_effect",
+    "search_fov",
+    "search_move_speed",
+]
+_SETTING_TABS: list[str] = ["basic", "sound", "language"]
 
 ACTION_DEFS_PUKEY: dict[str, dict[str, Any]] = {
     "pick_cup": {
@@ -120,6 +139,37 @@ ACTION_DEFS_PUKEY: dict[str, dict[str, Any]] = {
         "kind": "act",
         "description": "关闭或返回当前弹窗/子菜单。",
         "params": {"type": "object", "properties": {}},
+        "strict_seq": True,
+    },
+    "set_setting": {
+        "kind": "act",
+        "description": "直接设置指定设置项的选项下标（合法项与候选值见 state.settings.items）。改动先暂存，需调用 settings_save 保存。",
+        "params": {
+            "type": "object",
+            "properties": {
+                "item": {"type": "string", "enum": _SETTING_ITEMS},
+                "index": {"type": "integer", "minimum": 0},
+            },
+            "required": ["item", "index"],
+        },
+        "strict_seq": True,
+    },
+    "settings_save": {
+        "kind": "act",
+        "description": "提交并保存当前未保存的设置修改。",
+        "params": {"type": "object", "properties": {}},
+        "strict_seq": True,
+    },
+    "settings_reset": {
+        "kind": "act",
+        "description": "将指定设置页签恢复为默认值（危险操作）。",
+        "params": {
+            "type": "object",
+            "properties": {
+                "tab": {"type": "string", "enum": _SETTING_TABS},
+            },
+            "required": ["tab"],
+        },
         "strict_seq": True,
     },
     "open_game_menu": {
@@ -320,6 +370,32 @@ def _sanitize_drink_for_view(drink_raw: Any) -> dict[str, Any] | None:
     if not out.get("final_alcohol"):
         out.pop("final_alcohol", None)
     return out
+
+
+def _sanitize_settings_for_view(settings_raw: Any) -> dict[str, Any] | None:
+    """Normalize structured settings payload for player/public views."""
+    if not isinstance(settings_raw, dict) or not isinstance(settings_raw.get("items"), list):
+        return None
+    items_out: list[dict[str, Any]] = []
+    for entry in settings_raw.get("items") or []:
+        if not isinstance(entry, dict) or not entry.get("item"):
+            continue
+        item: dict[str, Any] = {
+            "item": str(entry["item"]),
+            "tab": str(entry.get("tab") or "basic"),
+            "label": str(entry.get("label") or entry["item"]),
+            "selected_index": int(entry.get("selected_index") if isinstance(entry.get("selected_index"), int) else -1),
+            "value": str(entry.get("value") or ""),
+            "options": [str(o) for o in (entry.get("options") or [])],
+        }
+        if entry.get("enabled") is False:
+            item["enabled"] = False
+        items_out.append(item)
+    return {
+        "active_tab": str(settings_raw.get("active_tab") or "basic"),
+        "has_pending_changes": bool(settings_raw.get("has_pending_changes")),
+        "items": items_out,
+    }
 
 
 def _sanitize_ui_for_view(
@@ -720,6 +796,54 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
         return acts
 
     if mode in UI_MODES:
+        settings_raw = raw.get("settings") if isinstance(raw.get("settings"), dict) else None
+        if mode == "settings_menu" and settings_raw is not None and isinstance(settings_raw.get("items"), list):
+            enabled_keys = [
+                str(it["item"])
+                for it in settings_raw["items"]
+                if isinstance(it, dict)
+                and isinstance(it.get("item"), str)
+                and it["item"] in _SETTING_ITEMS
+                and it.get("enabled", True) is not False
+            ]
+            if enabled_keys:
+                actions.append(
+                    {
+                        "name": "set_setting",
+                        "label": "修改设置项",
+                        "description": "直接设置指定设置项的选项下标（可选 item 与候选值见 state.settings.items）",
+                        "params": {
+                            "item": {"type": "enum", "values": enabled_keys},
+                            "index": {"type": "integer", "minimum": 0},
+                        },
+                    }
+                )
+            if settings_raw.get("has_pending_changes") is True:
+                actions.append(
+                    {
+                        "name": "settings_save",
+                        "label": "保存设置",
+                        "description": "提交并保存当前未保存的设置修改",
+                        "params": {},
+                    }
+                )
+            actions.append(
+                {
+                    "name": "settings_reset",
+                    "label": "恢复默认设置 [危险]",
+                    "description": "将指定设置页签恢复为默认值（需允许危险操作）",
+                    "params": {"tab": {"type": "enum", "values": list(_SETTING_TABS)}},
+                }
+            )
+            actions.append(
+                {
+                    "name": "ui_back",
+                    "label": "返回/取消",
+                    "description": "关闭或返回当前弹窗/子菜单",
+                    "params": {},
+                }
+            )
+            return _with_help(actions)
         if mode == "comic_event":
             dlg = raw.get("dialogue") if isinstance(raw.get("dialogue"), dict) else {}
             if dlg.get("visible") and str(dlg.get("text") or "").strip():
@@ -1007,16 +1131,24 @@ def project(raw: dict[str, Any], seat_id: str | None) -> tuple[dict, dict, dict]
         else None
     )
     ui_view = _sanitize_ui_for_view(raw.get("ui"), mode=mode) if not is_bartender else None
+    settings_view = _sanitize_settings_for_view(raw.get("settings")) if (mode == "settings_menu" and not is_bartender) else None
 
     # Scope A: Out-of-game menus, notices, settings, and dialogue.
     if not in_main and mode != "search_mode":
         world: dict[str, Any] = {"mode": mode}
-        if ui_view is not None:
+        if settings_view is not None:
+            world["settings"] = settings_view
+        elif ui_view is not None:
             world["ui"] = ui_view
         if active_dialogue is not None:
             world["dialogue"] = active_dialogue
 
-        if raw.get("ui") and not is_bartender:
+        if settings_view is not None:
+            total_items = len(settings_view["items"])
+            enabled_items = sum(1 for it in settings_view["items"] if it.get("enabled", True) is not False)
+            pending_txt = "是" if settings_view["has_pending_changes"] else "否"
+            summary = f"[settings_menu] 页签:{settings_view['active_tab']} | 未保存:{pending_txt} | 可调项:{enabled_items}/{total_items}"
+        elif raw.get("ui") and not is_bartender:
             ui_info = raw["ui"]
             btn_cnt = len(ui_info.get("buttons") or [])
             dlg_text = str((dlg_raw or {}).get("text") or "").strip()
@@ -1436,6 +1568,8 @@ class PukeyGame:
             ]
             raw = {**raw, "ui": {**ui, "buttons": safe}}
         actions = _build_available_actions(raw, actor)
+        if self.destructive_guard:
+            actions = [a for a in actions if a.get("name") != "settings_reset"]
         for spec in actions:
             for param in (spec.get("params") or {}).values():
                 if param.get("type") == "enum":
@@ -1575,6 +1709,30 @@ class PukeyGame:
                     f"params.{pkey}",
                     f"Value {params.get(pkey)!r} is not in current legal options {allowed}.",
                 )
+        if action_name == "set_setting":
+            idx = params.get("index")
+            if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
+                return (
+                    False,
+                    "invalid_params",
+                    "params.index",
+                    "Value for index must be a non-negative integer.",
+                )
+            settings_raw = self.raw.get("settings") if isinstance(self.raw.get("settings"), dict) else {}
+            items = settings_raw.get("items") if isinstance(settings_raw.get("items"), list) else []
+            item_entry = next(
+                (it for it in items if isinstance(it, dict) and it.get("item") == params.get("item")),
+                None,
+            )
+            if isinstance(item_entry, dict):
+                opts = item_entry.get("options")
+                if isinstance(opts, list) and opts and idx >= len(opts):
+                    return (
+                        False,
+                        "invalid_params",
+                        "params.index",
+                        f"index {idx} out of range 0..{len(opts) - 1} for {params.get('item')}.",
+                    )
         return True, None, None, ""
 
     def step_gj(self, host: GJHostProtocol, dt_ms: int = 20) -> bool:

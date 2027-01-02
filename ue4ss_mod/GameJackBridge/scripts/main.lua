@@ -998,6 +998,127 @@ local function read_interacting_point_data(search_sub)
     return safe_get(cur, "InteractPointData")
 end
 
+local SETTING_ITEM_DEFS = {
+    { id = 0,  key = "quality",               tab = "basic",    label = "画质" },
+    { id = 1,  key = "window_mode",           tab = "basic",    label = "窗口模式" },
+    { id = 2,  key = "resolution",            tab = "basic",    label = "分辨率" },
+    { id = 3,  key = "frame_rate",            tab = "basic",    label = "帧率" },
+    { id = 4,  key = "text_speed",            tab = "basic",    label = "文字速度" },
+    { id = 5,  key = "volume_master",         tab = "sound",    label = "主音量" },
+    { id = 6,  key = "volume_bgm",            tab = "sound",    label = "背景音乐音量" },
+    { id = 7,  key = "volume_se",             tab = "sound",    label = "音效音量" },
+    { id = 8,  key = "volume_voice",          tab = "sound",    label = "语音音量" },
+    { id = 9,  key = "language",              tab = "language", label = "语言" },
+    { id = 10, key = "look_sensitivity",      tab = "basic",    label = "视角灵敏度" },
+    { id = 11, key = "look_invert",           tab = "basic",    label = "视角反转" },
+    { id = 12, key = "keyboard_layout",       tab = "basic",    label = "键盘布局" },
+    { id = 13, key = "special_screen_effect", tab = "basic",    label = "特殊屏幕效果" },
+    { id = 14, key = "search_fov",            tab = "basic",    label = "探索视野" },
+    { id = 15, key = "search_move_speed",     tab = "basic",    label = "探索移动速度" },
+}
+local SETTING_KEY_TO_ID = {}
+for _, d in ipairs(SETTING_ITEM_DEFS) do
+    SETTING_KEY_TO_ID[d.key] = d.id
+end
+local SETTING_TAB_NAMES = { [0] = "basic", [1] = "sound", [2] = "language" }
+local SETTING_TAB_TO_ID = { basic = 0, sound = 1, language = 2 }
+local SETTING_LANGUAGE_OPTIONS = {
+    "English", "日本語", "简体中文", "繁體中文", "한국어",
+    "Русский", "Français", "Deutsch", "Español (España)", "Español (Latinoamérica)",
+    "Italiano", "Português (Brasil)", "Polski", "Türkçe", "ไทย",
+}
+local SETTING_STRING_OPTION_GETTERS = {
+    [1] = "GetWindowModeOptions",
+    [2] = "GetScreenResolutionOptions",
+    [3] = "GetFramerateOptions",
+    [4] = "GetTextSpeedOptions",
+}
+
+local function build_settings_snapshot(w)
+    if not is_valid(w) then return json.null end
+    local vm = safe_get(w, "ViewModel")
+    if not is_valid(vm) then return json.null end
+
+    local active_tab = "basic"
+    local cur_tab, ok_ct = safe_call(w, "GetCurrentTab")
+    if ok_ct and type(cur_tab) == "number" and SETTING_TAB_NAMES[math.floor(cur_tab)] then
+        active_tab = SETTING_TAB_NAMES[math.floor(cur_tab)]
+    end
+
+    local has_pending = false
+    local pending_res, ok_pd = safe_call(vm, "HasPendingChanges")
+    if ok_pd and pending_res == true then
+        has_pending = true
+    end
+
+    local items_arr = json.array()
+    for _, def in ipairs(SETTING_ITEM_DEFS) do
+        local item_id = def.id
+        local sel_idx = -1
+        local idx_res, ok_idx = safe_call(vm, "GetSelectedIndex", item_id)
+        if ok_idx and type(idx_res) == "number" then
+            sel_idx = math.floor(idx_res)
+        end
+
+        local val_txt = ""
+        local vt, ok_vt = safe_call(vm, "GetValueText", item_id)
+        if ok_vt then val_txt = safe_text(vt) end
+
+        local opts_arr = json.array()
+        local opt_res, ok_opts = safe_call(vm, "GetOptionTexts", item_id)
+        if ok_opts and opt_res ~= nil then
+            pcall(function()
+                foreach_tarray(opt_res, function(_, elem)
+                    local s = safe_text(elem)
+                    if s ~= "" then opts_arr[#opts_arr + 1] = s end
+                end)
+            end)
+        end
+        if #opts_arr == 0 and SETTING_STRING_OPTION_GETTERS[item_id] then
+            local s_res, ok_s = safe_call(vm, SETTING_STRING_OPTION_GETTERS[item_id])
+            if ok_s and s_res ~= nil then
+                pcall(function()
+                    foreach_tarray(s_res, function(_, elem)
+                        local s = safe_text(elem)
+                        if s ~= "" then opts_arr[#opts_arr + 1] = s end
+                    end)
+                end)
+            end
+        elseif #opts_arr == 0 and item_id == 9 then
+            for i, lang in ipairs(SETTING_LANGUAGE_OPTIONS) do
+                opts_arr[i] = lang
+            end
+        end
+
+        local enabled = true
+        local en_res, ok_en = safe_call(vm, "IsItemEnabled", item_id)
+        if ok_en and en_res == false then
+            enabled = false
+        end
+
+        if not (sel_idx < 0 and #opts_arr == 0 and val_txt == "") then
+            local obj = {
+                item = def.key,
+                tab = def.tab,
+                label = def.label,
+                selected_index = sel_idx,
+                value = val_txt,
+                options = opts_arr,
+            }
+            if enabled == false then
+                obj.enabled = false
+            end
+            items_arr[#items_arr + 1] = json.object(obj)
+        end
+    end
+
+    return json.object({
+        active_tab = active_tab,
+        has_pending_changes = has_pending,
+        items = items_arr,
+    })
+end
+
 local function is_one_time_reward_spot(obj)
     local pdata = safe_get(obj, "InteractPointData")
     local spends_cost = nil
@@ -1331,6 +1452,7 @@ local function build_snapshot()
             bridge.active_ui_kind = nil
             bridge.active_nav_buttons = {}
         end
+        local settings_m = (top_kind_m == "settings_menu" and is_valid(top_w_m)) and build_settings_snapshot(top_w_m) or json.null
         local wins_m = is_valid(prog_sub) and math.floor(safe_get(prog_sub, "CurrentLevelWinCount") or 0) or 0
         local coins_m = 0
         if is_valid(prog_sub) then
@@ -1398,6 +1520,7 @@ local function build_snapshot()
             }),
             glasses = glasses_m,
             ui = ui_m,
+            settings = settings_m,
             help_topics = help_topics_m_out,
             can_open_game_menu = false,
         })
@@ -2082,6 +2205,8 @@ local function build_snapshot()
         dialogue_text = active_dialogue_cmd_text
     end
 
+    local settings_info = (top_kind == "settings_menu" and is_valid(top_w)) and build_settings_snapshot(top_w) or json.null
+
     return json.object({
         state_seq = bridge.state_seq + 1,
         mode = mode,
@@ -2127,6 +2252,7 @@ local function build_snapshot()
             text = (dialogue_visible or mode == "dialogue") and dialogue_text or "",
         }),
         ui = ui_info,
+        settings = settings_info,
         help_topics = help_topics_out,
         can_open_game_menu = (function()
             if top_kind and ui_modes[top_kind] then return false end
@@ -2475,6 +2601,86 @@ local function execute_command(cmd)
             ok = true
         elseif err_msg == "" then
             err_msg = tostring(entry.click_method or "OnButtonClicked") .. " failed on " .. tostring(entry.class_name)
+        end
+
+    elseif action == "set_setting" then
+        if bridge.active_ui_kind ~= "settings_menu" or not is_valid(bridge.active_ui_widget) then
+            write_ack(cmd_id, false, "illegal_action", "settings_menu not active")
+            return
+        end
+        local w = bridge.active_ui_widget
+        local vm = safe_get(w, "ViewModel")
+        if not is_valid(vm) then
+            write_ack(cmd_id, false, "illegal_action", "settings ViewModel unavailable")
+            return
+        end
+        local item_key = tostring(params.item or "")
+        local item_id = SETTING_KEY_TO_ID[item_key]
+        if item_id == nil then
+            write_ack(cmd_id, false, "invalid_params", "unknown setting item=" .. item_key)
+            return
+        end
+        local idx_num = tonumber(params.index)
+        if idx_num == nil or idx_num < 0 or math.floor(idx_num) ~= idx_num then
+            write_ack(cmd_id, false, "invalid_params", "index must be a non-negative integer")
+            return
+        end
+        idx_num = math.floor(idx_num)
+        local en_res, ok_en = safe_call(vm, "IsItemEnabled", item_id)
+        if ok_en and en_res == false then
+            write_ack(cmd_id, false, "illegal_action", "setting item is disabled: " .. item_key)
+            return
+        end
+        local _, ok_set = safe_call(vm, "SetSelectedIndex", item_id, idx_num)
+        if ok_set then
+            safe_call(w, "OnSettingValuesChanged")
+            ok = true
+            log("set_setting " .. item_key .. "(" .. tostring(item_id) .. ") -> " .. tostring(idx_num))
+        else
+            err_msg = "ViewModel:SetSelectedIndex failed for " .. item_key
+        end
+
+    elseif action == "settings_save" then
+        if bridge.active_ui_kind ~= "settings_menu" or not is_valid(bridge.active_ui_widget) then
+            write_ack(cmd_id, false, "illegal_action", "settings_menu not active")
+            return
+        end
+        local w = bridge.active_ui_widget
+        local vm = safe_get(w, "ViewModel")
+        if not is_valid(vm) then
+            write_ack(cmd_id, false, "illegal_action", "settings ViewModel unavailable")
+            return
+        end
+        local _, ok_commit = safe_call(vm, "Commit")
+        local _, ok_decide = safe_call(w, "Decide")
+        ok = ok_commit or ok_decide
+        log("settings_save commit=" .. tostring(ok_commit) .. " decide=" .. tostring(ok_decide))
+        if not ok then err_msg = "settings_save failed" end
+
+    elseif action == "settings_reset" then
+        if bridge.active_ui_kind ~= "settings_menu" or not is_valid(bridge.active_ui_widget) then
+            write_ack(cmd_id, false, "illegal_action", "settings_menu not active")
+            return
+        end
+        local w = bridge.active_ui_widget
+        local vm = safe_get(w, "ViewModel")
+        if not is_valid(vm) then
+            write_ack(cmd_id, false, "illegal_action", "settings ViewModel unavailable")
+            return
+        end
+        local tab_key = tostring(params.tab or "")
+        local tab_idx = SETTING_TAB_TO_ID[tab_key]
+        if tab_idx == nil then
+            write_ack(cmd_id, false, "invalid_params", "tab must be basic, sound, or language")
+            return
+        end
+        local _, ok_rst = safe_call(vm, "ResetTabToDefaults", tab_idx)
+        if ok_rst then
+            safe_call(w, "OnSettingValuesChanged")
+            ok = true
+            log("settings_reset tab=" .. tab_key .. "(" .. tostring(tab_idx) .. ")")
+        else
+            err_msg = "ViewModel:ResetTabToDefaults failed for tab=" .. tab_key
         end
 
     elseif action == "ui_back" then

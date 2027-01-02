@@ -15,6 +15,7 @@ _PICKS = {"pick_cup": "select_glass", "bartender_pick_cup": "bartender_select_gl
 _WAIT_FOR_UPDATE = {
     *_PICKS, "click_nav", "ui_back", "board_accept", "board_reroll", "dialogue_next",
     "open_game_menu", "open_help", "use_trick", "skip_trick", "cancel_trick", "search_interact",
+    "set_setting", "settings_save", "settings_reset",
 }
 _CODES = {"illegal_action", "invalid_params", "stale_frame", "not_your_turn", "seat_invalid"}
 _POLL_SECONDS = 0.02

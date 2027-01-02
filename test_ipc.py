@@ -474,6 +474,30 @@ class LuaContractTests(unittest.TestCase):
         self.assertIn('{ external_link = true }', settings)
         self.assertNotIn("lbl = row_name", settings)
 
+    def test_semantic_settings_lua_contract(self):
+        source = self.source
+        snap_fn = source[
+            source.index("local function build_settings_snapshot"):source.index("local function is_one_time_reward_spot")
+        ]
+        for tok in ("GetOptionTexts", "GetSelectedIndex", "GetValueText", "IsItemEnabled", "HasPendingChanges", "GetCurrentTab"):
+            self.assertIn(tok, snap_fn)
+        exec_set = source[
+            source.index('elseif action == "set_setting" then'):source.index('elseif action == "settings_save" then')
+        ]
+        self.assertIn("SetSelectedIndex", exec_set)
+        self.assertIn("IsItemEnabled", exec_set)
+        self.assertNotIn('"Commit"', exec_set)
+        self.assertNotIn('"Decide"', exec_set)
+        exec_save = source[
+            source.index('elseif action == "settings_save" then'):source.index('elseif action == "settings_reset" then')
+        ]
+        self.assertIn('"Commit"', exec_save)
+        self.assertIn('"Decide"', exec_save)
+        exec_reset = source[
+            source.index('elseif action == "settings_reset" then'):source.index('elseif action == "ui_back" then')
+        ]
+        self.assertIn("ResetTabToDefaults", exec_reset)
+
 
 if __name__ == "__main__":
     unittest.main()
