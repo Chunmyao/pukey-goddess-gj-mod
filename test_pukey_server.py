@@ -202,6 +202,8 @@ def check_widgets() -> dict:
         "Button_Issue",
         "widget_chain_visible",
         "external_link",
+        "IA_Interact",
+        "has_any_dialogue_cmd",
     ):
         assert token in lua_src, f"missing {token!r} in main.lua"
     return locked_raw

@@ -957,6 +957,7 @@ local function extract_hand_choice_prompt(dlg_sub, search_sub, dialogue_text, di
     if #parts == 0 then
         local widget_specs = {
             { "BCS_DialogueTextWidget", { "TextBlock_1Line", "TextBlock_2Line_0", "TextBlock_2Line_1" } },
+            { "WB_CommonDialogue_ForSearch_C", { "Text_Heading", "Text_Sub" } },
             { "BCS_ApproachMessageWidget", { "TextBlock_Message" } },
         }
         for _, spec in ipairs(widget_specs) do
@@ -1178,10 +1179,13 @@ local function build_snapshot()
     local dialogue_waiting = ok_dw and dlg_wait == true
     local dialogue_text = is_valid(dlg_sub) and safe_text(safe_get(dlg_sub, "CurrentDialogueText")) or ""
 
+    local input_lock_sub_m = find_subsystem("BCS_InputLockSubsystem")
+    local input_locked_m = is_valid(input_lock_sub_m) and (select(1, safe_call(input_lock_sub_m, "IsInputLocked")) == true) or false
+
     -- Story dialogue in search mode: publish a minimal snapshot and skip
     -- every heavy scan (top UI, widgets, spots, hand, chobi instances).
     -- Full scans during ChoiceDialogue confirm crash the game.
-    if dialogue_visible and dialogue_text ~= "" and not main_active and (dialogue_waiting or not (search_active and not search_in_event)) then
+    if dialogue_visible and dialogue_text ~= "" and not main_active and (dialogue_waiting or input_locked_m or not (search_active and not search_in_event)) then
         -- Still surface hand_choice (不喝/喝下) so agents can pick; other
         -- top-UI kinds stay hidden in minimal mode.
         local top_w_m, top_kind_m, nav_btns_m = detect_top_ui()
@@ -1719,6 +1723,7 @@ local function build_snapshot()
     -- Scan active ChobiScript instances BEFORE mode selection so stale dialogue flags cannot mask search_mode/main_game.
     local debug_chobi_cmds = json.array()
     local has_active_dialogue_cmd = false
+    local has_any_dialogue_cmd = false
     local has_wait_select_glass = false
     local has_wait_choice = false
     pcall(function()
@@ -1742,13 +1747,16 @@ local function build_snapshot()
                     has_wait_choice = true
                 elseif ccls == "BCS_ChobiCommand_WaitNext" then
                     has_active_dialogue_cmd = true
-                elseif ccls:find("Dialogue", 1, true)
-                    and ccls ~= "BCS_ChobiCommand_VoiceSyncDialogue"
-                    and not ccls:find("Choice", 1, true)
-                    and not ccls:find("Accept", 1, true)
-                    and safe_get(cur_cmd, "Auto") ~= true
-                then
-                    has_active_dialogue_cmd = true
+                    has_any_dialogue_cmd = true
+                elseif ccls:find("Dialogue", 1, true) then
+                    has_any_dialogue_cmd = true
+                    if ccls ~= "BCS_ChobiCommand_VoiceSyncDialogue"
+                        and not ccls:find("Choice", 1, true)
+                        and not ccls:find("Accept", 1, true)
+                        and safe_get(cur_cmd, "Auto") ~= true
+                    then
+                        has_active_dialogue_cmd = true
+                    end
                 end
                 local tag_struct = safe_get(cur_cmd, "Tag")
                 if tag_struct ~= nil then
@@ -1861,7 +1869,7 @@ local function build_snapshot()
         mode = "dialogue"
     elseif has_wait_select_glass and main_active then
         mode = "select_glass"
-    elseif dialogue_visible and dialogue_text ~= "" and not main_active and (dialogue_waiting or not (search_active and not search_in_event)) then
+    elseif dialogue_visible and dialogue_text ~= "" and not main_active and (dialogue_waiting or has_any_dialogue_cmd or input_locked or not (search_active and not search_in_event)) then
         mode = "dialogue"
     elseif search_active and (not search_in_event or not input_locked) and not main_active then
         mode = "search_mode"
@@ -3017,6 +3025,7 @@ local function execute_command(cmd)
                 end
             end
         end
+        local target_yaw = nil
         if is_valid(player_pawn) then
             local ploc, ok_pl = safe_call(player_pawn, "K2_GetActorLocation")
             local prot, ok_pr = safe_call(player_pawn, "K2_GetActorRotation")
@@ -3031,6 +3040,7 @@ local function execute_command(cmd)
                 if not ok_yaw or type(yaw) ~= "number" then
                     yaw = (ok_pr and prot ~= nil and type(prot.Yaw) == "number") and prot.Yaw or 0.0
                 end
+                target_yaw = yaw
                 local _, ok_tp = safe_call(
                     player_pawn,
                     "K2_TeleportTo",
@@ -3047,14 +3057,56 @@ local function execute_command(cmd)
                 ))
             end
         end
+        local pc = find_player_controller()
+        if is_valid(pc) and type(target_yaw) == "number" then
+            safe_call(pc, "SetControlRotation", { Pitch = 0.0, Yaw = target_yaw, Roll = 0.0 })
+        end
         if safe_get(target, "bIsFocused") ~= true then
             safe_call(target, "StartFocus")
         end
-        -- Do NOT call EndFocus() immediately after Interacted(): reward/choice blueprints
-        -- rely on active focus and clear focus themselves when the interaction closes.
-        local _, ok_i = safe_call(target, "Interacted")
-        ok = ok_i
-        if not ok then err_msg = "ABCS_InteractObject:Interacted failed for point_id=" .. tostring(pid) end
+        -- Bind the exact target onto live interact ability instances and trigger the real
+        -- IA_Interact Enhanced Input path (calling ABCS_InteractObject:Interacted directly
+        -- can bypass the ability flow and skip multi-paragraph painting story scripts).
+        local ga_found = false
+        local ok_ga, ga_list = pcall(FindAllOf, "GA_SearchMode_Player_SearchInteractObject_C")
+        if ok_ga and type(ga_list) == "table" then
+            for _, ga in ipairs(ga_list) do
+                if is_valid(ga) and not safe_full_name(ga):find("Default__", 1, true) then
+                    local ok_set = pcall(function()
+                        ga["Current Intractable Object"] = target
+                    end)
+                    if ok_set then ga_found = true end
+                end
+            end
+        end
+        local ia_interact = StaticFindObject("/Game/Bacchus/Gameplay/Input/IA_Interact.IA_Interact")
+        if not is_valid(ia_interact) then
+            local ok_ia, ia_list = pcall(FindAllOf, "InputAction")
+            if ok_ia and type(ia_list) == "table" then
+                for _, ia in ipairs(ia_list) do
+                    if is_valid(ia) and safe_full_name(ia):find("IA_Interact", 1, true) then
+                        ia_interact = ia
+                        break
+                    end
+                end
+            end
+        end
+        if is_valid(ia_interact) then
+            local ei_sub = find_subsystem("EnhancedInputLocalPlayerSubsystem")
+            if is_valid(ei_sub) then
+                local _, ok_inj = safe_call(ei_sub, "InjectInputVectorForAction", ia_interact, { X = 1.0, Y = 0.0, Z = 0.0 }, {}, {})
+                log("search_interact inject IA_Interact pid=" .. tostring(pid) .. " ga_found=" .. tostring(ga_found) .. " ok=" .. tostring(ok_inj))
+                if ok_inj then ok = true end
+            end
+        end
+        if not ok then
+            -- Fallback only if IA_Interact input injection is unavailable.
+            -- Do NOT call EndFocus() immediately after Interacted(): reward/choice blueprints
+            -- rely on active focus and clear focus themselves when the interaction closes.
+            local _, ok_i = safe_call(target, "Interacted")
+            ok = ok_i
+            if not ok then err_msg = "ABCS_InteractObject:Interacted failed for point_id=" .. tostring(pid) end
+        end
 
     elseif action == "start_new_game" then
         local prog_sub = find_subsystem("BCS_PlayerProgressSubsystem")
