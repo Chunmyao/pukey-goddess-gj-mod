@@ -266,10 +266,13 @@ class PukeyServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Voluntary leave", joined_text)
 
         # Fresh room for gameplay & settled seq dedup assertions
+        with self.assertRaises(ValueError):
+            make_server(mock=False, players=2)
         await self.room(players=1)
         async with GameJackClient(self.uri) as client:
             joined = await client.connect()
             self.assertEqual(joined["v"], PROTOCOL_VERSION)
+            self.assertNotIn("bartender_pick_cup", joined["action_defs"])
             first = await _recv_until(client, "frame", actor=SEAT_PLAYER)
             self.assertEqual(first["exposed"], {"name": "select_glass", "actions": ["pick_cup"]})
             self.assertEqual(first["state"]["action_options"]["pick_cup"]["cup"], ["left", "mid", "right"])
@@ -331,6 +334,7 @@ class PukeyServerTests(unittest.IsolatedAsyncioTestCase):
         await self.room(players=2)
         async with GameJackClient(self.uri) as client:
             joined = await client.connect(count=2)
+            self.assertIn("bartender_pick_cup", joined["action_defs"])
             self.assertEqual([a["actor"] for a in joined["actors"]], [SEAT_PLAYER, SEAT_BARTENDER])
             init_frames: dict[str, dict] = {}
             while len(init_frames) < 2:

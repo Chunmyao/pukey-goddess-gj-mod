@@ -160,6 +160,8 @@ def make_server(
         raise ValueError("This plugin only serves loopback addresses.")
     if players not in (1, 2) or scenario not in ("duel", "search"):
         raise ValueError("Expected 1 or 2 seats and a duel or search scenario.")
+    if not mock and players != 1:
+        raise ValueError("Live IPC mode currently supports only 1 player seat (player_1); use --mock for 2 seats.")
     if port is None:
         port = int(os.environ.get("GJ_PORT", "8767"))
     if game_id is None:

@@ -1476,7 +1476,12 @@ class PukeyGame:
     ) -> None:
         """Declare actor slots, register actions, adopt initial state, and set exposed gates."""
         host.declare_actors([ActorSpec(actor=a, allowed_backends=allowed_backends) for a in self.actors])
-        host.register_actions(ACTION_DEFS_PUKEY)
+        action_defs = (
+            ACTION_DEFS_PUKEY
+            if self.max_players >= 2
+            else {k: v for k, v in ACTION_DEFS_PUKEY.items() if k != "bartender_pick_cup"}
+        )
+        host.register_actions(action_defs)
         self._adopt(self.backend.read_state() or {})
         for actor in self.actors:
             name, actions = self.gj_exposed(actor)
