@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -189,6 +191,65 @@ def make_server(
     )
 
 
+def _apply_control_command(srv: PukeyGameJackServer, msg: dict[str, Any]) -> dict[str, Any] | None:
+    """Apply a host-private control message (never exposed as an AI action)."""
+    if not isinstance(msg, dict) or msg.get("cmd") != "configure":
+        return None
+    params = msg.get("params")
+    if not isinstance(params, dict):
+        return None
+    kwargs: dict[str, Any] = {}
+    if isinstance(params.get("allow_destructive"), bool):
+        kwargs["destructive_guard"] = not params["allow_destructive"]
+    elif isinstance(params.get("destructive_guard"), bool):
+        kwargs["destructive_guard"] = params["destructive_guard"]
+    if isinstance(params.get("allow_external_links"), bool):
+        kwargs["allow_external_links"] = params["allow_external_links"]
+    if not kwargs:
+        return None
+    return srv.configure(**kwargs)
+
+
+def _start_stdin_control_thread(
+    srv: PukeyGameJackServer,
+    stop_event: threading.Event,
+) -> threading.Thread | None:
+    """Listen on stdin for Dock hot-swap JSON lines when GJ_DOCK_CONTROL=stdin."""
+    if os.environ.get("GJ_DOCK_CONTROL") != "stdin":
+        return None
+
+    def _reader() -> None:
+        stream = sys.stdin
+        if stream is None:
+            return
+        while not stop_event.is_set():
+            try:
+                line = stream.readline()
+            except Exception:
+                break
+            if not line:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            try:
+                res = _apply_control_command(srv, msg)
+                if res is not None:
+                    print(f"Control updated: {json.dumps(res, ensure_ascii=False)}", flush=True)
+            except Exception as exc:
+                print(f"Control error: {exc}", flush=True)
+
+    t = threading.Thread(target=_reader, name="pukey-gj-control", daemon=True)
+    t.start()
+    return t
+
+
 async def _run(args: argparse.Namespace) -> None:
     if args.launch_game and not args.mock:
         try:
@@ -215,11 +276,14 @@ async def _run(args: argparse.Namespace) -> None:
         register_instance=not args.no_register,
     )
     bound = await srv.start()
+    ctrl_stop = threading.Event()
+    _start_stdin_control_thread(srv, ctrl_stop)
     try:
         mode_label = "MOCK" if srv.game.mock else "IPC"
         print(f"GameJack {mode_label} on ws://{srv.host}:{bound}", flush=True)
         await asyncio.Future()
     finally:
+        ctrl_stop.set()
         await srv.stop()
 
 

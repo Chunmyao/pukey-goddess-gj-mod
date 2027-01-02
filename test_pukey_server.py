@@ -31,7 +31,7 @@ from pukey_game import (
     _diff_state_events,
     project_actor_state,
 )
-from pukey_gj_server import make_server
+from pukey_gj_server import _apply_control_command, make_server
 
 ROOT = Path(__file__).resolve().parent
 
@@ -744,6 +744,17 @@ class PukeyServerTests(unittest.IsolatedAsyncioTestCase):
             a4 = await _recv_until(client, "ack", req_id="req_bad_ext")
             self.assertEqual(a4["code"], "invalid_params")
             self.assertEqual(a4["param_path"], "params.button_index")
+
+            # Host-private control helper maps allow_destructive -> destructive_guard=False.
+            res_on = _apply_control_command(srv, {"cmd": "configure", "params": {"allow_destructive": True, "allow_external_links": True}})
+            self.assertEqual(res_on, {"destructive_guard": False, "allow_external_links": True})
+            ctrl_on = await _recv_until(client, "frame", actor=SEAT_PLAYER)
+            self.assertEqual(ctrl_on["state"]["action_options"]["click_nav"]["button_index"], [0, 1, 2])
+            res_off = _apply_control_command(srv, {"cmd": "configure", "params": {"allow_destructive": False, "allow_external_links": False}})
+            self.assertEqual(res_off, {"destructive_guard": True, "allow_external_links": False})
+            ctrl_off = await _recv_until(client, "frame", actor=SEAT_PLAYER)
+            self.assertEqual(ctrl_off["state"]["action_options"]["click_nav"]["button_index"], [0])
+            self.assertIsNone(_apply_control_command(srv, {"cmd": "other", "params": {}}))
 
     async def test_08_gj_port_env_and_auto_discovery(self):
         with tempfile.TemporaryDirectory() as tmp:
