@@ -62,6 +62,7 @@ class PukeyGameJackServer:
                 game_version=self.game.game_version,
                 bind_host=self.host,
                 port=self.port,
+                allow_spectators=True,
                 on_message_enqueued=self._wake_event.set,
                 register_instance=register_instance,
                 game_id=game_id,
