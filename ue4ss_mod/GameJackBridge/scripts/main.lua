@@ -890,6 +890,37 @@ local function extract_widget_text(w, kind, nav_btns)
         if is_valid(ver_obj) and widget_chain_visible(ver_obj) then
             push_unique_txt(safe_text(safe_get(ver_obj, "Text")))
         end
+    elseif kind == "trick_list" then
+        local rank_open, ok_ro = safe_call(w, "IsRankDialogOpen")
+        if ok_ro and rank_open == true then
+            local popup_defs = {
+                { "RankPopupOnRight", "RightRankPanels" },
+                { "RankPopupOnLeft",  "LeftRankPanels" },
+            }
+            for _, pd in ipairs(popup_defs) do
+                local popup = safe_get(w, pd[1])
+                if is_valid(popup) and widget_chain_visible(popup) then
+                    foreach_tarray(safe_get(w, pd[2]), function(_, panel)
+                        if not is_valid(panel) or not widget_chain_visible(panel) then return end
+                        local segs = {}
+                        for _, tf in ipairs({ "NameText", "RequiredAlcoholText", "DescriptionText" }) do
+                            local tb = safe_get(panel, tf)
+                            if is_valid(tb) then
+                                local s = safe_text(safe_get(tb, "Text")):gsub("^%s+", ""):gsub("%s+$", "")
+                                if s ~= "" then segs[#segs + 1] = s end
+                            end
+                        end
+                        if #segs > 0 then
+                            push_unique_txt(table.concat(segs, " | "))
+                        end
+                    end)
+                end
+            end
+        end
+        if #parts > 0 then
+            return table.concat(parts, " | ")
+        end
+        return "酒诡图鉴（选择已解锁酒诡查看各等级详情）"
     elseif kind == "settings_menu" then
         local tab_names = { [0] = "常规设置", [1] = "声音设置", [2] = "语言设置" }
         local cur_tab, ok_ct = safe_call(w, "GetCurrentTab")

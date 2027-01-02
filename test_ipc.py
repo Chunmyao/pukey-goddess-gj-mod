@@ -522,6 +522,16 @@ class LuaContractTests(unittest.TestCase):
         self.assertNotIn('safe_call(cur_cmd, "FinishExecute")', dn)
         self.assertLess(dn.index("inject_action_tap(ia_next)"), dn.index("FinishExecute"))
 
+    def test_trick_list_guards_hidden_rank_popup_text(self):
+        source = self.source
+        ext_fn = source[
+            source.index("local function extract_widget_text"):source.index("local function serialize_ui_buttons")
+        ]
+        tl = ext_fn[ext_fn.index('elseif kind == "trick_list" then'):ext_fn.index('elseif kind == "settings_menu" then')]
+        for tok in ("IsRankDialogOpen", "RankPopupOnRight", "RightRankPanels", "RankPopupOnLeft", "LeftRankPanels", "widget_chain_visible"):
+            self.assertIn(tok, tl)
+        self.assertIn('return "酒诡图鉴（选择已解锁酒诡查看各等级详情）"', tl)
+
 
 if __name__ == "__main__":
     unittest.main()
