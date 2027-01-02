@@ -237,6 +237,23 @@ FORBIDDEN_KEYS = {
     "bartender_drink",
 }
 FORBIDDEN_KEY_PREFIXES = ("omniscient_", "debug_", "_internal_")
+_DESTRUCTIVE_LABELS = {
+    "退出游戏",
+    "删除存档",
+    "quit",
+    "quit game",
+    "exit",
+    "exit game",
+    "delete save",
+    "delete data",
+}
+
+
+def _is_destructive_button(btn: dict[str, Any]) -> bool:
+    """Treat explicit destructive flag and quit/delete menu labels as destructive."""
+    if btn.get("destructive") is True:
+        return True
+    return str(btn.get("label") or "").strip().lower() in _DESTRUCTIVE_LABELS
 
 RULES_SUMMARY_PLAYER = (
     "《酒鬼女神的酒诡》(GameJack v1.0) 简明规则（人类玩家位）：\n"
@@ -303,7 +320,7 @@ def _sanitize_ui_for_view(
             item["selected"] = True
         if b.get("checked") is True:
             item["checked"] = True
-        if b.get("destructive") is True:
+        if _is_destructive_button(b):
             item["destructive"] = True
         if b.get("ready") is False:
             item["ready"] = False
@@ -703,7 +720,7 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
             indices = [int(b["index"]) for b in enabled_buttons]
             if indices:
                 labels = ", ".join(
-                    f"{b.get('index')}={b.get('label', '')}{' [危险]' if b.get('destructive') is True else ''}"
+                    f"{b.get('index')}={b.get('label', '')}{' [危险]' if _is_destructive_button(b) else ''}"
                     for b in enabled_buttons[:12]
                 )
                 actions.append(
@@ -932,7 +949,7 @@ def _build_available_actions(raw: dict[str, Any], seat_id: str) -> list[dict[str
 
 
 def project(raw: dict[str, Any], seat_id: str | None) -> tuple[dict, dict, dict]:
-    """Project only fields visible to this seat. Public observers have no hand."""
+    """Project only fields visible to this seat and relevant to the current game phase."""
     if not raw:
         return {}, {}, {"mode": "disconnected", "summary": "等待游戏桥接数据"}
     spectator = seat_id is None
@@ -946,8 +963,102 @@ def project(raw: dict[str, Any], seat_id: str | None) -> tuple[dict, dict, dict]
     hand_raw = raw.get("hand") if isinstance(raw.get("hand"), list) else []
     search_raw = raw.get("search") if isinstance(raw.get("search"), dict) else {}
     spots_raw = search_raw.get("spots") if isinstance(search_raw.get("spots"), list) else []
+    dlg_raw = raw.get("dialogue") if isinstance(raw.get("dialogue"), dict) else None
+    active_dialogue = (
+        dlg_raw
+        if (
+            mode in ("dialogue", "comic_event")
+            and dlg_raw is not None
+            and (bool(dlg_raw.get("visible")) or bool(str(dlg_raw.get("text") or "").strip()))
+        )
+        else None
+    )
+    ui_view = _sanitize_ui_for_view(raw.get("ui"), mode=mode) if not is_bartender else None
 
-    # Strict seat-isolated glass visibility.
+    # Scope A: Out-of-game menus, notices, settings, and dialogue.
+    if not in_main and mode != "search_mode":
+        world: dict[str, Any] = {"mode": mode}
+        if ui_view is not None:
+            world["ui"] = ui_view
+        if active_dialogue is not None:
+            world["dialogue"] = active_dialogue
+
+        if raw.get("ui") and not is_bartender:
+            ui_info = raw["ui"]
+            btn_cnt = len(ui_info.get("buttons") or [])
+            dlg_text = str((dlg_raw or {}).get("text") or "").strip()
+            if mode == "comic_event" and dlg_text:
+                summary = f"[comic_event] {dlg_text[:60]} | 按钮数: {btn_cnt}"
+            elif mode == "hand_choice" and not str(ui_info.get("text") or "").strip():
+                btn_labels = " / ".join(
+                    str(b.get("label") or "") for b in (ui_info.get("buttons") or []) if isinstance(b, dict)
+                )
+                summary = f"[hand_choice] 选择: {btn_labels}"
+            else:
+                summary = f"[{mode}] {ui_info.get('kind', 'ui')} | 文本: {ui_info.get('text', '')[:60]} | 按钮数: {btn_cnt}"
+        elif active_dialogue is not None and active_dialogue.get("visible"):
+            summary = f"[dialogue] {str(active_dialogue.get('text') or '')[:80]}"
+        else:
+            summary = f"[{mode}] 等待可交互画面..."
+
+        world["summary"] = summary
+        return {}, {}, _strip_forbidden_keys(world)
+
+    # Scope B: 3D exploration (search_mode).
+    if mode == "search_mode":
+        search_spots_pub: list[dict[str, Any]] = []
+        for sp in spots_raw:
+            if not isinstance(sp, dict) or not isinstance(sp.get("point_id"), int):
+                continue
+            pid = int(sp["point_id"])
+            sname = _spot_name(pid)
+            inside_fam = bool(sp.get("inside_fam_room"))
+            if not sp.get("can_interact"):
+                continue
+            search_spots_pub.append(
+                {
+                    "spot": sname,
+                    "area": _spot_area(pid, inside_fam),
+                    "point_id": pid,
+                    "label": sp.get("label") or sname,
+                    "description": SEARCH_POINT_DESCRIPTIONS.get(pid, sname),
+                    "interacted": bool(sp.get("interacted")),
+                    "can_interact": True,
+                    "inside_fam_room": inside_fam,
+                    "focused": bool(sp.get("focused")),
+                }
+            )
+        search_obj = {
+            "active": bool(search_raw.get("active")),
+            "is_lose_search": bool(search_raw.get("is_lose_search")),
+            "remaining_searches": int(search_raw.get("remaining_searches") or 0),
+            "max_searches": int(search_raw.get("max_searches") or 0),
+            "spots": search_spots_pub,
+        }
+        open_spots = [s["spot"] for s in search_spots_pub]
+        summary = (
+            f"[search_mode] 剩余调查 {search_obj['remaining_searches']}/{search_obj['max_searches']} | "
+            f"可去地点({len(open_spots)}): {', '.join(open_spots[:8]) or '无'}"
+            + (f" 等{len(open_spots)}处" if len(open_spots) > 8 else "")
+        )
+        player_search_view: dict[str, Any] = {
+            "alcohol": player_raw.get("alcohol", 0),
+            "alcohol_max": player_raw.get("alcohol_max", 0),
+            "level": player_raw.get("level", 1),
+            "hand_count": len(hand_raw),
+        }
+        world = {
+            "mode": mode,
+            "summary": summary,
+            "coins": raw.get("coins", 0),
+            "search": search_obj,
+            "player": player_search_view,
+        }
+        if ui_view is not None:
+            world["ui"] = ui_view
+        return {}, _strip_forbidden_keys(player_search_view), _strip_forbidden_keys(world)
+
+    # Scope C: In-match duel (`in_main_game` and not `search_mode`).
     glasses_view: list[dict[str, Any]] = []
     for g in glasses_raw:
         if not isinstance(g, dict):
@@ -973,28 +1084,6 @@ def project(raw: dict[str, Any], seat_id: str | None) -> tuple[dict, dict, dict]
             }
         )
 
-    # 3D exploration hotspots (strip omniscient_soul_id for player/public).
-    search_spots_pub: list[dict[str, Any]] = []
-    for sp in spots_raw:
-        if not isinstance(sp, dict) or not isinstance(sp.get("point_id"), int):
-            continue
-        pid = int(sp["point_id"])
-        sname = _spot_name(pid)
-        inside_fam = bool(sp.get("inside_fam_room"))
-        search_spots_pub.append(
-            {
-                "spot": sname,
-                "area": _spot_area(pid, inside_fam),
-                "point_id": pid,
-                "label": sp.get("label") or sname,
-                "description": SEARCH_POINT_DESCRIPTIONS.get(pid, sname),
-                "interacted": bool(sp.get("interacted")),
-                "can_interact": bool(sp.get("can_interact")),
-                "inside_fam_room": inside_fam,
-                "focused": bool(sp.get("focused")),
-            }
-        )
-
     if is_bartender:
         self_public: dict[str, Any] = {
             "alcohol": bartender_raw.get("alcohol", 0),
@@ -1003,16 +1092,14 @@ def project(raw: dict[str, Any], seat_id: str | None) -> tuple[dict, dict, dict]
             "level": bartender_raw.get("level", 1),
         }
         self_private: dict[str, Any] = {}
-        opponents = [
-            {
-                "id": SEAT_PLAYER,
-                "name": "Player",
-                "alcohol": player_raw.get("alcohol", 0),
-                "alcohol_max": player_raw.get("alcohol_max", 0),
-                "busted": bool(player_raw.get("busted")),
-                "hand_count": len(hand_raw),
-            }
-        ]
+        opponent = {
+            "id": SEAT_PLAYER,
+            "name": "Player",
+            "alcohol": player_raw.get("alcohol", 0),
+            "alcohol_max": player_raw.get("alcohol_max", 0),
+            "busted": bool(player_raw.get("busted")),
+            "hand_count": len(hand_raw),
+        }
     else:
         self_public = {
             "alcohol": player_raw.get("alcohol", 0),
@@ -1022,48 +1109,46 @@ def project(raw: dict[str, Any], seat_id: str | None) -> tuple[dict, dict, dict]
             "hand_count": len(hand_raw),
         }
         self_private = {} if spectator else {"hand": hand_raw}
-        opponents = [
-            {
-                "id": SEAT_BARTENDER,
-                "name": "Femme Soule",
-                "alcohol": bartender_raw.get("alcohol", 0),
-                "alcohol_max": bartender_raw.get("alcohol_max", 0),
-                "busted": bool(bartender_raw.get("busted")),
-            }
-        ]
+        opponent = {
+            "id": SEAT_BARTENDER,
+            "name": "Femme Soule",
+            "alcohol": bartender_raw.get("alcohol", 0),
+            "alcohol_max": bartender_raw.get("alcohol_max", 0),
+            "busted": bool(bartender_raw.get("busted")),
+        }
 
-    world: dict[str, Any] = {
-        "status": "playing",
+    is_shuffled = bool(raw.get("is_shuffled"))
+    round_num = raw.get("round", 1)
+    turn_num = raw.get("turn", 0)
+    active_fam_rules = raw.get("active_fam_rules") or []
+    dealt_drinks = [
+        d for d in (_sanitize_drink_for_view(x) for x in (raw.get("dealt_drinks") or [])) if d is not None
+    ]
+
+    world = {
         "mode": mode,
         "active_seat": active_seat,
-        "in_main_game": in_main,
-        "is_challenge": bool(raw.get("is_challenge")),
-        "is_shuffled": bool(raw.get("is_shuffled")),
-        "round": raw.get("round", 1),
-        "turn": raw.get("turn", 0),
+        "round": round_num,
+        "turn": turn_num,
         "coins": raw.get("coins", 0),
         "fam_rule_gauge": raw.get("fam_rule_gauge", 0),
         "fam_rule_gauge_max": raw.get("fam_rule_gauge_max", 3),
-        "active_fam_rules": raw.get("active_fam_rules") or [],
-        "dealt_drinks": [
-            d for d in (_sanitize_drink_for_view(x) for x in (raw.get("dealt_drinks") or [])) if d is not None
-        ],
+        "is_shuffled": is_shuffled,
         "glasses": glasses_view,
-        "opponents": opponents,
-        "search": {
-            "active": bool(search_raw.get("active")),
-            "is_lose_search": bool(search_raw.get("is_lose_search")),
-            "remaining_searches": int(search_raw.get("remaining_searches") or 0),
-            "max_searches": int(search_raw.get("max_searches") or 0),
-            "spots": [s for s in search_spots_pub if s["can_interact"]] if mode == "search_mode" else [],
-        },
-        "dialogue": (
-            raw.get("dialogue")
-            if (mode in ("dialogue", "comic_event") and isinstance(raw.get("dialogue"), dict))
-            else {"visible": False, "waiting_for_next": False, "text": ""}
-        ),
-        "ui": _sanitize_ui_for_view(raw.get("ui"), mode=mode) if not is_bartender else None,
+        "player": opponent if is_bartender else self_public,
+        "bartender": self_public if is_bartender else opponent,
     }
+    if raw.get("is_challenge"):
+        world["is_challenge"] = True
+    if active_fam_rules:
+        world["active_fam_rules"] = active_fam_rules
+    if dealt_drinks:
+        world["dealt_drinks"] = dealt_drinks
+    if ui_view is not None:
+        world["ui"] = ui_view
+    if active_dialogue is not None:
+        world["dialogue"] = active_dialogue
+
     discard_raw = raw.get("discard")
     if not is_bartender and isinstance(discard_raw, dict) and (mode == "discard" or discard_raw.get("active")):
         world["discard"] = {
@@ -1075,85 +1160,57 @@ def project(raw: dict[str, Any], seat_id: str | None) -> tuple[dict, dict, dict]
             "selected_indices": list(discard_raw.get("selected_indices") or []),
         }
 
-    if mode == "search_mode":
-        open_spots = [s["spot"] for s in search_spots_pub if s["can_interact"]]
+    base_duel_summary = (
+        f"[{mode}] R{round_num} T{turn_num} active={active_seat} | "
+        f"你 {self_public['alcohol']}/{self_public['alcohol_max']} | "
+        f"对手 {opponent['alcohol']}/{opponent['alcohol_max']}"
+    )
+    present_glasses = [g for g in glasses_view if g["present"]]
+    is_preshuffle_preview = (
+        not is_shuffled
+        and len(present_glasses) == 3
+        and all(g["known"] for g in present_glasses)
+    )
+    if mode == "board_reroll" or is_preshuffle_preview:
+        dealt_desc = ", ".join(
+            f"{d.get('name', '?')}({d.get('alcohol', '?')})"
+            for d in dealt_drinks
+            if isinstance(d, dict)
+        )
+        summary = f"{base_duel_summary} | 本轮3杯: {dealt_desc or '发牌中'}"
+    elif mode == "discard":
+        d_info = world.get("discard") or {}
         summary = (
-            f"[search_mode] 剩余调查 {world['search']['remaining_searches']}/{world['search']['max_searches']} | "
-            f"可去地点({len(open_spots)}): {', '.join(open_spots[:8]) or '无'}"
-            + (f" 等{len(open_spots)}处" if len(open_spots) > 8 else "")
+            f"{base_duel_summary} | 弃牌: 已选 {d_info.get('selected_count', 0)}/{d_info.get('required_count', 0)}"
+            + (" (可确认)" if d_info.get("can_confirm") else " (请先勾选手牌)")
         )
-    elif in_main:
-        base_duel_summary = (
-            f"[{mode}] R{world['round']} T{world['turn']} active={active_seat} | "
-            f"你 {self_public['alcohol']}/{self_public['alcohol_max']} | "
-            f"对手 {opponents[0]['alcohol']}/{opponents[0]['alcohol_max']}"
-        )
-        present_glasses = [g for g in glasses_view if g["present"]]
-        is_preshuffle_preview = (
-            not world["is_shuffled"]
-            and len(present_glasses) == 3
-            and all(g["known"] for g in present_glasses)
-        )
-        if mode == "board_reroll" or is_preshuffle_preview:
-            dealt = world.get("dealt_drinks") or []
-            dealt_desc = ", ".join(
-                f"{d.get('name', '?')}({d.get('alcohol', '?')})"
-                for d in dealt
-                if isinstance(d, dict)
-            )
-            summary = f"{base_duel_summary} | 本轮3杯: {dealt_desc or '发牌中'}"
-        elif mode == "discard":
-            d_info = world.get("discard") or {}
-            summary = (
-                f"{base_duel_summary} | 弃牌: 已选 {d_info.get('selected_count', 0)}/{d_info.get('required_count', 0)}"
-                + (" (可确认)" if d_info.get("can_confirm") else " (请先勾选手牌)")
-            )
-        elif mode == "hand_choice":
-            ui_info = raw.get("ui") if isinstance(raw.get("ui"), dict) else {}
-            ui_txt = str(ui_info.get("text") or "").strip()
-            if ui_txt:
-                summary = f"{base_duel_summary} | {ui_txt[:90]}"
-            else:
-                btn_labels = " / ".join(
-                    str(b.get("label") or "")
-                    for b in (ui_info.get("buttons") or [])
-                    if isinstance(b, dict)
-                )
-                summary = f"{base_duel_summary} | 选择: {btn_labels}"
-        elif mode == "duel_waiting":
-            summary = f"{base_duel_summary} | 杯: 过渡中"
+    elif mode == "hand_choice":
+        ui_info = raw.get("ui") if isinstance(raw.get("ui"), dict) else {}
+        ui_txt = str(ui_info.get("text") or "").strip()
+        if ui_txt:
+            summary = f"{base_duel_summary} | {ui_txt[:90]}"
         else:
-            g_desc = " ".join(
-                f"{g['slot']}:"
-                + (
-                    f"{(g['drink'] or {}).get('name', '?')}({(g['drink'] or {}).get('alcohol', '?')})"
-                    if g["known"] and g.get("drink")
-                    else ("已选" if g["selected_by"] != "none" else "未知")
-                )
-                for g in present_glasses
-            )
-            summary = f"{base_duel_summary} | 杯: {g_desc}"
-    elif raw.get("ui") and not is_bartender:
-        ui_info = raw["ui"]
-        btn_cnt = len(ui_info.get("buttons") or [])
-        dlg_text = str((raw.get("dialogue") or {}).get("text") or "").strip()
-        if mode == "comic_event" and dlg_text:
-            summary = f"[comic_event] {dlg_text[:60]} | 按钮数: {btn_cnt}"
-        elif mode == "hand_choice" and not str(ui_info.get("text") or "").strip():
             btn_labels = " / ".join(
-                str(b.get("label") or "") for b in (ui_info.get("buttons") or []) if isinstance(b, dict)
+                str(b.get("label") or "")
+                for b in (ui_info.get("buttons") or [])
+                if isinstance(b, dict)
             )
-            summary = f"[hand_choice] 选择: {btn_labels}"
-        else:
-            summary = f"[{mode}] {ui_info.get('kind', 'ui')} | 文本: {ui_info.get('text', '')[:60]} | 按钮数: {btn_cnt}"
-    elif (world.get("dialogue") or {}).get("visible"):
-        summary = f"[dialogue] {(raw.get('dialogue') or {}).get('text', '')[:80]}"
+            summary = f"{base_duel_summary} | 选择: {btn_labels}"
+    elif mode == "duel_waiting":
+        summary = f"{base_duel_summary} | 杯: 过渡中"
     else:
-        summary = f"[{mode}] 等待可交互画面..."
+        g_desc = " ".join(
+            f"{g['slot']}:"
+            + (
+                f"{(g['drink'] or {}).get('name', '?')}({(g['drink'] or {}).get('alcohol', '?')})"
+                if g["known"] and g.get("drink")
+                else ("已选" if g["selected_by"] != "none" else "未知")
+            )
+            for g in present_glasses
+        )
+        summary = f"{base_duel_summary} | 杯: {g_desc}"
 
     world["summary"] = summary
-    world["player"] = opponents[0] if is_bartender else self_public
-    world["bartender"] = self_public if is_bartender else opponents[0]
     return _strip_forbidden_keys(self_private), _strip_forbidden_keys(self_public), _strip_forbidden_keys(world)
 
 
@@ -1335,7 +1392,7 @@ class PukeyGame:
         raw = self.raw
         if self.destructive_guard and isinstance(raw.get("ui"), dict):
             ui = raw["ui"]
-            safe = [b for b in ui.get("buttons") or [] if isinstance(b, dict) and not b.get("destructive")]
+            safe = [b for b in ui.get("buttons") or [] if isinstance(b, dict) and not _is_destructive_button(b)]
             raw = {**raw, "ui": {**ui, "buttons": safe}}
         actions = _build_available_actions(raw, actor)
         for spec in actions:

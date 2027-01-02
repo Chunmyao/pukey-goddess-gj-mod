@@ -384,6 +384,50 @@ class PukeyServerTests(unittest.IsolatedAsyncioTestCase):
         raw = check_widgets()
         state, _ = _make_state(raw)
         self.assertEqual(state["action_options"]["click_nav"]["button_index"], [0])
+
+        # Verify out-of-game title_menu drops stale duel/search/dialogue fields and guards both delete & quit.
+        title_raw = {
+            "mode": "title_menu",
+            "in_main_game": False,
+            "active_seat": SEAT_PLAYER,
+            "round": 1,
+            "turn": 0,
+            "coins": 913,
+            "fam_rule_gauge": 0,
+            "fam_rule_gauge_max": 3,
+            "is_challenge": False,
+            "is_shuffled": False,
+            "player": {"alcohol": 0, "alcohol_max": 0, "busted": False, "level": 1},
+            "bartender": {"alcohol": 0, "alcohol_max": 0, "busted": False},
+            "glasses": [{"slot": "left", "present": True, "selected_by": "none"}],
+            "hand": [{"index": 0, "skill_id": 2, "name": "残余手牌"}],
+            "dialogue": {"visible": False, "waiting_for_next": False, "text": ""},
+            "ui": {
+                "kind": "title_menu",
+                "text": "Ver.1.0.2",
+                "buttons": [
+                    {"index": 0, "label": "新游戏"},
+                    {"index": 1, "label": "继续游戏"},
+                    {"index": 4, "label": "删除存档", "destructive": True},
+                    {"index": 5, "label": "退出游戏"},
+                ],
+            },
+        }
+        title_state, _ = _make_state(title_raw)
+        self.assertEqual(set(title_state.keys()), {"mode", "summary", "ui", "action_options"})
+        self.assertEqual(title_state["action_options"]["click_nav"]["button_index"], [0, 1])
+        btn_by_idx = {b["index"]: b for b in title_state["ui"]["buttons"]}
+        self.assertTrue(btn_by_idx[4].get("destructive"))
+        self.assertTrue(btn_by_idx[5].get("destructive"))
+
+        # Verify search_mode includes search/coins/player and omits duel-only fields.
+        search_raw = MockStateBackend(players=1, scenario="search").read_state()
+        search_state, _ = _make_state(search_raw)
+        self.assertIn("search", search_state)
+        self.assertIn("coins", search_state)
+        self.assertEqual(set(search_state["player"].keys()), {"alcohol", "alcohol_max", "level", "hand_count"})
+        for omitted in ("glasses", "dealt_drinks", "hand", "bartender", "opponents", "round", "turn", "fam_rule_gauge", "dialogue"):
+            self.assertNotIn(omitted, search_state)
         check_skills()
 
     def test_05_recursive_canaries_and_isolation(self):
@@ -485,7 +529,7 @@ class PukeyServerTests(unittest.IsolatedAsyncioTestCase):
                 "dialogue": {"visible": True, "waiting_for_next": False, "text": "残留旧台词"},
             }
         )
-        self.assertEqual(stale_st["dialogue"], {"visible": False, "waiting_for_next": False, "text": ""})
+        self.assertNotIn("dialogue", stale_st)
 
         prev = {
             "mode": "select_glass",
